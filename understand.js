@@ -64,6 +64,9 @@
       //   「筑垒/深沟高垒」是修工事（未做）。以前它们被当"守"的同义词收进来，
       //   玩家说"扎营"得到"去中央营地驻守"——名字相近不等于动作相同。见 NOT_YET。
       // 「拦住/挡住/堵住/封锁」留在表里，但**由宾语改判**：宾语是敌军→攻击，是地点/没有→守。
+      // 117 补：「埋伏/设伏/伏击」——林子里蹲着等是守的一种，不是别的动作。
+      //   以前没收，于是「让他们在林子里埋伏」主语和地点都解对了，最后却回一句"要部队做什么"。
+      '埋伏','设伏','伏击','打埋伏',
       // 61 补：驻防（纠正表里"住防→驻防"早就在，词表却没有，纠了也认不出）、硬顶/死顶（"顶住"的口语变体）
       // 90 补：留在/留驻。"骑兵队过南桥，弓兵队留在北岸"里的"留在"原来不在任何词表里，
       //   于是整句被读成"两支部队一起过河"——玩家明说了有一支不动，系统把两支都拉走了。
@@ -94,7 +97,14 @@
       //   这几个都是移动语义；不收的话句子有战场名词、没动作，只能回一句"要部队做什么"。
       '接近','靠近','逼近','绕过','绕开','过来','回来','回撤','开赴','开进',
       // 方位短语当动作："别再往前了"里的"往前"是"继续走"，配否定词才翻得出"停"。
-      '往前','往后','往左','往右']]
+      '往前','往后','往左','往右',
+      // 117 补：进/上/入/钻——「上桥」「进林子」「钻林子」说的都是"去那儿"。
+      //   这几个字单用很宽（"上次""进门"），靠两道既有闸兜：① 动作识别按**最长优先**
+      //   （"进攻""进入"这些成词先命中自己的动作）；② 没有任何战场实体的句子在域外判定那一步就退了。
+      //   实测未收它们时，「所有枪兵也进林子」主语都解对了，最后卡在"要部队做什么"（卷子 A13）。
+      //   **"上"单独留在表外**：它会把「上次那个方案」读成一条行军令（parser_test 当场红）。
+      //   「上桥」那种说法由下面的 ⑩ 连动词一起换成"去＋地名"，不靠这个字。
+      '进','入','钻']]
   ];
   const CMD_VERBS={MOVE:'前往',DEFEND:'驻守',CAPTURE:'占领',RALLY:'集结于',ATTACK:'攻击',RETREAT:'撤退',STOP:'停止',
     STANCE_ON:'转入戒备',STANCE_OFF:'转为常行',REPORT:'报告',RECON:'侦察',FOLLOW:'跟随',
@@ -1635,47 +1645,121 @@
     return n>0?n:0;
   }
   // 还原一条省略句。返回 null ＝ 不动（维持原判，58 的域外判据照旧）；{refuse} ＝ 追问；{text} ＝ 补全后的文本。
+  // 找"上文最近一次真去过的地方"：倒着扫 taskings，**跳过 __HERE__**（那不是地标，
+  //   是"原地/留下"那条任务的占位）。focus 自己没地点时也要能往回翻——
+  //   「全军去北桥」→「弓兵队留下」之后说"上桥"，指的还是北桥（117）。
+  function lastPlaceTask(view,focus){
+    const list=(view&&view.taskings)||[];
+    for(let i=list.length-1;i>=0;i--){
+      const t=list[i];
+      if(t&&t.dest&&t.dest.type==='place'&&landmarkById(t.dest.id))return t;
+    }
+    if(focus&&focus.dest&&landmarkById(focus.dest.id))return focus;
+    return null;
+  }
   function resolveEllipsis(raw,view){
     // 113+：先展开兵种统称（「所有枪兵」→ 四支）再判。
     //   原来 expandArms 只在 parseCommand 里、省略还原之后跑，于是「所有枪兵也一样」
     //   在这一层只认出"枪兵"一支，还原成"枪兵队前往某地"——说全军种，只去了一支。
-    const t0=expandArms(cmdNorm(raw||''));
+    let t0=expandArms(cmdNorm(raw||''));
     if(!t0)return null;
     const focus=(view&&view.focus)||null;
+    const t0raw=t0;   // 记一份原文：⑩ 换过地名后若没有分支命中，要把它交回去（见函数末尾）
     const bare=t0.replace(/^(全军|全体|所有人|大家|各位|弟兄们|兄弟们|各队|众将)/,'').replace(/[。！!？?]/g,'');
     const none=()=>({refuse:'这句我接不上——没有可沿用的上一条。'});
+    // ⑩ 通称还原（117）：「上桥」「进林子」「在营地里埋伏」——玩家说的是地方，只是没带全名。
+    //   闸（三条，缺一条就会换错地方）：
+    //     ① 句子里**没有任何完整地标名**（说了"北桥"就听他的，不去猜"桥"是哪座）；
+    //     ② 上文最近一条真去过某处（往 taskings 里倒着找，不只看 focus——
+    //        「全军去北桥」→「弓兵队留下」之后再说"上桥"，指的还是北桥）；
+    //     ③ **通称的类别与那处一致**：说"桥"而上一站是树林，就不换，那是另一处，宁可追问。
+    const GEN_KIND=[[/桥/,'bridge'],[/林子|树林|林/,'forest'],[/营地|营区/,'camp'],[/高地|山头/,'hill'],[/洼地|沼泽|marsh/]];
+    {
+      const last=lastPlaceTask(view,focus);
+      const l=last?landmarkById(last.dest.id):null;
+      // 闸①要用**完整地名**判，不能用 landmarkCandidates：单说一个"桥"它会把两座桥都算候选
+      //   （ids=[BR_N,BR_C]），于是这条闸永远拦住，替换一次也没发生（A07 实测就是这么没生效的）。
+      const exactName=landmarkNames().some(n=>t0.indexOf(n)>=0);
+      if(l&&!exactName){
+        for(const [re,kind] of GEN_KIND){
+          if(kind===l.kind&&re.test(t0)){
+            // 动词跟着一起换："上桥/进林子"里的上/进/入/钻在 MOVE 词表里没有（"上"会误伤"上次"），
+            //   但换成"去＋地名"之后走的是同一个 MOVE 分支，玩家的意思一个字没变。
+            const rx=new RegExp('([上进入钻])?('+re.source+')');
+            t0=t0.replace(rx,(m,v)=>v?('去'+l.name):l.name);
+            break;
+          }
+        }
+      }
+    }
     // ① 续令：「继续」「照旧」——整句只有续令词时才认，避免"继续往前压"被当成纯续令
     if(ELL_CONT.some(w=>bare===w||bare===w+'吧'||bare===w+'了')){
       if(!focus)return none();
-      if(ellFinal(focus.phase))return {refuse:ellDoneMsg(focus)};
+      // 117：**被「停止」顶掉的任务也算「刚才那件」**。玩家说「全军去北桥」「全军停止」「继续」，
+      //   心里要的就是接着去北桥；而停止会把那条 MOVE 标成 superseded，旧写法一律回
+      //   "刚才那条已经办完"——卷子 B04 实测就卡在这里，明明是最该听懂的一句。
+      //   只对 superseded 放行：done（真到位了）/lost（部队没了）仍然是另一件事，不能续。
+      if(focus.phase==='done'||focus.phase==='lost')return {refuse:ellDoneMsg(focus)};
       const txt=ellRender(focus);
       return txt?{text:txt,from:focus.id,kind:'cont'}:null;
     }
-    // ② 指示：「守在那儿」「去那儿」
+    // ①b 指代作主语、又没有上文（116）：「他们射」「他们去北桥」。
+    //   原来这类句子在下面 ③b 处因为"没有 focus"整条跳过，代词就这么丢了，
+    //   系统按"射"锁弓兵自动挑一个主语——玩家说的"他们"从没被解析过（上司实测的表里第 3 行）。
+    //   按 116 的分型它是第二类：结构成立、靠上文定；没有上文就**问那一项**，不许替他挑。
+    //   三道闸防误伤：① 没有点名部队；② 有动作词（纯问句交给 c 层）；③ 不是问句。
+    //   四道闸（都是踩出来的）：
+    //     ① 序数句（「最后那支」「第一支」）不走这条——那里的"那支"是**序号**不是代词，
+    //        被抢走会让「最后那支去南桥」变成"哪几支？"（ctx_test 当场红）。
+    //     ② 句中有具体地名时不走：「守住它旁边的桥」的"它"只是定语，地点已经说清了，
+    //        抢走会让本来能解析的地名落到 null（silent_test 实测）。
+    //     ③ 条件句不走（「遇到他们渡河到一半就打」）：那里的"他们"指敌人、由触发器去认，
+    //        在 b 层拦成"哪几支"会把"这个触发器不支持"这条该说的话盖掉。
+    //     ④ 问句不走。
+    if(!focus&&ELL_PRONOUN.test(t0)&&hasActionWord(t0)&&!ORD_RE.test(t0)
+       &&!cmdFindSpans(t0,unitWords()).length
+       &&!landmarkCandidates(t0).ids.length
+       &&!/(遇到|看到|看见|一旦|如果|等到|当|趁|若是|万一)/.test(t0)
+       &&!/[哪吗呢几什么怎么为何多少]/.test(t0)){
+      // 回执要**带出玩家原话里那个词**：说"「他们」是指哪几支"能对上，说成别的代词就答非所问
+      //   （silent_test 抓过：问「守住它」时回执写的是"「他们」"）。
+      const pr=(ELL_PRONOUN.exec(t0)||['他们'])[0];
+      const who=/^(他|她|它)$/.test(pr);
+      return {refuse:who
+        ? `「${pr}」是指哪儿、还是哪一支？说个地名，或者说个部队名。`
+        : `「${pr}」是指哪几支？说个名字，或者说「全军」／「画面里这几支」。`};
+    }
+
+    // ② 指示：「守在那儿」「去那儿」「他们在那儿射」——**只把指示词换成地名**。
+    //   116 重写。上司 2026-11-25 给的分型否掉了 114/115 的判断：
+    //     · 114 我把它读成 ATTACK，115 又改成"这句听不懂、重下"。两次都错在同一个前提——
+    //       以为「他们在那儿射」不成立。**它成立**：语法没问题，口语里天天说；
+    //       难懂是因为三个词都要靠上文，"他们"指哪几支、"那儿"指哪里、"射"是不是就地放箭。
+    //       这类该"上文能定就执行，定不了就问缺的那一项"，不该一律回看不懂。
+    //   旧写法（113–115）的三个缺陷，根子都是**整句重写成了"部队＋动词＋地名"**：
+    //     ① 主语写死 `focus.units` → 「骑兵队也去那儿射」只剩上一条的弓兵队；
+    //     ② 动作只认"守"与"走"，"射/打/攻"落进"沿用上一条" → 上一条是 MOVE，就成了"前往"；
+    //     ③ 玩家原话里的"射""也""去"在新文本里不存在了，后面再也看不到。
+    //   新规矩与 114 修代词时同源（**明说的赢**）：指示词只补它自己那个空，
+    //   主语与动作按玩家原话保留；只有句子**根本没写**主语/动作时才用上一条补。
     if(ELL_THERE.test(t0)){
-      if(!focus)return none();
+      // 没有上文＝"那儿"无处可指。这不是"没听懂"，是指代缺件：**问那一项**。
+      if(!focus)return {refuse:'「那儿」是指哪里？说个地名就行——比如「去北桥」「守住西侧营地」。'};
       if(ellFinal(focus.phase))return {refuse:ellDoneMsg(focus)};
       const place=ellPlace(focus.dest);
       if(!place)return null;
-      // 114 收口（上司拍）：**「在那儿射」不成话，不猜，直接说听不懂、请他重下。**
-      //   先记下这条的来路，免得下次又"顺手修好"：
-      //     · 113 及以前：这里只辨"守"与"走"，「在那儿射」落成 MOVE —— 兵走过去站着不射（错法一）。
-      //     · 114 我改成 ATTACK（到点即战，无敌则驻守），理由写在当时的注释里：
-      //       "宾语是地点不等于只是走过去"。**上司否了**：这条命令本身不该被理解——
-      //       射谁？射什么？玩家没说过。把它读成"去那儿打"或"去那儿守"，两个都是在替他补主语。
-      //     · 所以判据不是"改成另一个动作"，而是**这一类句子根本没构成命令**：
-      //       带打的动作、只有指示地点、没有目标 → 拒绝并要求重新输入。
-      //   ⚠ 只封"打"这一族；「守在那儿」「去那儿」照旧成立——它们的地点是真宾语，
-      //     补全不改变这句话的意思（57：猜错的代价远大于多问一句；这里连猜都不该猜）。
-      //   115 把这条写成了**通用判据**（见 `clauseGate`／`VALENCE`）：判的是配价，不是词表——
-      //     这一层补不出来的正是**宾语**，而"打"的必需成分就是宾语；"守/去"的必需成分是地点，
-      //     地点已经在那儿了，所以同一刀不该落在它们身上。两处结论相同，理由同源。
-      if(/射|打|攻|冲|放箭|齐射/.test(t0)&&!/守|驻|防|待/.test(t0))
-        return {refuse:'这句我听不懂——只说了要打、没说打谁。请重新下一道令：要打就点名打哪一支，要守就说「守住那儿」。'};
-      const k=/守|驻|防|待/.test(t0)?'DEFEND'
-        :(/去|到|过|往|走|开/.test(t0)?'MOVE':focus.kind);
-      const verb=ELL_VERB[k];
-      return verb?{text:`${ellUnits(focus.units)}${verb}${place}`,from:focus.id,kind:'there'}:null;
+      let txt=t0.replace(ELL_THERE,place);
+      const named=cmdFindSpans(txt,unitWords()).filter(sp=>sp.id!=='ALL');
+      if(!named.length){
+        if(ELL_PRONOUN.test(txt))txt=txt.replace(ELL_PRONOUN,ellUnits(focus.units));
+        else txt=ellUnits(focus.units)+txt;      // 「去那儿」＝上一条那几支去那儿
+      }
+      // 整句连动作都没有（「那儿」「也那儿」）才沿用上一条那件事
+      if(!hasActionWord(txt)){
+        const r=ellRender(focus);
+        return r?{text:r,from:focus.id,kind:'there'}:null;
+      }
+      return {text:txt,from:focus.id,kind:'there'};
     }
     // ②b 序数（85）：「第一支去南桥」「最后那支过来」——按**右栏那张名单**取（REG.units 次序）。
     //   它不依赖上下文：名单一直摆在那儿，所以这条路放在 focus 判空之前。
@@ -1718,15 +1802,34 @@
     //     ① 代词之外没有点名部队（点了名就是明说，代词只是语气）；
     //     ② 句子里有地点（否则「他们怎么样了」这种问句会被接走）；
     //     ③ 不是问句（他们/哪/几/多少 同时出现时先当问话）。
+    // ③b-0 代词 + 「继续/接着」：「让他们继续走」——指上一条那批人，接着上一条的路走。
+    //   与下面 ③b 的分工：那句只说"谁"，宾语缺件仍交给 c 层问；这句说的是"接着刚才那件"，
+    //   宾语整个沿用，所以直接按上一条的事重写。done 也放行——玩家明说"继续"，
+    //   上一条走到了不矛盾（"已在南桥"→"继续走"就是接着走）。
+    if(focus&&focus.units&&focus.units.length&&ELL_PRONOUN.test(t0)&&/继续|接着|再走|往下走/.test(t0)){
+      const k=focus.kind==='MOVE'?'MOVE':null;
+      const txt=k?ellRender(focus,k,focus.units):null;
+      if(txt)return {text:txt,from:focus.id,kind:'resumeUnit'};
+    }
     if(focus&&focus.units&&focus.units.length&&ELL_PRONOUN.test(t0)&&hasActionWord(t0)){
       if(ellFinal(focus.phase))return {refuse:ellDoneMsg(focus)};
       const named=cmdFindSpans(t0,unitWords()).filter(sp=>sp.id!=='ALL');
       const hasPlace=landmarkCandidates(t0).ids.length>0;
+      // 116：**带打的动作也算**。「他们射」没有地点，但"他们"照样指上一条那几支——
+      //   原来这里要求必须有地点，于是代词被跳过、系统按"射"锁弓兵自动挑了主语。
+      //   只补主语，宾语仍缺，缺的那一项由 `clauseGate` 问「打哪一支」。
+      const atkish=/射|打|攻|冲|放箭|齐射|杀/.test(t0);
+      // 117：**地点通称也算地点**。「上桥」「进林子」里说的是地方，只是没带全名——
+      //   "桥"就是上文那座桥、"林子"就是上文那片林。以前只认完整地标名，
+      //   这两句整条被跳过，"他们"的主语也就丢了（卷子 A07／A09 实测）。
+      const placeish=/桥|林子|树林|营地|高地|洼地|河|岸|路口|山口/.test(t0);
       const isAsk=/[哪吗呢几什么怎么为何多少]/.test(t0);
-      if(!named.length&&hasPlace&&!isAsk)
+      if(!named.length&&(hasPlace||atkish||placeish)&&!isAsk)
         return {text:t0.replace(ELL_PRONOUN,ellUnits(focus.units)),from:focus.id,kind:'pronounUnit'};
     }
-    if(!focus||ellFinal(focus.phase))return null;
+    // 117：superseded 不再一票否决——被「停止」顶掉的任务仍是"刚才那件"，
+    //   下面的 ⑦（换主语续令）/⑧（缺主语）都要能读到它。done/lost 照旧拦住。
+    if(!focus||focus.phase==='done'||focus.phase==='lost')return null;
     // ③c 代词作地点宾语（113+）：「守住它」「把它占下来」——"它"指上一条去过的那处。
     //   原来只有 ②（那儿/那里）认地点指代，「它」只被当成"不明指代"，一路问到 c 层
     //   回一句"你说的「它」我认不出指哪儿"。玩家上一句刚说了地名，这一句的"它"没有第二个候选。
@@ -1793,6 +1896,58 @@
       const verb=ELL_VERB.CAPTURE;
       if(place&&verb)return {text:`${ellUnits(focus.units)}${verb}${place}`,from:focus.id,kind:'down'};
     }
+    // ⑧ 缺主语（117，第④步「承前继承」）──────────────────────────────────    //   契约 §3.5 的六类里没有这一类：它既不是续令（续令句没有自己的动作词），
+    //   也不是代词（句子里根本没有代词），而是**一句话只说了动词、没说谁**：
+    //   「守住」「回来吧」「太远了，改去南桥」「原地驻守」。
+    //   以前这类句子 b 层解不出主语，靠 c 层下单时兜底"沿用上一条部队"——
+    //   计划里是 ∅、回执里不说是谁，玩家看不到系统在猜。这里把主语显式写进文本，
+    //   让它和点了名的句子走同一条解析路，回执也就能说清"谁去"。
+    //   闸（缺一条就会把别人的话接成命令，都是踩过的）：
+    //     ① 没点名部队、也没有代词——有代词走 ③b，那里分得清"他们"指敌人还是指我这批；
+    //     ② 有自己的动作词——纯方位句（「再往东」）走 ⑤ 零形式，那里只补方向；
+    //     ③ 不是问句；④ 不是战斗喊话——62 定"冲/杀/放箭"的标的物是**眼前的敌人**，
+    //        不是"上一批人"，补上主语会把喊话变成对特定部队的调令；
+    //     ⑤ 不是状态令——「戒备」「过河」「强行军」天生是对全军说的，补主语反而多事；
+    //     ⑥ 上一条任务还在——done（真到位）/lost（部队没了）不补，那是另一件事的主语；
+    //        superseded（被「停止」顶掉）**要补**，否则「…停止」→「继续打」永远差主语（卷子 B19）。
+    if(focus&&focus.phase!=='done'&&focus.phase!=='lost'){
+      const spans=cmdFindSpans(t0,unitWords());
+      const hasPron=ELL_PRONOUN.test(t0);
+      const isAsk=/[哪吗呢几什么怎么为何多少]/.test(t0);
+      const cry=BATTLE_CRY.test(bare);
+      const stateish=/^(戒备|常行|全军戒备|解除戒备|过河|渡河|不渡河|强行军|正常行军|加速行军)(吧|了)?$/.test(bare);
+      // ⑦ **含"射/放箭/箭/齐射"的不补**：这类口令自带主语——10-30 定的产品规则是"射＝弓兵"，
+      //    补成"全军用箭射"会把那条规则整个覆盖掉（ctx_test 当场把 B10 从对打成错）。
+      const arrowish=/射|放箭|齐射|乱箭|箭雨|用箭/.test(t0);
+      // ⑧ **纯方位句不补**：「再往前一点」「往北」缺的不是"谁"，而是"往哪儿算前"——
+      //    这类句子的正确处置是问（或走 ⑤ 零形式按上一条方位），补一个部队只会让它显得像听懂了。
+      const dirOnly=/^(再|又)?(往|向|朝)?(前|后|左|右|东|西|南|北)(边|面)?(一点|一些|点|些)?(推进|前进|走|去)?$/.test(bare);
+      if(!spans.length&&!hasPron&&!isAsk&&!cry&&!stateish&&!arrowish&&!dirOnly&&hasActionWord(t0)){
+        const u=ellUnits(focus.units);
+        if(u){
+          // 「到了就守」＝"到那儿以后就守着"，那个"那儿"就是上一条要去的地方。
+          //   不这样收的话，c 层会拆成"移动（去哪没说）→驻守"，前半段缺件整条就废了（卷子 B09）。
+          if(/到了|到位|到达/.test(t0)&&/守|驻|防/.test(t0)){
+            const lt=lastPlaceTask(view,focus);
+            const pl=lt?landmarkById(lt.dest.id):null;
+            if(pl)return {text:`${u}守住${pl.name}`,from:focus.id,kind:'arrive'};
+          }
+          let txt=u+t0;
+          // ⑨ 地点也一并继承（91 的原则：**先查 CTX 继承，再退回默认**）。
+          //    「全军去北桥」→「守住」：玩家心里的"那儿"是刚派去的地方，不是脚下。
+          //    73 的"驻守缺地点＝脚下"仍然保留，但降为**继承不到时**才用的默认。
+          //    只对"认地方"的动作补（守/驻/防/占/夺），移动类不补——移动缺地点该问，替他挑一个是最坏的猜；
+          //    句中已说"原地/就地"的也不补（那是玩家明说就地）。
+          const keepPlace=/原地|就地|这儿|这里/.test(t0);
+          const placeAct=/守|驻|防/.test(t0);   // 只收驻守族：占领/进攻跨动作族，拿上一条的地点去填就是新的猜
+          if(!keepPlace&&placeAct&&!landmarkCandidates(t0).ids.length&&focus.dest){
+            const place=ellPlace(focus.dest);
+            if(place)txt=txt+place;
+          }
+          return {text:txt,from:focus.id,kind:'subj'};
+        }
+      }
+    }
     // ⑤ 零形式：「再往东」「往北」——整句只有方位（+可选"再/推进"）
     {
       const m=/^(再|又)?(往|向|朝)?(东|西|南|北|前|后|左|右)(边|面)?(推进|前进|进|走|去)?$/.exec(bare);
@@ -1802,6 +1957,9 @@
         if(txt)return {text:txt,from:focus.id,kind:'zero'};
       }
     }
+    // ⑩ 换过地名就必须把文本交回去：return null 的含义是"不动、维持原判"，
+    //   而这时 t0 已经和玩家原话不同了，交 null 等于把替换结果丢掉（A13 实测就是这么白做的）。
+    if(t0!==t0raw)return {text:t0,from:focus?focus.id:null,kind:'generic'};
     return null;
   }
 
@@ -1832,11 +1990,21 @@
   //   那一层才知道"在那儿"是状语还是宾语，c 层看不到这个区别。
   const VALENCE={
     CAPTURE:{need:'place',
-      ask:()=>'这句我听不懂——只说了要占、没说占哪儿。可以说「占领中央据点」，或者「全军去西侧营地，到了就占下来」。'},
+      ask:()=>'这句还差一样——占哪儿？可以说「占领中央据点」，或者「全军去西侧营地，到了就占下来」。'},
+    // **ATTACK 仍然不进这张表（116 复核后维持 115 的判断，但换了个理由）。**
+    //   116 一度把它放进来（配合下面补全的 BATTLE_CRY，喊话不再被误伤），
+    //   结果 fog_test／adjutant_test 当场红 5 条：b 层不知道迷雾里有没有敌人，
+    //   于是「全军攻击」在**画面里一支敌人都看不见**时也问"打哪一支"——
+    //   玩家面前没有目标，问他打哪个等于让他去猜；c 层原本会回"视野里没有敌军"，
+    //   看得见时还会把**迷雾里认得的**那几支列出来让他挑。把这个问题挪到 b 层是**降级**。
+    //   ⇒ 目标缺失只由 c 层问（它看得见、也守得住不开图）；b 层只管"人/地点"这类语言空位。
   };
   // 战斗口令（62）：整句就是一声喊，标的物由"眼前的敌人"给出，不算缺宾语。
   //   判据是**整句只剩这个口令**——「用箭射」多了"用箭"两个字就不是口令了（那是缺宾语）。
-  const BATTLE_CRY=/^(全军|全体|所有人|各队|三军|众将|都|一起)?(冲|杀|上|冲啊|杀啊|冲呀|上啊|冲锋|全力冲|跟我上|冲阵|掩杀|冲杀|突击|压上|包抄|追击)$/;
+  //   116 补全：62 的喊话不止三个字，`全线进攻／给我打／放箭／齐射／扫荡／打过去` 都属于这一类。
+  //     现在 ATTACK 不在 VALENCE 里，这张表**暂时没有调用者**——留着是因为它记的是
+  //     "哪些整句是喊话"这条产品事实，下一次再想往 VALENCE 里加 ATTACK 时会先撞到它。
+  const BATTLE_CRY=/^(?:(?:全军|全体|所有人|各队|三军|众将|都|一起|给我|全都|全|往上)[^，。]{0,3})?(?:冲|杀|上|冲锋|全力冲|跟我上|冲阵|掩杀|冲杀|突击|压上|包抄|追击|全线进攻|进攻|总攻|开打|动手|放箭|齐射|乱箭|射|射击|射箭|扫荡|打过去|打)(?:啊|呀|吧|了)?$/;
   // 从 CTX 补一件：能补上就补，补不上返回 false（**不写默认值**）。
   //   只补"上一条真说过的那件事"：ATTACK 补目标、CAPTURE 补地点。
   //   **先看 focus，再往回翻**：`停止/戒备/常行` 这类动作本身没有宾语，
@@ -1900,6 +2068,35 @@
     return {need:v.need,question:v.ask()};
   }
 
+  // ══ 语序闸（illOrdered，116）════════════════════════════════════════════
+  // 上司实测的第二类毛病：「桥北的射骑兵那」——每个词都认得（桥北→北桥、射→攻击、骑兵→骑兵队），
+  //   解析器**凑齐零件就执行**，不看这些词排得通不通。garbage in, command out。
+  //
+  // 判据只拦一种签名（**黑名单，不是白名单**）：**部队出现在动作之后，而动作前面挂着"地点＋的"，
+  //   全句又没有任何方位介词**。正常中文里没有这种排列：
+  //     「桥北的射骑兵」＝地点＋的＋动作＋部队 ← 拒
+  //     「北桥的弓兵队放箭」＝地点＋的＋部队＋动作 ← 放行（部队在动作前）
+  //     「射骑兵队」／「给我打骑兵队」＝动作在前，前面只有喊话词 ← 放行
+  //   为什么不做"合法句式白名单"：58 定的口径是"域外宁可漏判、不可误判"，
+  //   白名单会把玩家没想过的正常说法一律拒掉；黑名单漏掉乱序，代价只是"这句照旧执行"，
+  //   与今天一样，不会更坏。**这一条只治乱序，不治语义**。
+  const PLACE_KIND_WORDS=/桥|树林|林子|林地|营地|据点|高地|河|渡口|坡|村|寨|关|堡/;
+  const PREP_WORDS=/[在到往朝向从对把给]/;
+  function illOrdered(t){
+    const ups=cmdFindSpans(t,unitWords());
+    if(!ups.length)return false;                      // 没点部队：不归这条管
+    const acts=[];
+    for(const [,ws] of TXT_ACTIONS)for(const w of ws){const i=t.indexOf(w);if(i>=0)acts.push({w,i});}
+    if(!acts.length)return false;
+    acts.sort((a,b)=>a.i-b.i);
+    const a=acts[0];
+    if(!ups.some(sp=>sp.start>a.i))return false;      // 部队都在动作前：正常语序
+    const pre=t.slice(0,a.i);
+    if(!PLACE_KIND_WORDS.test(pre))return false;      // 动作前不是"地点＋的"：放行
+    if(PREP_WORDS.test(t))return false;               // 句中有方位介词：有骨架，放行
+    return true;
+  }
+
   // 解析一条自然语言指令 → 结构化命令。这里只做"识别与消歧"，
   // 缺件主要由 c 层在执行前统一校验并追问；**例外是成句性**（115 `clauseGate`）——
   //   一句话缺的是"必需成分"（打谁/占哪儿）时，那不是"待补的槽"，而是这句话没成立，
@@ -1923,6 +2120,11 @@
     //   94 实测：拿补全后的 text 兜底，A03/A06/B06 三句省略句会被误标，93 金标当场报 7 条红。
     //   走 cmdNorm 是为了让 92 的同音纠正生效（「住守」→「驻守」），它不碰省略还原。
     const spokenText=cmdNorm(raw);
+    // 116：语序闸放在省略还原**之前**——乱序句不该被"补全"救活，补全只会让它更像命令。
+    if(illOrdered(spokenText))
+      return {cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[]},
+        clarification_required:true,missing:'structure',
+        assistantQuestion:'这句话我没理顺——词都认得，可拼不成一条令。能换个说法吗？比如「弓兵队在北桥放箭」。'};
     // 84：省略还原，**必须在这里**（契约 §3.4）。
     //   ① 在域外判定之前：省略句没有实体、没有动作词，domainEvidence 一定返回空，
     //     放后面等于永不执行；② 在动作识别之前：还原产物要重新走一遍同一个识别，不能绕过；

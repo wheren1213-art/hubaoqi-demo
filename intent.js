@@ -666,6 +666,99 @@
   //   玩家说"不对，是南桥"时，他改的是**去哪儿**，不是"改成什么都不做"。
   let revising=false;   // 防重入：改令内部会再走一遍 submitText
 
+  // ── 改令的**唯一判定**（118，契约 §3.6）───────────────────────────────
+  // 三类改令，只看玩家原话与 CTX，**不执行**：
+  //   ① 撤销     「撤销上一条」「刚才不算」              → 撤掉，没有新令
+  //   ② 否定前令 「别守了，上桥」「不用全军，骑兵队去就行」→ 撤掉，执行后半句
+  //   ③ 修正     「不对，是南桥」「换成敌主将队」        → 撤掉，动作沿用上一条
+  //
+  // **为什么必须抽出来**：改令的活儿全在 c 层，而 A/B 卷子量的是 `U.parse` + `planOf`。
+  //   于是「换成敌主将队」真实执行是**对的**（8 支围攻敌主将队），卷子却判 0——
+  //   b 层只吐出一个 foeId，没有动作。尺子量错了地方，比被测对象出错更麻烦：
+  //   它会把一条不存在的缺陷写进台账（90 的假挂账就是这么来的）。
+  //   现在这一处判断，submitText 拿去执行、spoken_judge 拿去量分。
+  //
+  // 铁律：**没有后半句就不是改令**。「别追」「别守南桥了」是停下，交给 b 层；
+  //   否则玩家一句"别追"会被改写成一条凭空的新命令。
+  const NEG_REPLACE=/^(别|不用|不要|甭|不必|停止)(再)?(守|驻守|守着|防守|攻击|打|进攻|占领|追|追着|前进|后撤|撤退|撤)(着|了|啦|吧)*(.*)$/;
+  const NEG_NARROW=/^(不用|不要|别|不是)(全军|全体|所有人|大家|各队|全部)(.*)$/;
+  const stripLead=s=>(s||'').replace(/^[，,、。；;：:\s]+/,'').replace(/[。！!，,]+$/,'');
+  // 后半句缺件沿用上一条：改令的本义就是"只说要变的那部分"。
+  //   「骑兵队去就行」没说去哪 → 还是上一条的北桥；「上桥」没说谁去 → 还是上一条那几支。
+  function fillFromTask(cmd,task){
+    if(!task||!cmd)return cmd;
+    if(!cmd.unitIds||!cmd.unitIds.length)cmd.unitIds=task.units.slice();
+    if(!cmd.locId&&!cmd.foeId){
+      if(task.dest&&task.dest.type==='place')cmd.locId=task.dest.id;
+      else if(task.foe)cmd.foeId=task.foe;
+    }
+    return cmd;
+  }
+  // ③ 修正：算出一条"撤掉旧的、改成什么"的新命令文本（不执行）。
+  //   动作沿用上一条，只换地点或目标——玩家说"不对，是南桥"，改的是去哪儿。
+  function reviseText(src){
+    const rv=U.cmdNorm(src||'');
+    const hit=REVISE_RE.exec(rv);
+    if(!hit)return null;
+    const focus=lastLiveTask();
+    if(!focus)return null;
+    // 剥掉修正语，剩下的是新宾语；"是/去/到/往"这类连接字也一并剥
+    const rest=rv.slice(hit[0].length).replace(/^[，,。、\s]+/,'')
+      .replace(/^(是|成|为|去|到|往|在|就|要)/,'');
+    // 反问句不算改令：「不是让你守北桥吗」剥完剩下"让你守北桥吗"，
+    //   它照样能认出地点，照着改就成了一条凭空的多余命令。
+    if(!rest||/[吗呢么？?]/.test(rest))return null;
+    const p=U.parse(rest);            // 只借它认地点/目标，动作以上一条为准
+    const newLoc=p&&p.cmd?p.cmd.locId:null;
+    const newFoe=p&&p.cmd?p.cmd.foeId:null;
+    const kind=focus.kind;
+    const sim=api.sim;
+    const coverAll=(()=>{
+      const live=sim.units.filter(u=>u.hp>0&&!u.isRouted);
+      return live.length&&live.every(u=>focus.units.indexOf(u.id)>=0);
+    })();
+    const who=coverAll?'全军':focus.units.map(id=>{const u=simUnit(id);return u?u.name:id;}).join('、');
+    let newText=null,newName=null;
+    if(newFoe&&(kind==='ATTACK'||kind==='FOLLOW')){
+      newName=U.foeName(newFoe);newText=`${who}攻击${newName}`;
+    }else if(newLoc){
+      const lm=U.landmarkById(newLoc);
+      const verb=U.CMD_VERBS[kind]||U.CMD_VERBS.MOVE;
+      if(lm){newName=lm.name;newText=`${who}${verb}${lm.name}`;}
+    }
+    return newText?{focus,newText,newName}:null;
+  }
+  function correctionOf(src){
+    const n=U.cmdNorm(src||'');
+    if(!n)return null;
+    if(REVOKE_RE.test(n)||REVOKE_RE2.test(n))return {kind:'revoke',cmds:[]};
+    const focus=lastLiveTask();
+    if(!focus)return null;      // 没有上一条 → 不是改令，交回普通解析
+    // ② 否定前令
+    const m=NEG_REPLACE.exec(n)||NEG_NARROW.exec(n);
+    if(m){
+      const rest=stripLead(m[m.length-1]);
+      // 后半句必须**真能解析出动作**：否则「别守南桥了」会被当成"新令＝南桥了"。
+      if(rest){
+        const p=U.parse(rest);
+        if(p&&p.cmd&&p.cmd.action&&!p.clarification_required)
+          return {kind:'replace',focus,rest,cmds:[fillFromTask(p.cmd,focus)]};
+      }
+      return null;              // 没有后半句 → 普通否定（停下），交给 b 层
+    }
+    // ③ 修正
+    const rv=reviseText(src);
+    if(!rv)return null;
+    // 修正产出的是**新命令文本**（执行侧要重走一遍 submitText，才能复用整条校验链）；
+    //   判分侧要的是结构化计划，所以在这里多解一次。多花的是一次 U.parse，毫秒级。
+    let cmds=[];
+    try{
+      const p=U.parse(rv.newText);
+      if(p&&p.cmd&&p.cmd.action)cmds=[p.cmd];
+    }catch(e){/* 解不出就不给判分器计划，执行侧不受影响 */}
+    return {kind:'revise',focus:rv.focus,newText:rv.newText,cmds};
+  }
+
   // ── 追问对话状态机 ──
   // 只挂一条待补全命令。玩家回答缺的那一件即可：
   //   · 回答本身带动作词 → 当成一条新命令重新解析；说"取消"放弃；
@@ -771,58 +864,50 @@
         ui.flush();return;
       }
     }
+    // ── 否定前令（118）：「别守了，上桥」「不用全军，骑兵队去就行」────────────
+    // 与"否定某个地点"不同（「别管桥了，全力打营地」归 b 层的 dismissClause）：
+    //   这里否定的是**上一条的动作本身**，后半句才是玩家真要的那条令。
+    //   以前「别守了，上桥」被读成 STOP —— 8 支部队停在原地，玩家要的明明是走。
+    //   判定在 correctionOf 里（与判分器同源），这里只负责执行。
+    if(!revising){
+      const cor=correctionOf(src);
+      if(cor&&cor.kind==='replace'){
+        const focus=cor.focus;
+        const us=focus.units.map(simUnit).filter(Boolean);
+        // 顺序同撤销：先标任务作废、再停部队（停了会被 syncPhase 判成 done）
+        dropTasks(focus.units);
+        sim.stopUnits(us);
+        const said=`已撤掉${taskLabel(focus)}`;
+        tell(said);
+        const out=execPlan(planOfSteps(cor.cmds),src,{explicit:true});
+        cmdLogCommit({at:sim.simTime,text:src,status:out.status,
+          interp:out.interp,feedback:`${said}。${out.feedback||''}`,mergedFrom:taskLabel(focus)});
+        ui.flush();return;
+      }
+    }
     // ── 修正上一条（85）：「不对，是南桥」────────────────────────────────
     // 与"撤销"的区别：撤销是**不要了**，修正是**要，但换个地方/换个目标**。
     // 判断次序刻意放在撤销之后、待补全追问之前：
     //   ① 撤销有整句式词表，先让位给它；
     //   ② 追问挂起时玩家最常说的就是"不对，是X"，放后面会被当成补充答案吞掉。
     if(!revising){
-      const rv=U.cmdNorm(src);
-      const hit=REVISE_RE.exec(rv);
-      if(hit){
-        const focus=lastLiveTask();
-        if(focus){
-          // 剥掉修正语，剩下的是新宾语；"是/去/到/往"这类连接字也一并剥
-          let rest=rv.slice(hit[0].length).replace(/^[，,。、\s]+/,'')
-            .replace(/^(是|成|为|去|到|往|在|就|要)/,'');
-          // 反问句不算改令：「不是让你守北桥吗」剥完剩下"让你守北桥吗"，
-          //   它照样能认出地点，照着改就成了一条凭空的多余命令。
-          if(rest&&!/[吗呢么？?]/.test(rest)){
-            const p=U.parse(rest);            // 只借它认地点/目标，动作以上一条为准
-            const newLoc=p&&p.cmd?p.cmd.locId:null;
-            const newFoe=p&&p.cmd?p.cmd.foeId:null;
-            const kind=focus.kind;
-            const coverAll=(()=>{
-              const live=sim.units.filter(u=>u.hp>0&&!u.isRouted);
-              return live.length&&live.every(u=>focus.units.indexOf(u.id)>=0);
-            })();
-            const who=coverAll?'全军':focus.units.map(id=>{const u=simUnit(id);return u?u.name:id;}).join('、');
-            let newText=null,newName=null;
-            if(newFoe&&(kind==='ATTACK'||kind==='FOLLOW')){
-              newName=U.foeName(newFoe);newText=`${who}攻击${newName}`;
-            }else if(newLoc){
-              const lm=U.landmarkById(newLoc);
-              const verb=U.CMD_VERBS[kind]||U.CMD_VERBS.MOVE;
-              if(lm){newName=lm.name;newText=`${who}${verb}${lm.name}`;}
-            }
-            if(newText){
-              // 先标任务作废、再停部队（顺序同撤销：停了会被 syncPhase 判成 done），最后下单
-              const us=focus.units.map(simUnit).filter(Boolean);
-              dropTasks(focus.units);
-              sim.stopUnits(us);
-              const said=`已撤掉${taskLabel(focus)}，改${newName}`;
-              tell(said);
-              const before=CMD_LOG.length;
-              revising=true;
-              let r=null;
-              try{ r=submitText(newText); } finally { revising=false; }
-              // 命令日志里记**玩家原话**：历史要能对上他说的那句，不能只留改写后的命令
-              const row=CMD_LOG[CMD_LOG.length-1];
-              if(row&&CMD_LOG.length>before)row.text=src;
-              return r;
-            }
-          }
-        }
+      const rv=reviseText(src);
+      if(rv){
+        const focus=rv.focus;
+        // 先标任务作废、再停部队（顺序同撤销：停了会被 syncPhase 判成 done），最后下单
+        const us=focus.units.map(simUnit).filter(Boolean);
+        dropTasks(focus.units);
+        sim.stopUnits(us);
+        const said=`已撤掉${taskLabel(focus)}，改${rv.newName}`;
+        tell(said);
+        const before=CMD_LOG.length;
+        revising=true;
+        let r=null;
+        try{ r=submitText(rv.newText); } finally { revising=false; }
+        // 命令日志里记**玩家原话**：历史要能对上他说的那句，不能只留改写后的命令
+        const row=CMD_LOG[CMD_LOG.length-1];
+        if(row&&CMD_LOG.length>before)row.text=src;
+        return r;
       }
     }
     if(cmdPending){
@@ -1808,7 +1893,10 @@
         // b 层给 arrow 标记（放箭/齐射/射…），这层就用 d 层的射程查询把目标补上。
         // 以前是回一句"要攻击哪个目标？"，等于让玩家把"眼前的敌人"再说一遍——
         //   而这句话的语义本来就是"别问了，射你能射到的"。
-        if(!foe&&cmd.arrow){
+        // 116：**点了地点就不走这条**。「弓兵队在北桥放箭」是"到那儿打"，不是"就地放箭"——
+        //   走射程分支的话，身边没敌人就回"视野里没有敌军"，而玩家说的是"去北桥打"。
+        //   交给下面 `!foe&&lm` 那条（到点即战：沿途接敌、到点打射程内、无敌则驻守）。
+        if(!foe&&cmd.arrow&&!lm){
           // 102：只射**迷雾里认得的**敌人。以前只判距离，弓兵能隔着山脊打一支
           //   玩家看不见的敌人，回执还把它的名字和距离念出来（审查实测：迷雾 0 条仍报"197.2 格"）。
           const known=knownFoes();
@@ -2164,6 +2252,13 @@
     //   所以"这条命令能做几件事"从今天起是一张能查、能断言的结构，不是散在各分支里的循环。
     OP_OBJ:OP_OBJ,planOf:planOf,planOfSteps:planOfSteps,planOfParallel:planOfParallel,
     planOfRing:planOfRing,splitUnits:splitUnits,assertPlan:assertPlan,planText:planText,
+    // 118：改令判定（契约 §3.6）对判分器开放。三条理由：
+    //   ① 改令的活儿全在 c 层，b 层只吐碎片——判分器只读 b 层就永远量不到（「换成敌主将队」
+    //      真实执行是对的，卷子判 0）；
+    //   ② 判定只此一处，判分器不许自己再写一套正则（90 假挂账的来历）；
+    //   ③ 它是**纯函数**：只读 CTX、只调 U.parse，不 drop、不停部队、不写日志。
+    //      评估台连跑 40 句不会把战场改脏。
+    correctionOf:correctionOf,
     planSelfTest:()=>PLAN_SELFTEST,hasTactic:hasTactic,
     // 96：执行入口。**对外的执行入口只有 execPlanOf**，`issueCommand` 是它内部的单次下发器
     //   （d 层契约是"一条扁平命令"，所以它必须还在）。导出这三样是给闸门量"下发了几次"用的：
