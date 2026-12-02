@@ -110,13 +110,13 @@
         <span><i class="swatch" style="background:#fff2b8"></i>白框闪烁＝措手不及</span>
         <span><i class="swatch" style="background:#7fae7a"></i>簇右侧竖条＝精力（戒备中转金）</span>
         <span><i class="swatch" style="background:#3a443c"></i>迷雾＝未探索/薄雾（友军小视野，敌军只显残影）</span>
-        <span style="opacity:.75"><b>主视图就是主将的视野</b>：一屏 26.7×20 格（每格 30 像素），跟着主将走，不能缩放／平移；全貌只在右下小地图上</span>
+        <span style="opacity:.75"><b>主视图就是主将的视野</b>：一屏 20×15 格，跟着主将走，不能缩放／平移；全貌只在右下小地图上</span>
         <span style="opacity:.75"><b>短令只喊给画面里的部队</b>：「放箭」「冲锋」「往前走」「驻守」「撤退」「戒备」不点名时只对画面内生效（63 起覆盖全部口令）；画面外的部队要点名（「弓兵队放箭」）。「放箭」不用报目标——打射程内最近的那支</span>
         <span><i class="swatch" style="background:#e8d99a"></i>营地 ×3~6（<b>每局随机生成</b>，两岸数量差 ≤1）：控住后营内缓慢回血回气（<b>不再是胜利条件</b>）</span>
         <span><i class="swatch" style="background:#7fb2dc"></i>本营：营内同样回血；被对方占领 → 该方全军士气重挫并持续低迷</span>
         <span><i class="swatch" style="background:#d68d7c"></i>胜负只看主将：任一方主将阵亡即结束（敌方主将＝本营赤旗那支）</span>
         <span style="opacity:.75">选中部队后脚下的虚线＝视野环：缺口就是山脊或树冠挡住的方向</span>
-        <span style="opacity:.75">地图（地形/河道/桥数/营地/本营）每局按种子随机生成：<b>刷新页面换一张图</b>；<code>?seed=数字</code> 可固定同一张图</span>
+        <span style="opacity:.75">地图（地形/河道/桥数/营地/本营）每局按种子随机生成：点右侧<b>「再来一局」换一张图</b>（按住 Shift 点＝同一张图重开）；<code>?seed=数字</code> 可固定同一张图</span>
       </div>
       <div class="cmdlog" id="cmdLogBox">
         <div class="cmdlog-head">
@@ -153,6 +153,7 @@
         <button class="action" id="commanderButton">设为将旗</button>
         <button class="action stop" id="stopButton">停止</button>
         <button class="action" id="absorbButton" title="主将收编周围友军兵力（快捷键 G）：脱离接触、附近无敌军时可用，只抽不走、友军至少留 25%">整队</button>
+        <button class="action" id="restartBtn" title="重开一局并换一张新图；按住 Shift 点＝同一张图重开（复现刚才那局）">再来一局</button>
       </div>
       <div class="status">
         <div class="status-label">战场状态</div>
@@ -160,37 +161,37 @@
         <div id="selectedInfo"></div>
         <div id="warInfo"></div>
       </div>
-      <p class="hint">士气决定伤害（×0.70 ~ ×1.15）。局部以多打少士气升，被包夹、侧后挨打掉得快，低于 25 溃退、退到后方回到 55 才能归队。<b>集结</b>让多支部队各自就位、同组按最慢者配速，到齐后统一进攻，避免添油。将旗给 8 格内友军 +10 士气，将旗阵亡全军 −25。<b>士气跌到“动摇”（&lt;50）部队会抗命拒战</b>，只能先驻守或撤退休整。高地 +8、森林 −4；驻守 +8，强攻持续 −4，撤退 −6。<br><br><b>戒备</b>是一条命令，也是一种消耗：按“戒备”把选中部队转入戒备，<b>正面视野 8 → 10 格、侧面视野变宽、遭遇时不再发懵</b>；代价是行军速度 ×0.8，且持续烧<b>精力</b>（行军 2.2/秒、驻守 1.4/秒、交战 2.6/秒，方块右侧竖条）。精力低于 35 反应变慢，低于 15 会被强制打回常行，要回升到 30 才能重新戒备——所以“全程戒备”在数学上不成立，你得决定哪一段路值得绷紧。友军通报、听见 12 格内的交战声、刚被打中，也会临时抬高戒备（免费，3 秒自己淡出）。<br><br><b>敌情认知</b>分三档，每支部队只管自己看见的敌人。灰点＝<b>未预期</b>（什么都不知道），黄点＝<b>有预期</b>（在戒备，但没看见人，只有最后目击点），红杠＝<b>已目视</b>（亲眼看见，自动摆正正面、士气 +10；有预期 +4）。遭遇时按<b>严重度</b>结算：完全没准备＝全威力 ×1.5、士气 −20、1–2.5 秒反应不过来；戒备充分＝只剩四成、士气 −8，仍然仓促但不再发懵。<b>情报会在友军间通报</b>（11 格内、双方同一套规则），所以队友被咬住，你也会提前有数；12 格内有人开火，附近部队也能听见枪声、把戒备抬起来。接触中断后戒备逐秒回落，约 12 秒跌回未预期，不会全场永久警觉。<b>森林能藏兵</b>：林中目标要贴到 3 格才暴露，从侧翼林子摸过去是拿先手的主要手段。单次伤害封顶在目标最大生命的 40%，防止叠乘一击秒杀。<br><br><b>文字命令</b>：在右侧输入一句话即可下令，例如“枪兵队和骑兵队去北桥”“全军戒备”“弓兵队攻击敌弓兵”“报告”。系统会回显命令解读（保留最近几条，旧的淡出）；缺部队、地点或目标时追问一句——选项带编号，回答“2”“第二个”或“弓兵”这类兵种名都行，说“取消”放弃。<b>组合句</b>可以排队：“枪兵队先去北桥再驻守”，到位后自动执行下一段。<b>“别过河”</b>让部队只在西岸活动（东岸蒙淡红），说“可以过河”解除。常见错字（如“急结”“警备”）会自动纠正并注明。文字与按钮走同一套校验，抗命、地形限制同样生效。</p>
+      <p class="hint"><b>士气</b>决定伤害，线性 ×0.55（崩溃）～ ×1.15（满）；局部以多打少士气升，被多个方向围攻掉得快。士气低于 50 会抗命拒战，低于 25 溃退，退到后方重整才能归队。<b>集结</b>让多支部队各自就位、同组按最慢者配速，到齐后统一进攻，避免添油。<b>将旗</b>给 6 格内友军 +10 士气，主将被击破全军 −15。<br><br><b>戒备</b>是一个开关：开了行军速度 ×0.8、自动摆战斗队形、遇敌算“有预期”；关着撞上就是“未预期”。它<b>不加视野</b>。代价是<b>精力</b>——交战本身 0.7/秒，戒备再按相位附加（推进 1.0、驻守 0.8、打起来 0.3），全力冲锋 4.0/秒；只有静止回 3.0，行军回 0.5。精力低于 35 反应变慢，低于 15 强制打回常行，要回升到 30 才能重新戒备。所以“全程戒备”在数学上不成立，你得决定哪一段路值得绷紧。<br><br><b>敌情只有三档</b>，在第一次看见敌人那一刻定一次：看见时距离 &gt; 8 格＝<b>已发现</b>（从容列阵，不扣士气）；≤ 8 格且当时开着戒备＝<b>有预期</b>（士气 −10）；关着＝<b>未预期</b>（士气 −30）。之后整场遭遇不变，脱敌 6 秒才清零、下一波重新判。这里没有“遭遇伤害倍率”，也没有反应延迟——未预期的代价只有士气。小地图与兵簇上的灰点＝未预期、黄点＝有预期、红杠＝已目视。<br><br><b>视野</b>是几何算出来的：正面 12 格，侧面 8.4 格，背后 4.8 格；站高地上每级 +1.5 格，洼地 −1.5 格；自己站在林子里视距 ×0.55；<b>森林能藏兵</b>，藏在林中的目标要贴到 3 格才暴露，从侧翼林子摸过去是拿先手的主要手段。单次伤害封顶在目标最大生命的 40%，防止叠乘一击秒杀。<br><br><b>文字命令</b>：在右侧输入一句话即可下令，例如“枪兵队和骑兵队去北桥”“全军戒备”“弓兵队攻击敌弓兵”“报告”。系统会回显命令解读（保留最近几条，旧的淡出）；缺部队、地点或目标时追问一句——选项带编号，回答“2”“第二个”或“弓兵”这类兵种名都行，说“取消”放弃。<b>组合句</b>可以排队：“枪兵队先去北桥再驻守”，到位后自动执行下一段。<b>改口也认得</b>：“撤销上一条”“别守了，上桥”“不用全军，骑兵队去就行”。<b>“别过河”</b>让部队只在西岸活动（东岸蒙淡红），说“可以过河”解除。常见错字（如“急结”“警备”）会自动纠正并注明。文字与按钮走同一套校验，抗命、地形限制同样生效。</p>
     </aside>
   </main>
   <!-- 经典 script 标签（非 ES module）：file:// 双击可直接运行，无 CORS 问题。
        加载顺序是依赖顺序：模拟层 → 命令层 → 界面层 → 装配。 -->
   <!-- 世界生成：种子 → 地形/河/桥/营地/本营/出生点/巡逻/地标。必须排在 sim.js 之前（sim 依赖它） -->
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
-       87–95 九轮漏升，线上 A 一度仍是 main.js?v=118，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
+       87–95 九轮漏升，线上 A 一度仍是 main.js?v=120，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=118"></script>
-  <script src="sim.js?v=118"></script>
+  <script src="worldgen.js?v=120"></script>
+  <script src="sim.js?v=120"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=118"></script>
+  <script src="troop.js?v=120"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=118"></script>
-  <script src="understand.js?v=118"></script>
+  <script src="battle_ctx.js?v=120"></script>
+  <script src="understand.js?v=120"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=118"></script>
-  <script src="speech.js?v=118"></script>
-  <script src="adjutant.js?v=118"></script>
-  <script src="intent.js?v=118"></script>
-  <script src="enemy_commander.js?v=118"></script>
-  <script src="ui.js?v=118"></script>
+  <script src="recorder.js?v=120"></script>
+  <script src="speech.js?v=120"></script>
+  <script src="adjutant.js?v=120"></script>
+  <script src="intent.js?v=120"></script>
+  <script src="enemy_commander.js?v=120"></script>
+  <script src="ui.js?v=120"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=118"></script>
-  <script src="main.js?v=118"></script>
+  <script src="voice.js?v=120"></script>
+  <script src="main.js?v=120"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=118"></script>
+  <script type="module" src="semantic.js?v=120"></script>
 </body>
 </html>

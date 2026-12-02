@@ -17,7 +17,9 @@
   'use strict';
 
   const DEFAULTS = {
-    endpoint: 'http://127.0.0.1:8415',
+    endpoint: 'http://127.0.0.1:8415',   // 回退：本机识别服务（只有开发者本机有）
+    preferLocal: true,        // 2026-12-02：优先页面内 wasm 识别，谁打开都能用
+    localEngine: 'asr/asr-engine.js',
     mode: 'ptt',            // 'ptt' 按住说话（默认，最稳）| 'auto' 持续听、静音自动断句
     targetRate: 16000,      // 上行采样率；后端会重采样，所以拿不到 16k 也不影响
     bufferSize: 4096,
@@ -141,9 +143,51 @@
       await transcribe(trim(raw));
     }
 
+    // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 37MB（wasm 11.5 + 模型 25）。
+    // 拿不到就返回 null，退回本机 HTTP 服务——两条路都不通才是真的没语音。
+    let localEngine = null, localTried = false;
+    function ensureLocal() {
+      if (!opt.preferLocal) return Promise.resolve(null);
+      if (localEngine) return Promise.resolve(localEngine);
+      if (localTried) return Promise.resolve(null);
+      localTried = true;
+      if (!env.document || typeof env.document.createElement !== 'function') return Promise.resolve(null);
+      return new Promise((resolve) => {
+        if (globalThis.ASR_LOCAL) { localEngine = globalThis.ASR_LOCAL; return resolve(localEngine); }
+        const s = env.document.createElement('script');
+        s.src = opt.localEngine;
+        s.async = true;
+        s.onload = () => { localEngine = globalThis.ASR_LOCAL || null; resolve(localEngine); };
+        s.onerror = () => resolve(null);     // 缺文件不算错误，回退即可
+        env.document.head.appendChild(s);
+      });
+    }
+
+    function deliver(text, meta, myGen) {
+      if (myGen !== gen) return;           // 过期结果：这一趟的麦克风已经被新的一趟接替
+      lastText = text;
+      setState('listening', meta);
+      if (text) emit('text', { text, raw: text, ms: meta.ms, audioMs: meta.audio_ms });
+      else emit('text', { text: '', empty: true });   // 空识别也通知，便于界面提示"没听清"
+    }
+
     async function transcribe(samples) {
       const myGen = gen;                 // 102：这一句属于第几代麦克风
       setState('transcribing');
+
+      const local = await ensureLocal();
+      if (local) {
+        try {
+          if (!local.isReady()) setState('transcribing', { loading: true });   // 首次加载，界面要说明
+          const r = await local.transcribe(samples, rate);
+          deliver(r.text, { ms: r.ms, audio_ms: r.audioMs }, myGen);
+          return;
+        } catch (e) {
+          // 页面内引擎坏了（产物缺失、内存不足）：记一笔，继续走 HTTP，不把玩家卡死
+          lastError = { message: '页面内识别不可用，改用本地服务：' + String(e && e.message || e) };
+        }
+      }
+
       const wav = encodeWav(samples, rate);
       const ctl = typeof env.AbortController === 'function' ? new env.AbortController() : null;
       const timer = ctl ? setTimeout(() => ctl.abort(), opt.requestTimeoutMs) : null;
@@ -156,12 +200,7 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `识别服务返回 ${res.status}`);
-        const text = String(data.text || '').trim();
-        if (myGen !== gen) return;       // 过期结果：这一趟的麦克风已经被新的一趟接替
-        lastText = text;
-        setState('listening', { ms: data.ms, audio_ms: data.audio_ms });
-        if (text) emit('text', { text, raw: text, ms: data.ms, audioMs: data.audio_ms });
-        else emit('text', { text: '', empty: true });   // 空识别也通知，便于界面提示"没听清"
+        deliver(String(data.text || '').trim(), { ms: data.ms, audio_ms: data.audio_ms }, myGen);
       } catch (e) {
         if (myGen !== gen) return;
         lastError = { message: e && e.name === 'AbortError' ? '识别超时' : String(e && e.message || e) };
@@ -268,6 +307,7 @@
       AudioContext: window.AudioContext || window.webkitAudioContext,
       fetch: (...a) => fetch(...a),
       AbortController: typeof AbortController !== 'undefined' ? AbortController : undefined,
+      document: window.document,
     });
   }
 })();

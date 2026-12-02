@@ -235,7 +235,9 @@
       let h='';
       if(state==='unsupported')h=(detail&&detail.message)||'浏览器不支持录音（需要麦克风 + 本地 http 打开）。打字下令不受影响。';
       else if(state==='arming')h='正在请求麦克风权限…';
-      else if(state==='transcribing')h='本地识别中…';
+      else if(state==='transcribing')h=(detail&&detail.loading)
+        ? '首次使用要下载语音模型（约 37MB），下载一次以后走缓存…'
+        : '识别中…';
       else if(state==='error')h=(detail&&detail.message)||'语音不可用';
       else if(state==='listening'&&detail&&detail.hint)h=detail.hint;
       voiceHintEl.textContent=h;
@@ -1406,9 +1408,13 @@
     // 覆盖层回到屏幕坐标画：胜负横幅、小地图都跟相机无关，缩放里画会跑偏
     ctx.setTransform(1,0,0,1,0,0);
     if(S.result){
-      ctx.fillStyle='rgba(15,20,18,.72)';ctx.fillRect(0,canvas.height/2-40,canvas.width,80);
+      ctx.fillStyle='rgba(15,20,18,.78)';ctx.fillRect(0,canvas.height/2-46,canvas.width,92);
       ctx.fillStyle=S.result==='WIN'?'#b6dd8c':'#e19a86';ctx.font='600 22px "Microsoft YaHei UI",sans-serif';ctx.textAlign='center';
-      ctx.fillText(`${S.resultWhy||''} · ${S.result==='WIN'?'我方胜利':'战斗失败'}`,canvas.width/2,canvas.height/2+8);ctx.textAlign='left';
+      ctx.fillText(`${S.resultWhy||''} · ${S.result==='WIN'?'我方胜利':'战斗失败'}`,canvas.width/2,canvas.height/2-2);
+      // 119：结算后要能继续玩。提示与右侧按钮同步，别让玩家只能去刷地址栏。
+      ctx.fillStyle='rgba(230,236,228,.82)';ctx.font='13px "Microsoft YaHei UI",sans-serif';
+      ctx.fillText('点右侧「再来一局」换一张新图；按住 Shift 点＝同一张图重开',canvas.width/2,canvas.height/2+26);
+      ctx.textAlign='left';
     }
     drawMinimap();
   }

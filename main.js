@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-01 118';
+  const BUILD = '2026-12-02 120';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -203,6 +203,28 @@
     });
   }
   try { wireVoice(); } catch (e) { try { UI.setVoiceState('error', { message: String(e && e.message || e) }); } catch (_) {} }
+
+  // ── 再来一局（119）────────────────────────────────────────────────
+  // 以前打完一局只有一句"刷新页面可再来一局"，试玩的人得自己去刷地址栏，而且刷新后
+  // 浏览器往往带回同一个 URL——想换图还得自己删 seed 参数。这里给一个按钮：
+  //   普通点击＝去掉 ?seed= 重载（无参时 sim 每局随机，见 worldgen 的种子优先级）；
+  //   按住 Shift＝把当前种子写回 ?seed= 重载（同一张图，用来复现或重打）。
+  // 用 location.replace 而不是 reload：不在历史里堆一堆战局，后退键仍能回上一页。
+  // 刻意不做"原地重建整局"：sim/worldgen 的初始化把地基常量按引用捕获，运行时重建
+  // 要改十几处闭包（56 的注释里写着"灌 terrain 用的是已建好的数组，不换引用"）。
+  // 重载是唯一零风险的重开路径，代价只是重新加载一次脚本。
+  function wireRestart(){
+    const b = document.getElementById('restartBtn');
+    if (!b || !b.addEventListener) return;
+    b.addEventListener('click', ev => {
+      const u = new URL(location.href);
+      const keep = !!(ev && ev.shiftKey);
+      if (keep) u.searchParams.set('seed', SIM.SEED);
+      else u.searchParams.delete('seed');
+      location.replace(u.toString());
+    });
+  }
+  try { wireRestart(); } catch (_) {}
 
   let lastTime=performance.now();
   function tick(now){

@@ -129,7 +129,16 @@ async function match(text){
     note(`语义匹配已就绪：${corpus.length} 条说法（其中实体模板 ${reg.enemies.length * 3 + reg.landmarks.length * 3} 条），`
        + '本地 bge-small-zh（不精确的表达也能懂个大概；规则解析仍优先）。');
   }catch(e){
-    // 加载失败（file:// 直开、文件缺失等）不算错误：demo 照常玩，只是没有这层兜底
-    note(`语义匹配不可用（${String(e && e.message || e).slice(0, 200)}），继续按规则解析。`);
+    // 加载失败（file:// 直开、文件缺失、模型没随发布集上线）不算错误：demo 照常玩，只是没有这层兜底。
+    // 119：**"环境不具备"不许往界面上说话**。文件头声明的口径就是"静默缺席"，实现却在 catch 里
+    //   统一 note 一条红字，于是线上每位访客首屏都挂着一句
+    //   「语义匹配不可用（… vendor/ort-wasm-simd-threaded.jsep.mjs）」——
+    //   而 models/ 与 vendor/ort-wasm* 都被 .gitignore 排除（`scripts/publish.py` 的注释也写明
+    //   "天然排除 models/ 与 wasm"），所以线上**必然**走这条路：那条红字是常态，不是异常。
+    //   现在只把"模型在、推理真出错"往界面说；文件/运行时缺失只留控制台一行。
+    const msg = String(e && e.message || e);
+    const missing = /Failed to fetch|dynamically imported|no available backend|Cannot find|ENOENT|404/i.test(msg);
+    if (missing) { try { console.info('[semantic] 本地语义层缺席（模型或 wasm 未随页面部署），按纯规则解析：', msg.slice(0, 200)); } catch (_) {} }
+    else note(`语义匹配不可用（${msg.slice(0, 200)}），继续按规则解析。`);
   }
 })();
