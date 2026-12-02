@@ -102,6 +102,9 @@
   }
   function pump(force) {
     if (!act) return;
+    // 124：冲锋中摇杆只**微调航向**，不再重新下令——
+    //   否则推一下摇杆就等于把冲锋令换成普通移动，冲锋会被自己踩掉。
+    if (SIM.chargeState && SIM.chargeState()) { SIM.chargeSteer(vx, vy); return; }
     const u = SIM.commander;
     if (!u || u.hp <= 0 || u.isRouted) return;
     const now = performance.now();
@@ -115,6 +118,8 @@
   function stopDrive() {
     act = false; vx = 0; vy = 0;
     setKnob(0, 0);
+    // 124：冲锋不因松手而停（它是技能，不是摇杆），松手只是不再改方向。
+    if (SIM.chargeState && SIM.chargeState()) return;
     const u = SIM.commander;
     if (u) { try { SIM.driveStop(u); } catch (_) {} }
   }
@@ -169,6 +174,83 @@
     mic.addEventListener('pointerleave', release);
   }
 
+  // ── 主将状态技能键（124）：冲锋 / 跟随 / 戒备 ────────────────────────
+  // 手机上**没有选中概念**，所以这三个键的作用对象与桌面不同，各自说清楚：
+  //   冲锋＝主将队自己（124 拍板：按键控制主将队，语音命令下属部队）；
+  //   跟随＝一个开关，管圈内的部队；戒备＝全军（没有选中，就按"全军"下，与"全军戒备"同口径）。
+  const btnCharge = $('mCharge'), btnFollow = $('mFollow'), btnStance = $('mStance');
+  function paintSkills() {
+    if (btnFollow && SIM.followState) {
+      const st = SIM.followState();
+      btnFollow.classList.toggle('selected', !!st.on);
+      btnFollow.textContent = st.on ? (st.count ? `跟随 ${st.count}` : '跟随中') : '跟随';
+    }
+    if (btnCharge && SIM.chargeState) {
+      const st = SIM.chargeState();
+      btnCharge.classList.toggle('selected', !!st);
+      btnCharge.textContent = st ? `冲 ${st.run}/${st.max}` : '冲锋';
+    }
+    if (btnStance) {
+      const live = SIM.units.filter(u => u.hp > 0 && !u.isRouted);
+      const on = live.length > 0 && live.every(u => u.stance === 'FORMED');
+      btnStance.classList.toggle('selected', on);
+      btnStance.textContent = on ? '收队' : '戒备';
+      // 已发现敌军那一波收不了队：置灰，不做"点了没反应"的假按钮（与桌面同一条判据）
+      const sealed = on && live.every(u => u.meet === '已发现');
+      btnStance.disabled = !!sealed;
+    }
+  }
+  function allLive(){ return SIM.units.filter(u => u.hp > 0 && !u.isRouted); }
+  if (btnFollow) btnFollow.addEventListener('click', ev => {
+    ev.preventDefault();
+    if (SIM.followToggle) SIM.followToggle(!(SIM.followState && SIM.followState().on));
+    paintSkills();
+  });
+  if (btnStance) btnStance.addEventListener('click', ev => {
+    ev.preventDefault();
+    const live = allLive();
+    if (!live.length) return;
+    if (live.every(u => u.stance === 'FORMED')) SIM.stanceUnitsOff(live);
+    else SIM.stanceUnitsOn(live);
+    paintSkills();
+  });
+  if (btnCharge) {
+    let aiming = false;
+    // 方向＝主将→手指。与桌面同一条规则（UI.aimMove 一处定义），这里只把手指映射过去。
+    const move = ev => {
+      if (!aiming) return;
+      ev.preventDefault();
+      UI.aimMove(ev.clientX, ev.clientY);
+    };
+    const up = ev => {
+      if (!aiming) return;
+      aiming = false;
+      btnCharge.classList.remove('aiming');
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      UI.aimRelease();
+      paintSkills();
+    };
+    btnCharge.addEventListener('pointerdown', ev => {
+      ev.preventDefault();
+      if (!UI.aimBegin) return;
+      // 冲锋中再按一次＝收住
+      if (SIM.chargeState && SIM.chargeState()) {
+        if (SIM.chargeStop) SIM.chargeStop(SIM.commander, '收住冲锋');
+        paintSkills();
+        return;
+      }
+      aiming = true;
+      btnCharge.classList.add('aiming');
+      try { btnCharge.setPointerCapture(ev.pointerId); } catch (_) {}
+      UI.aimBegin();
+      window.addEventListener('pointermove', move, { passive: false });
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    }, { passive: false });
+  }
+
   // ── 右上角：全图 / 切电脑版 ─────────────────────────────────────
   const mapBtn = $('mMap'), deskBtn = $('mDesk');
   if (mapBtn) mapBtn.addEventListener('click', ev => { ev.preventDefault(); try { UI.toggleMap(); } catch (_) {} });
@@ -196,6 +278,8 @@
     if (body) body.classList.toggle('m-routed', u.hp <= 0 || !!u.isRouted);
   }
   setInterval(hud, 250);
+  // 124：技能键的外观（跟随中/冲锋中/戒备中）跟着规则层走，250ms 一次够用
+  setInterval(paintSkills, 250);
 
   // ── 尺寸与方向 ───────────────────────────────────────────────────
   let resizeT = 0;

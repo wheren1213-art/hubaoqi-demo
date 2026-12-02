@@ -222,6 +222,9 @@
     };
   }
   let hoverTile = null;   // 鼠标当前指着的格：格线隐藏后，这是"点哪一格"的唯一视觉依据
+  // 124：冲锋瞄准中的方向（{dx,dy} 已归一）。null＝没在瞄。
+  //   **必须在这一层声明**：draw() 会读它，若声明放在下面的接线区，首帧 draw 就撞 TDZ。
+  let aim = null;
 
   // selected＝详情面板正在看的（可以是任何友军）；selection＝真正受令的（只能是主将）。
   // 两者分开是这套指挥权模型的地基，见下方 selectUnit / syncAuthority。
@@ -254,7 +257,7 @@
     else if(toasts.length)show(toasts[toasts.length-1]);
   }
   function lastToast(){return S.peekLastToast();}
-  function refresh(){renderList();updateInfo();draw();}
+  function refresh(){renderList();updateInfo();draw();refreshFollow();refreshCharge();}
   // 回显留存（D）：不再只留最后一条，追加保留最近 4 条，旧的逐级淡出——
   // "报告"这类多行内容不会被下一条命令立刻冲掉。textContent 仍是全部文字拼接，测试照常可读。
   function echo(t){
@@ -1291,6 +1294,33 @@
     ctx.textBaseline='alphabetic';
   }
 
+  // 124：冲锋瞄准箭头。画在世界坐标里（与兵同一个 transform），所以随镜头/缩放一起动。
+  //   长度用 S.CHARGE.MAX_TILES——**上限由规则给，箭头只负责把它画出来**，
+  //   界面不自己定"能冲多远"。
+  function drawChargeAim(){
+    const c=S.commander, T=S.TILE;
+    const maxTiles=(S.CHARGE&&S.CHARGE.MAX_TILES)||12;
+    const ox=c.x*T+T/2, oy=c.y*T+T/2, len=maxTiles*T;
+    const ex=ox+aim.dx*len, ey=oy+aim.dy*len;
+    const a=Math.atan2(aim.dy,aim.dx);
+    ctx.save();ctx.lineCap='round';
+    ctx.strokeStyle='rgba(240,200,110,.20)';ctx.lineWidth=9;
+    ctx.beginPath();ctx.moveTo(ox,oy);ctx.lineTo(ex,ey);ctx.stroke();
+    ctx.strokeStyle='rgba(244,214,132,.88)';ctx.lineWidth=2.2;
+    ctx.beginPath();ctx.moveTo(ox,oy);ctx.lineTo(ex,ey);ctx.stroke();
+    ctx.fillStyle='rgba(244,214,132,.95)';
+    ctx.beginPath();
+    ctx.moveTo(ex,ey);
+    ctx.lineTo(ex-Math.cos(a-0.42)*13, ey-Math.sin(a-0.42)*13);
+    ctx.lineTo(ex-Math.cos(a+0.42)*13, ey-Math.sin(a+0.42)*13);
+    ctx.closePath();ctx.fill();
+    // 每 3 格一个点，玩家读得出"这一冲有多远"
+    ctx.fillStyle='rgba(244,214,132,.45)';
+    for(let i=3;i<maxTiles;i+=3){
+      ctx.beginPath();ctx.arc(ox+aim.dx*i*T, oy+aim.dy*i*T, 1.8, 0, Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+  }
   function draw(){
     const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
     fxT0 = fxT;
@@ -1619,6 +1649,9 @@
       ctx.fillStyle='#e0c25f';ctx.font=`600 ${10/cam.zoom}px "Microsoft YaHei UI",sans-serif`;ctx.textAlign='center';
       ctx.fillText('?',cx,cy+3.5);ctx.textAlign='left';
     }
+    // 124：冲锋瞄准指示（从主将脚下拉出的箭头）。画在世界坐标里，
+    //   所以放在 setTransform 归屏幕之前——它必须跟着主将/镜头走，不能是屏幕上的一个固定贴图。
+    if(aim&&S.commander&&S.commander.hp>0)drawChargeAim();
     // 覆盖层回到屏幕坐标画：胜负横幅、小地图都跟相机无关，缩放里画会跑偏
     ctx.setTransform(1,0,0,1,0,0);
     if(S.result){
@@ -2232,6 +2265,79 @@
     else S.stanceUnitsOn(live);
     flush();refresh();
   });
+  // ── 124：跟随（开关）与冲锋（按住拖方向、松手释放）─────────────────
+  // 跟随不进 refreshStance：它与戒备不互斥，是两个独立开关。
+  const followButton=document.getElementById('followButton');
+  function refreshFollow(){
+    const followButton=document.getElementById('followButton');
+    if(!followButton||!S.followState)return;
+    const st=S.followState();
+    followButton.classList.toggle('selected',!!st.on);
+    followButton.textContent=st.on?(st.count?`跟随中 ${st.count}`:'跟随中'):'跟随';
+    followButton.title=st.on
+      ? `跟随开着：主将 ${st.radius} 格内的部队自动跟上，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离。再按一次关掉。`
+      : `跟随（快捷键 F）：开启后主将 ${st.radius} 格内的部队自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
+  }
+  if(followButton)followButton.addEventListener('click',()=>{
+    if(!S.followToggle)return;
+    S.followToggle(!(S.followState&&S.followState().on));
+    flush();refresh();
+  });
+  // 冲锋：按下开始瞄，拖动改方向（方向＝主将→指针），松手释放；拖不到 1.5 格算取消。
+  //   为什么不做成"点一下进入选方向模式"：那样要多一次点击，而且手机上没有 Esc 可取消。
+  // 瞄准：方向＝**从主将指向指针在世界里的位置**。桌面与手机同一条规则——
+  //   按住冲锋键不放、拖到想冲的方向、松手。拖得离主将不足 1.5 格算取消，
+  //   免得"手抖点了一下按钮"就把主将冲出去。
+  function aimBegin(){ aim=null; }
+  function aimMove(clientX,clientY){
+    if(!S.commander||S.commander.hp<=0){aim=null;return;}
+    const rect=canvas.getBoundingClientRect();
+    const sx=(clientX-rect.left)*(canvas.width/(rect.width||canvas.width));
+    const sy=(clientY-rect.top)*(canvas.height/(rect.height||canvas.height));
+    const w=screenToWorld(sx,sy);
+    const dx=w.x-(S.commander.x+0.5)*S.TILE, dy=w.y-(S.commander.y+0.5)*S.TILE;
+    if(Math.hypot(dx,dy)<S.TILE*1.5){if(aim){aim=null;draw();}return;}
+    const l=Math.hypot(dx,dy);
+    aim={dx:dx/l,dy:dy/l};
+    draw();   // 箭头要跟着指针动，不等下一帧（主循环是 dirty 驱动，这里必须自己催）
+  }
+  function aimRelease(){
+    const a=aim; aim=null;
+    if(a&&S.chargeStart){S.chargeStart(a.dx,a.dy);}
+    else if(!a)show('按住冲锋键往外拖出方向，再松手。');
+    flush();refresh();
+  }
+  function aimCancel(){ if(aim){aim=null;draw();} }
+  const chargeButton=document.getElementById('chargeButton');
+  function refreshCharge(){
+    const chargeButton=document.getElementById('chargeButton');
+    if(!chargeButton||!S.chargeState)return;
+    const st=S.chargeState();
+    chargeButton.classList.toggle('selected',!!st);
+    chargeButton.textContent=st?`冲锋中 ${st.run}/${st.max}`:'冲锋';
+  }
+  if(chargeButton){
+    let dragging=false;
+    const move=e=>{ if(!dragging)return; aimMove(e.clientX,e.clientY); };
+    const up=()=>{
+      if(!dragging)return;
+      dragging=false;
+      window.removeEventListener('pointermove',move);
+      window.removeEventListener('pointerup',up);
+      window.removeEventListener('pointercancel',up);
+      if(aim)aimRelease(); else { aimCancel(); refresh(); }
+    };
+    chargeButton.addEventListener('pointerdown',ev=>{
+      ev.preventDefault();
+      if(!S.chargeStart)return;
+      // 冲锋中再按一次＝收住（不做单向门）
+      if(S.chargeState&&S.chargeState()){S.chargeStop&&S.chargeStop(S.commander,'收住冲锋');flush();refresh();return;}
+      dragging=true;aimBegin();
+      window.addEventListener('pointermove',move);
+      window.addEventListener('pointerup',up);
+      window.addEventListener('pointercancel',up);
+    });
+  }
   document.getElementById('commanderButton').addEventListener('click',()=>{
     if(!selected||selected.hp<=0){show('请先选择一支存活部队。');return;}
     if(S.commander===selected){show(`${selected.name}已经是将旗。`);return;}
@@ -2330,6 +2436,9 @@
     zoomView:()=>ZOOM_VIEW, viewTiles, followCommander,
     // 123：手机端入口（只有 mobile.js 调）。桌面端一次都不调，画布仍是 800×600。
     layout,setLabelScale:s=>{labelScale=Number(s)>0?Number(s):1;},
+    // 124：冲锋瞄准（桌面按钮与手机按钮共用同一套，方向规则只在这里定义一次）
+    aimBegin,aimMove,aimRelease,aimCancel,
+    aimDir:()=>aim,
     // 63：地形烘图的体检口（测试用）——建了几次、烘出来多大。烘图是"每帧省 7000 次 fillRect"的
     //   全部依据，所以它必须能被独立验证，而不是只能靠肉眼看帧率。
     terrainStats:()=>({built:terrainBuilds,w:terrainCache?terrainCache.width:0,h:terrainCache?terrainCache.height:0,

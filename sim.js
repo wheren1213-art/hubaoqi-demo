@@ -1975,6 +1975,8 @@
     return !!u.targetId||u.state==='接敌停步'||isEngaged(u);
   }
   function orderMove(unit,x,y){
+    // 124：玩家点名要去某处＝脱离跟随（语音/打字都算）。
+    followDetach(unit);
     // 122：先记"下这道令的时候它是不是正被咬住"——下面几行会把 targetId/state 改掉。
     const engagedNow=willStand(unit);
     const path=findPath(unit,sxOf(unit),syOf(unit),x,y);
@@ -2021,6 +2023,7 @@
     return true;
   }
   function orderAttack(unit,target,silent){
+    followDetach(unit);                                  // 124：点名开打＝脱离跟随
     if(unit.isRouted){if(!silent)toast(`${unit.name}正在溃退，士气恢复前无法接收新命令。`);return false;}
     // 抗命：士气垮了的部队会拒绝进攻，只肯守或退
     if(unit.morale<MORALE.DEFY_AT){
@@ -2064,6 +2067,7 @@
   // 跟随/护卫（"跟着枪兵队/保护弓兵"）：u.goal={follow:目标}。
   // 每帧：距目标 >keepDist → 朝它走；≤keepDist → 停。护卫模式额外索敌（接近被护卫者 2 格的敌人）。
   function followUnit(list,target,escort){
+    detachFollow(list);                                  // 124：点名跟随＝换成它自己的目标
     const live=list.filter(u=>u.hp>0&&!u.isRouted&&u!==target);
     if(!live.length){toast('没有可执行跟随的部队。');return {n:0,failed:0};}
     // 停距按序分层（2026-10-28 ㊷）：都取 2.5 时几支部队会挤在同一格上，
@@ -2421,6 +2425,7 @@
   // "骑兵去东南森林"会落在林边而不是报错）。返回 {n, failed} 供命令日志归类。
   function groupAssign(list,cx,cy,kind,opts){
     opts=opts||{};
+    detachFollow(list);                                  // 124：群体命令同样优先于跟随
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     if(!live.length){toast('选中的部队已阵亡或正在溃退，无法受命。');return {n:0,failed:0};}
     if(opts.strictSingle&&live.length===1){
@@ -2504,6 +2509,7 @@
     return best;
   }
   function orderAttackGroup(list,target){
+    detachFollow(list);                                  // 124
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     if(!live.length){toast('选中的部队已阵亡或正在溃退，无法受命。');return {ok:0,defied:0};}
     if(live.length===1){const ok=orderAttack(live[0],target);return {ok:ok?1:0,defied:0};}
@@ -2527,6 +2533,8 @@
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     let ok=0,tired=0,locked=0;
     for(const u of live){
+      // 124：列阵与冲锋互斥——按戒备就把冲锋收住，不做一个"两边都开着"的假状态。
+      if(u.charge)chargeStop(u,'转入列阵，冲锋收住');
       if(u.stance==='FORMED'){ok++;continue;}
       // 2026-11-23：**未预期遇敌的部队开不了**。整场遭遇都不能列阵，这是埋伏真正的惩罚；
       //   `updateStanceAuto` 下一步也会把它按回去，所以这里直接拒，不做一个点了没反应的假按钮。
@@ -2553,8 +2561,9 @@
     return {n,seen};
   }
   function stopUnits(list){
+    detachFollow(list);                                  // 124：喊停也算命令
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
-    for(const u of live){u.path=[];u.targetId=null;u.order=null;u.hold=null;u.rallyId=null;u.goal=null;u.state='待命';}
+    for(const u of live){u.charge=null;u.breakout=false;u.path=[];u.targetId=null;u.order=null;u.hold=null;u.rallyId=null;u.goal=null;u.state='待命';}
     toast(live.length>1?`${live.length} 支部队停止行动。`:(live.length?`${live[0].name}停止行动，保持当前位置。`:'没有可停止的部队。'));
     return live.length;
   }
@@ -2597,7 +2606,182 @@
     if(unit.order==='MOVE'){unit.order=null;unit.hold=null;unit.state='待命';}
     unit.targetId=null;unit.goal=null;unit.breakout=false;unit.spd=0;
   }
+  // ── 跟随圈（2026-12-02 124，主将状态技能键）─────────────────────────
+  // 上司 124 拍板：跟随开启时，主将周围 8 格内的部队自动跟随主将行动，主将冲锋时跟着冲；
+  //   语音/打字的命令优先级更高，被点名的部队脱离跟随。
+  // 与「说一句『骑兵队跟着我』」的关系：那是**点名单支的持续跟随**（followUnit/followStep）；
+  //   本开关只是"按圈批量下同一条令"，复用同一套 followStep——不另写第二套跟随逻辑。
+  //   所以跟随的手感（2.5/3.6/4.7 格分层停距、射程内有敌就地还手）与点名跟随时一模一样。
+  const FOLLOW = {
+    RADIUS: 8,        // 进圈线（暂定，上司说可调）
+    EXIT: 9.5,        // 出圈线。与进圈线**故意不同**：同一个数会让站在边界上的部队每步进出一次
+    TICK: 0.3,        // 多久扫一次（与 A* 重算节奏同量级，不必每帧扫）
+  };
+  let followOn = false, followClock = 0;
+  // 摘出一个单位的跟随标记。**只清自己开的那道 FOLLOW 令**：
+  //   如果它已经因为别的原因换了令（点名移动、驻守），把 order 清掉就是把它弄停了。
+  function followDetach(u){
+    if(!u || !u.following)return;
+    u.following=false;
+    if(u.order==='FOLLOW' && !u.charge){u.order=null;u.goal=null;u.path=[];u.targetId=null;u.state='待命';}
+  }
+  // 显式命令的入口调它：语音/打字的命令优先于跟随（124 拍板）。戒备不算命令——
+  //   跟随与戒备不互斥，那是玩家手里的两个独立开关。
+  function detachFollow(list){
+    for(const u of (list||[]))followDetach(u);
+  }
+  function followAttach(u, idx){
+    if(!u || u===commander || u.hp<=0 || u.isRouted || u.charge)return false;
+    u.following=true;
+    u.goal={follow:commander.id, keepDist:2.5+idx*1.1, escort:false};
+    u.rallyId=null;u.syncId=null;u.targetId=null;u.hold=null;u.order='FOLLOW';
+    return true;
+  }
+  // 谁会被圈进来：**手里没活的**才归队。正在执行点名命令（移动/进攻/驻守/撤退）的不抢——
+  //   玩家刚说过话，跟随不该当场把它顶掉。
+  function followFree(u){
+    if(!u.order || u.order==='FOLLOW')return true;
+    if(u.order==='MOVE' && !u.path.length && !u.hold)return true;   // 走到了、站在那儿
+    if(u.order==='ATTACK' && !u.path.length && !u.targetId)return true;
+    return false;
+  }
+  function followSync(dt){
+    if(!followOn)return;
+    // 主将没了，跟随就失去对象：整圈一起解除，不留一批 order=FOLLOW 的部队永远"跟随待命"。
+    if(!commander || commander.hp<=0 || commander.isRouted){followToggle(false, '主将已阵亡，跟随自动解除');return;}
+    followClock += dt;
+    if(followClock < FOLLOW.TICK)return;
+    followClock = 0;
+    let idx = 0;
+    for(const u of units){
+      if(u===commander)continue;
+      if(u.hp<=0 || u.isRouted){u.following=false;continue;}
+      const d = distance(u, commander);
+      if(u.following){
+        if(d > FOLLOW.EXIT)followDetach(u);          // 掉出圈外：原地待命，不再追
+      } else if(d <= FOLLOW.RADIUS && followFree(u)){
+        followAttach(u, idx);
+      }
+      if(u.following)idx++;
+    }
+  }
+  // 开关。on 时说一句为什么；off 时把圈里的人都放下（不是杀掉它们，是撒手）。
+  function followToggle(on, why){
+    if(on && (!commander || commander.hp<=0)){toast('主将已阵亡，无法下达跟随。');return false;}
+    followOn = !!on;
+    followClock = 0;
+    if(!followOn){
+      let n = 0;
+      for(const u of units)if(u.following){followDetach(u);n++;}
+      if(n && !why)toast(`${n} 支部队解除跟随，就地待命。`);
+      if(why)toast(why);
+      return true;
+    }
+    followSync(FOLLOW.TICK);   // 立刻扫一次，别等下一个 0.3 秒
+    const n = units.filter(u=>u.following).length;
+    toast(n
+      ? `${n} 支部队开始跟随：跟着主将走，主将冲锋时一起冲；点名叫到谁，谁就脱离跟随。`
+      : `已开启跟随：主将 ${FOLLOW.RADIUS} 格内的部队会自动跟上。现在身边没有可跟的部队。`);
+    return true;
+  }
+  // ── 冲锋（124）：一个属性、两个入口 ─────────────────────────────────
+  // 上司原话：「都是冲锋，是同一个属性，语音命令的是下属部队，自己操作是控制主将队」。
+  //   所以这里**不新造数值**：速度沿用 RUSH.SPEED_MULT、体力沿用 STAMINA.CHARGE，
+  //   与语音「全军冲锋」是同一笔账。区别只有两个：① 多了方向；② 收场条件不同——
+  //   语音那道是「接战即收」，主将自己这道是「冲到精力见底」（124 拍板）。
+  const CHARGE = {
+    MIN_START: 45,          // 起冲线：低于这条不给冲，否则"按了就停"像个坏按钮
+    END: STAMINA.REARM,     // 收场线：精力掉到 30（与"撑不起列阵"同一条线）
+    MAX_TILES: 12,          // 兜底上限。满精力按 4/秒能冲 17 秒≈75 格（跨三分之一地图），
+                            //   那不是"冲锋"是"迁都"，所以加一条距离上限；两个数都可调。
+    REPUSH: 0.18,           // 重设目标的节奏，与摇杆同一量级
+  };
+  function chargeStop(u, why){
+    const c = u || commander;
+    if(!c || !c.charge)return false;
+    const wasLead = (c === commander);
+    c.charge = null;
+    c.breakout = false;
+    if(c.order==='MOVE' && !c.path.length){c.order=null;c.state='待命';}
+    // 跟随圈里的冲锋是**继承来的**：主角一收，它们全部跟着收，不留一批还在加速的部队。
+    if(wasLead){
+      for(const o of units)if(o.charge && o.charge.inherit){o.charge=null;}
+      if(why && why==='精力见底')toast(`主将精力见底（${Math.round(c.stamina)}），冲锋收住。`);
+      else if(why && why==='冲出去了')toast('主将冲出预定距离，收住。');
+    }
+    return true;
+  }
+  function chargeStart(dx, dy){
+    const c = commander;
+    if(!c || c.hp<=0 || c.isRouted){toast('主将已阵亡，无法冲锋。');return false;}
+    if(c.charge)return chargeStop(c, '收住冲锋');       // 同一个键再按一次＝收（单向门不留）
+    const len = Math.hypot(dx, dy);
+    if(!(len>1e-4)){toast('请拖出一个方向再松手。');return false;}
+    if(c.stamina < CHARGE.MIN_START){
+      toast(`精力不足（${Math.round(c.stamina)}/${CHARGE.MIN_START}），现在冲不起来。歇一会儿再冲。`);
+      return false;
+    }
+    // 列阵与冲锋互斥（124 拍板）：开冲就收列阵，冲的时候不能再吃戒备的 ×0.8。
+    //   109 起「冲锋自动转列阵」的老规矩在这里被显式盖掉——上司这一轮把它改成了互斥。
+    if(c.stance==='FORMED'){c.stance='LOOSE';syncFormation(c);}
+    c.rush = false; c.rushTarget = null;                // 与语音那道冲锋不叠乘（同一属性，只算一次）
+    c.charge = {dx:dx/len, dy:dy/len, fromX:c.x, fromY:c.y, pushAt:-1, inherit:false};
+    c.order='MOVE';c.hold=null;c.goal=null;c.targetId=null;c.following=false;c.rallyId=null;c.syncId=null;
+    driveStep(c, c.charge.dx, c.charge.dy);
+    c.breakout = true;                                  // 冲锋不许被"站住打"钉住（与突围同一条理由）
+    // 跟随的部队一起冲（124：「主将冲锋时也跟随冲锋」）。只给跟随圈内的，
+    //   圈外的一律不动——它们是玩家另外下的命令或守后方的。
+    let n = 0;
+    for(const u of units){
+      if(u===commander || !u.following || u.hp<=0 || u.isRouted)continue;
+      u.charge = {dx:c.charge.dx, dy:c.charge.dy, inherit:true};
+      u.breakout = true;
+      n++;
+    }
+    toast(`主将冲锋${n?`，${n} 支部队跟着冲`:''}：精力 ${Math.round(c.stamina)}，冲到 ${CHARGE.END} 或 ${CHARGE.MAX_TILES} 格自动收；列阵已解除。`);
+    return true;
+  }
+  // 摇杆微调航向（124）：冲锋中推摇杆改方向，但不能原地掉头（夹角限制在 90° 以内）。
+  function chargeSteer(dx, dy){
+    const c = commander;
+    if(!c || !c.charge)return false;
+    const len = Math.hypot(dx, dy);
+    if(!(len>1e-4))return false;
+    const ux = dx/len, uy = dy/len;
+    // 只允许左右各 90° 之内：想调头就得先收住再冲，否则"冲锋"就变成了自由驾驶。
+    const dot = ux*c.charge.dx + uy*c.charge.dy;
+    if(dot < -0.05)return false;
+    c.charge.dx = ux; c.charge.dy = uy;
+    c.charge.pushAt = -1;                               // 下一步立刻按新方向重设目标
+    for(const o of units)if(o.charge && o.charge.inherit){o.charge.dx=ux;o.charge.dy=uy;}
+    return true;
+  }
+  function chargeTick(u){
+    if(!u || !u.charge)return;
+    if(u.charge.inherit){
+      // 跟随继承来的冲锋：走法仍由 followStep 管，这里只负责"它的精力也烧完了就脱队"
+      if(u.stamina <= CHARGE.END)u.charge = null;
+      return;
+    }
+    if(u.hp<=0 || u.isRouted){chargeStop(u,'阵亡或溃退');return;}
+    if(u.stamina <= CHARGE.END){chargeStop(u,'精力见底');return;}
+    const run = Math.hypot(u.x-u.charge.fromX, u.y-u.charge.fromY);
+    if(run >= CHARGE.MAX_TILES){chargeStop(u,'冲出去了');return;}
+    if(!u.path.length || simTime-u.charge.pushAt >= CHARGE.REPUSH){
+      driveStep(u, u.charge.dx, u.charge.dy);
+      u.charge.pushAt = simTime;
+      u.breakout = true;                                // driveStep 会按 willStand 重算，这里盖回去
+    }
+  }
+  function followState(){return {on:followOn, radius:FOLLOW.RADIUS, count:units.filter(u=>u.following).length};}
+  function chargeState(){
+    const c = commander;
+    if(!c || !c.charge)return null;
+    return {dx:c.charge.dx, dy:c.charge.dy, stamina:Math.round(c.stamina),
+      run:+Math.hypot(c.x-c.charge.fromX, c.y-c.charge.fromY).toFixed(2), max:CHARGE.MAX_TILES};
+  }
   function retreatUnits(list){
+    detachFollow(list);                                  // 124：撤退优先于跟随
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     let ok=0;for(const u of live)if(orderRetreat(u,true))ok++;
     toast(ok?`${ok} 支部队向本方后方撤退。`:'没有部队能够撤退（找不到可用路线）。');
@@ -3209,7 +3393,9 @@
     if(u.isRouted){
       if(u.stance!=='LOOSE'){u.stance='LOOSE';changed=true;}
     } else if(u.meet==='已发现'){
-      if(u.stance!=='FORMED'&&u.stamina>=STAMINA.REARM){u.stance='FORMED';changed=true;}
+      // 124：列阵与冲锋互斥——正在冲的部队不许被这条自动规则强行列阵（否则同一步里
+      //   又开了戒备，速度 ×1.5×0.8，玩家看到的是"冲了但没快"，而按钮上写着冲锋）。
+      if(!u.charge&&u.stance!=='FORMED'&&u.stamina>=STAMINA.REARM){u.stance='FORMED';changed=true;}
     } else if(u.meet==='未预期'){
       if(u.stance!=='LOOSE'){u.stance='LOOSE';changed=true;}
     }
@@ -3239,7 +3425,7 @@
     let d=0;
     if(phase==='fight')d+=STAMINA.FIGHT;        // 交战本身，不问姿态
     if(stanceOn(u))d+=STAMINA.GUARD[phase];     // 戒备附加
-    if(u.rush)d+=STAMINA.CHARGE;                // 全力冲锋
+    if(u.rush||u.charge)d+=STAMINA.CHARGE;      // 全力冲锋（124：主将自己的冲锋同一笔账）
     // 加速行军：**只在真走的时候收**（与"兵不动就不该付费"一致）。停下＝回到 0，
     //   按 RECOVER[still]=3.0 回体力——这就是"加速两段路、中间歇一歇"能成立的原因。
     //   正在冲锋时不叠加：速度没叠（见移动链），费用也不该叠，否则同一段路收两份钱。
@@ -3532,6 +3718,11 @@
       for(const u of allUnits){
         if(u.goal&&u.hp>0&&!u.isRouted&&!u.path.length&&!u.goal.follow)goalStep(u);
       }
+      // 0.5) 124：跟随圈与冲锋。都必须在移动之前——
+      //   跟随要先把这一拍的路径给到，冲锋要先把方向重设好；晚一步就是
+      //   "主将已经走了一格、跟着的人还站在原地"。
+      followSync(dt);
+      for(const u of allUnits)if(u.charge)chargeTick(u);
       // 1) 移动：双方通用
       for(const u of allUnits){
         if(u.hp<=0||!u.path.length)continue;moving=true;
@@ -3572,7 +3763,9 @@
           if(u.stance==='FORMED')baseSpeed*=.8;
           // 全力冲锋的即时收益：速度 +50%。代价在别处收（体力 4/秒 + 破阵），这里只管快。
           //   与戒备可叠加（×1.5×0.8=1.2）——"又要快又要戒备"本来就该两头付费。
-          if(u.rush)baseSpeed*=RUSH.SPEED_MULT;
+          // 124：主将自己的冲锋（u.charge）与语音那道（u.rush）是**同一个属性**，
+          //   所以这里同一条式子；两者不会同时挂着（chargeStart 会把 rush 清掉）。
+          if(u.rush||u.charge)baseSpeed*=RUSH.SPEED_MULT;
           // 101 加速行军：常行的 1.2 倍。**与冲锋不叠乘**（1.8 倍没人定过，只会让冲锋失去存在理由）：
           //   已经在冲就以冲锋为准，加速那一档被盖住、也不再单独扣 2.0。
           else if(u.forced)baseSpeed*=FORCED.SPEED_MULT;
@@ -4164,6 +4357,9 @@
     condMet,setHoldFire,exposed,setArmed,foeMatchesKind,watchersOf,
     groupAssign,ringPositions,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
     driveStep,driveStop,            // 123：手机端摇杆直控（静默版移动，松手即停）
+    // 124：主将状态技能键——跟随圈与方向冲锋（同一个冲锋属性，两个入口）
+    FOLLOW,CHARGE,followToggle,followState,followSync,detachFollow,
+    chargeStart,chargeSteer,chargeStop,chargeState,
     setRiverBan,setCapture,CAPTURE,resolveCapture,captureRoll,
     // 98：全力冲锋开关；100 轮起 SPEED_MULT 真被移动链读（+50%），不再是占位
     RUSH,setRush,
