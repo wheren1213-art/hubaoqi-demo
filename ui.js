@@ -2116,6 +2116,18 @@
       // 121：M ＝ 全图开关；Esc ＝ 关掉它。小地图点击是另一个入口，两条都走 openMap/closeMap。
       if(key==='m'||key==='M'){ toggleMap(); return; }
       if(key==='Escape'&&mapOpen){ closeMap(); return; }
+      // 124：桌面端的冲锋微调。手机有摇杆，桌面没有——但"能转弯不能掉头"这条规则两边都得能用到，
+      //   所以方向键/WASD 在这里映射成同一个 chargeSteer（判据仍在 sim 里，界面不重复那 90°）。
+      //   只在冲锋中接管：平时方向键什么都不做（62 起方向键平移已经删掉，这里不会跟它打架）。
+      if(S.chargeState&&S.chargeState()&&S.chargeSteer){
+        const kd={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0],
+                  w:[0,-1],s:[0,1],a:[-1,0],d:[1,0]}[key.length===1?key.toLowerCase():key];
+        if(kd){
+          e.preventDefault&&e.preventDefault();
+          if(S.chargeSteer(kd[0],kd[1]))refreshCharge();
+          return;
+        }
+      }
       // 62 起只剩一个相机键：R ＝ 把画面拽回主将（验收模式下 R 也一样回到主将）。
       //   方向键平移整条去掉了——画面就是主将的视野，没有"把眼睛移开"这回事。
       if(key==='r'||key==='R'){ camFollow=true; zoomOverride=0; resetCamera(); draw(); return; }
