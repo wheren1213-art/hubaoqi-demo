@@ -2180,14 +2180,18 @@
   }
   function clearLog(){CMD_LOG=[];cmdLogPersist();if(onLogChange)onLogChange();}
 
-  function wire(handles){
-    api=handles;
-    U.initRegistry({
+  // 121：实体表要能被**重新注入**。玩家在开局改部队名，而 b 层的别名表是在 wire 那一刻建的，
+  //   不重注的话「一队」得等刷新页面才认得。抽成一个函数给 wire 与 rebind 共用——
+  //   写第二份映射就必然与第一份漂移（90 假挂账、118 判分器是同一个教训）。
+  let wired=null;
+  function registryPayload(handles){
+    return {
       // 83：`role` / `person` 一起注入。b 层不许读 SIM，所以"谁是主将"这件事必须
       //   从这条唯一注入路径过去（原来只有 id/name，b 层根本不知道有主将这回事）。
       // 85：`type`（兵种）同理——「所有枪兵」要展开成哪几支，是**编成事实**，
       //   不能让 b 层按名字里有没有"枪"字去猜（主将队叫「主将队」，它也是枪兵）。
-      units:handles.sim.units.map(u=>({id:u.id,name:u.name,role:u.role||null,person:u.person||null,type:u.type||null})),
+      units:handles.sim.units.map(u=>({id:u.id,name:u.name,aliases:(u.aliases||[]).slice(),
+        role:u.role||null,person:u.person||null,type:u.type||null})),
       enemies:handles.sim.enemies.map(e=>({id:e.id,name:e.name,role:e.role||null,person:e.person||null})),
       // 83：主将画面（`viewTiles()` 折出来的格范围）+ 友军此刻的站位。地名分不开时按这两样收窄——
       //   62 定的"短令只对画面内部队有效"用的是同一个矩形，这里只是让地名也认同一套坐标。
@@ -2199,7 +2203,11 @@
       //   营地归属会变，所以 places 是**函数**：每次解析都现取（"敌人占的营地"才追得上局势）。
       landmarks:handles.sim.LANDMARKS.map(l=>Object.assign({},l)),
       places:()=>handles.sim.read.places()
-    });
+    };
+  }
+  function wire(handles){
+    api=handles;wired=handles;
+    U.initRegistry(registryPayload(handles));
     // 84：把 CTX 的**只读视图**交给 b 层。传函数不传对象——phase 每 tick 都在变。
     U.wireCtx(ctxView);
     // 86：BattleContext 注入通道。同样传函数（每次现装配），且**这一轮 b 层不消费**——
@@ -2211,6 +2219,10 @@
       log:()=>CMD_LOG.slice(),counts:cmdLogCounts,clearLog:clearLog,
       queue:()=>activeQueue?queueInfo():null};
   }
+  // 121：改完部队名重注实体表。**只重注**，不动 CTX / 队列 / 日志——
+  //   玩家改名不该把正在执行的那条命令清掉，也不该让命令日志多一条记录。
+  function rebind(){ if(wired) U.initRegistry(registryPayload(wired)); }
+
   // 队列对外的样子（测试与副将读它）：等在第几段、在等什么、挂了多久。
   //   不暴露 plan 本体——外部要的是"当前状态"，不是可以改的内部结构。
   function queueInfo(){
@@ -2239,6 +2251,9 @@
 
   globalThis.CMD={
     wire:wire,submit:submitText,tick:tickQueue,queue:()=>activeQueue,
+    // 121：改名后重注实体表（界面在确认改名后调用）。别拿 U.initRegistry 直接注——
+    //   那要自己重排一份映射，等于复制 wire 里的注入清单。
+    rebind:rebind,
     // 78：队列的对外读数（等待哪一段、等什么、挂多久）。外部读这个，不要读 plan 本体。
     queueInfo:queueInfo,condText:condText,stepArrived:stepArrived,gateOpen:gateOpen,
     // 84：任务上下文（Tasking）的对外读数。和 queueInfo 一个道理：给界面与真机脚本读，

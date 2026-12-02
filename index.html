@@ -64,6 +64,72 @@
     #voiceBtn.error { border-color:#c8543f; color:#f0b6ab; }
     #voiceBtn[disabled] { opacity:.4; }
     #voiceHint { color:#879568; font-size:11px; line-height:1.5; margin-top:4px; }
+    /* 开屏提示（120b）：进来先把三件事说清——怎么走、怎么下令、按住 Ctrl 说话。
+       里面必须写明"第一次要下载语音模型"，因为那是首载最大的一段等待（37MB），
+       不写玩家就会把等待当成卡死，直接关页面。 */
+    #intro { position:fixed; inset:0; z-index:60; display:grid; place-items:center; padding:18px;
+             background:rgba(9,13,12,.84); transition:opacity .22s ease; }
+    #intro.gone { opacity:0; pointer-events:none; }
+    body.intro-open { overflow:hidden; }
+    .intro-card { width:min(540px,94vw); max-height:92vh; overflow:auto; background:#222a2b;
+                  border:1px solid #59664e; border-radius:10px; box-shadow:0 24px 64px #000a; padding:22px 24px; }
+    .intro-card h2 { margin:0 0 4px; font-size:19px; font-weight:650; letter-spacing:.04em; }
+    .intro-sub { margin:0 0 16px; color:#91a883; font-size:12px; line-height:1.6; }
+    .intro-list { display:grid; gap:9px; margin:0 0 16px; padding:0; list-style:none;
+                  font-size:13px; line-height:1.6; color:#d5dccc; }
+    .intro-list b { color:#f0ecdc; font-weight:600; }
+    .intro-key { display:inline-block; padding:1px 7px; margin:0 1px; border:1px solid #7d8a6a;
+                 border-bottom-width:2px; border-radius:4px; background:#2f3931; color:#eae6d1; font-size:12px; }
+    .intro-note { margin:0 0 14px; padding:10px 12px; border-left:2px solid #c9a94e; background:#2a2b24;
+                  font-size:12px; line-height:1.65; color:#c3c8b6; }
+    .intro-note b { color:#e8cf85; }
+    #introVoice { margin:0 0 16px; padding:10px 12px; min-height:56px; border:1px dashed #48534a;
+                  border-radius:6px; background:#1e2523; font-size:12px; line-height:1.6; color:#aab4a8; }
+    #introVoice .heard { color:#e8e4d7; }
+    #introVoice .bad { color:#e09a86; }
+    #introVoice .ok { color:#a9c98a; }
+    .intro-actions { display:flex; justify-content:flex-end; gap:8px; }
+    .intro-actions button.action { padding:9px 18px; font-size:13px; }
+    /* 部队设置（121）：开局先给部队起名。旧名留成别名，所以改名不会把已有的说法讲坏。 */
+    #unitSetup { position:fixed; inset:0; z-index:62; display:grid; place-items:center; padding:18px;
+                 background:rgba(9,13,12,.86); }
+    #unitSetup[hidden] { display:none; }
+    body.sheet-open { overflow:hidden; }
+    .unit-setup-card { width:min(580px,94vw); max-height:92vh; overflow:auto; background:#222a2b;
+                       border:1px solid #59664e; border-radius:10px; box-shadow:0 24px 64px #000a; padding:20px 22px; }
+    .unit-setup-card h2 { margin:0 0 4px; font-size:18px; font-weight:650; letter-spacing:.04em; }
+    .unit-rows { display:grid; gap:0; margin:12px 0 6px; }
+    .unit-row { display:grid; grid-template-columns:26px 92px minmax(0,1fr); gap:8px; align-items:center;
+                padding:7px 0; border-bottom:1px solid #333c38; }
+    .unit-row:last-child { border-bottom:none; }
+    .unit-icon { width:22px; height:22px; border-radius:4px; display:grid; place-items:center;
+                 font-size:12px; font-weight:700; color:#121714; }
+    .unit-kind { font-size:11px; color:#9eaa9f; }
+    .unit-row input { width:100%; background:#1c2325; border:1px solid #59664e; border-radius:5px;
+                      color:#e8e4d7; padding:6px 8px; font:inherit; font-size:13px; }
+    .unit-row input:focus { outline:none; border-color:#a9bd83; }
+    .unit-row input.bad { border-color:#c8543f; }
+    .unit-alias { grid-column:2/-1; font-size:10.5px; color:#879568; min-height:12px; margin-top:-2px; }
+    #unitSetupErr { color:#e09a86; font-size:12px; min-height:16px; margin:6px 0 10px; }
+    /* 全图（121）：小地图只有 240×180，地名看不清；这里摊开一张，鼠标移上去报地名。 */
+    #mapOverlay { position:fixed; inset:0; z-index:58; display:grid; place-items:center; padding:18px;
+                  background:rgba(8,11,10,.9); }
+    #mapOverlay[hidden] { display:none; }
+    .map-card { width:min(1040px,96vw); max-height:94vh; display:flex; flex-direction:column;
+                background:#1d2422; border:1px solid #59664e; border-radius:10px;
+                box-shadow:0 24px 64px #000b; padding:10px 12px 12px; }
+    .map-head { display:flex; align-items:center; gap:10px; margin-bottom:8px; }
+    .map-head h3 { margin:0; font-size:14px; font-weight:650; color:#dfe6d2; white-space:nowrap; }
+    .map-head .map-sub { flex:1; min-width:0; font-size:11px; color:#8fa083; line-height:1.5; }
+    .map-body { position:relative; min-height:0; }
+    #mapCanvas { width:100%; height:auto; border:1px solid #4d5a4b; border-radius:6px;
+                 background:#1a201d; cursor:crosshair; }
+    #mapTip { position:absolute; pointer-events:none; padding:3px 8px; border-radius:5px;
+              background:rgba(12,16,14,.94); border:1px solid #6d7d5f; color:#eee8d4;
+              font-size:12px; line-height:1.45; white-space:nowrap; }
+    #mapTip[hidden] { display:none; }
+    #mapTip small { color:#9db08c; font-size:10.5px; }
+    @media(max-width:900px){ #mapOverlay{padding:8px} .map-head .map-sub{display:none} }
     .cmdlog { margin-top:10px; border-top:1px solid #414b46; padding-top:8px; }
     .cmdlog-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     #cmdLogStats { color:#9eaa9f; font-size:11px; flex:1; min-width:120px; }
@@ -83,14 +149,53 @@
     @media(max-width:900px){.app{grid-template-columns:1fr}.panel{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.panel h2,.panel>p,.hint{grid-column:1/-1}.unit-list{grid-column:1}.actions{grid-column:2;align-content:start}.status{grid-column:1/-1}}
   </style>
 </head>
-<body>
+<body class="intro-open">
+  <!-- 开屏提示（120b）：默认显示，点「开始游戏」或按 Enter 关掉。
+       语音自检区在开屏里就能用：按住 Ctrl 说一句，识别结果就地显示，
+       第一次的 37MB 下载进度也显示在这里——不必让玩家先猜、先进局。 -->
+  <div id="intro">
+    <div class="intro-card">
+      <h2>冷兵器战术指挥 · 试玩</h2>
+      <p class="intro-sub">你是主将。全军听你的话，但得先让他们听懂你说什么。</p>
+      <ul class="intro-list">
+        <li><b>点地图</b>＝主将过去；<b>点敌军</b>＝打它</li>
+        <li><b>打字下令</b>，如「枪兵队和骑兵队去北桥」「全军戒备」「报告」</li>
+        <li><b>按住 <span class="intro-key">Ctrl</span> 说话</b>，松开即下令（也可以按住下面面板里的 🎤 按钮）</li>
+        <li><b>看全图</b>＝点右下小地图，或按 <span class="intro-key">M</span>；鼠标移到哪片地就报哪片的名字（<span class="intro-key">Esc</span> 关）</li>
+      </ul>
+      <p class="intro-note">
+        <b>第一次按住 Ctrl，要先下载语音模型（约 37MB），请等十几秒。</b><br>
+        下面这一栏会显示下载进度和识别结果；下过一次就有浏览器缓存，之后按下去 0.3 秒出字。
+        不想用语音就完全不用管它，打字下令一样能玩。
+      </p>
+      <div id="introVoice">按住 <span class="intro-key">Ctrl</span> 试一句，比如「报告」——识别结果会显示在这里。</div>
+      <div class="intro-actions">
+        <button class="action" id="introStart">下一步：给部队起名</button>
+      </div>
+    </div>
+  </div>
+  <!-- 部队设置（121）：语音自检之后、开局之前。名字会记住（localStorage），
+       旧名字自动留成别名——「骑兵队」改叫「一队」，两种叫法都认。 -->
+  <div id="unitSetup" hidden>
+    <div class="unit-setup-card">
+      <h2>给部队起个顺口的名字</h2>
+      <p class="intro-sub">不填就用原名。改完旧名字照样认得：把「骑兵队」改叫「一队」，说「骑兵队」和「一队」都指它。</p>
+      <div class="unit-rows" id="unitRows"></div>
+      <p id="unitSetupErr"></p>
+      <div class="intro-actions">
+        <button class="action" id="unitSetupReset">恢复原名</button>
+        <button class="action" id="unitSetupSkip">先不改</button>
+        <button class="action" id="unitSetupSave">开始游戏</button>
+      </div>
+    </div>
+  </div>
   <main class="app">
     <section class="board-wrap">
       <div class="topline"><h1>冷兵器战术指挥 · 战术演示</h1><span class="badge">士气 / 集结 / 将旗 / 抗命 / 戒备 / 认知 / 巡逻 / 文字命令 / 战争迷雾</span><span id="buildTag" style="margin-left:auto;font-size:11px;opacity:.65;white-space:nowrap">版本加载中</span></div>
       <div class="mapview">
         <canvas id="map" width="800" height="600" aria-label="俯视战场地图（主将视野）"></canvas>
-        <canvas id="minimap" width="240" height="180" aria-label="小地图：整个战场全貌，黄框为主将视野；点蓝点可查看该部队"></canvas>
-        <div id="camHint">主视图＝主将视野，不能缩放／平移：点空地＝过去 · 点敌军＝打它 · 全貌看右下小地图 · 小地图点蓝点＝看那支部队 · R 回到主将 · G 整队（主将收编身边友军兵力）</div>
+        <canvas id="minimap" width="240" height="180" aria-label="小地图：整个战场全貌，黄框为主将视野；点蓝点可查看该部队，点其他位置打开全图"></canvas>
+        <div id="camHint">主视图＝主将视野，不能缩放／平移：点空地＝过去 · 点敌军＝打它 · 全貌看右下小地图（点它或按 M 打开全图，鼠标移上去看地名） · 小地图点蓝点＝看那支部队 · R 回到主将 · G 整队（主将收编身边友军兵力）</div>
       </div>
       <div class="legend">
         <span><i class="swatch" style="background:#82935a"></i>平地</span>
@@ -102,7 +207,7 @@
         <span><i class="swatch" style="background:#b9a37a"></i>道路</span>
         <span><i class="swatch" style="background:#478ac2"></i>己方</span>
         <span><i class="swatch" style="background:#ba594b"></i>敌军</span>
-        <span><i class="swatch" style="background:#9ac77e"></i>簇上方＝生命条，其下＝士气条</span>
+        <span><i class="swatch" style="background:#9ac77e"></i>簇上方＝名字牌（兵种字＋队名），其下＝生命条，再下＝士气条</span>
         <span><i class="swatch" style="background:#e8c65a"></i>金框方块＝主将（银框＝随军将领）</span>
         <span><i class="swatch" style="background:#7d8a80"></i>灰点＝未预期</span>
         <span><i class="swatch" style="background:#e0c25f"></i>黄点＝有预期（戒备中）</span>
@@ -154,6 +259,7 @@
         <button class="action stop" id="stopButton">停止</button>
         <button class="action" id="absorbButton" title="主将收编周围友军兵力（快捷键 G）：脱离接触、附近无敌军时可用，只抽不走、友军至少留 25%">整队</button>
         <button class="action" id="restartBtn" title="重开一局并换一张新图；按住 Shift 点＝同一张图重开（复现刚才那局）">再来一局</button>
+        <button class="action" id="unitNamesBtn" title="改部队名字（旧名字仍认）。改完立刻生效，不用刷新">部队名</button>
       </div>
       <div class="status">
         <div class="status-label">战场状态</div>
@@ -164,34 +270,48 @@
       <p class="hint"><b>士气</b>决定伤害，线性 ×0.55（崩溃）～ ×1.15（满）；局部以多打少士气升，被多个方向围攻掉得快。士气低于 50 会抗命拒战，低于 25 溃退，退到后方重整才能归队。<b>集结</b>让多支部队各自就位、同组按最慢者配速，到齐后统一进攻，避免添油。<b>将旗</b>给 6 格内友军 +10 士气，主将被击破全军 −15。<br><br><b>戒备</b>是一个开关：开了行军速度 ×0.8、自动摆战斗队形、遇敌算“有预期”；关着撞上就是“未预期”。它<b>不加视野</b>。代价是<b>精力</b>——交战本身 0.7/秒，戒备再按相位附加（推进 1.0、驻守 0.8、打起来 0.3），全力冲锋 4.0/秒；只有静止回 3.0，行军回 0.5。精力低于 35 反应变慢，低于 15 强制打回常行，要回升到 30 才能重新戒备。所以“全程戒备”在数学上不成立，你得决定哪一段路值得绷紧。<br><br><b>敌情只有三档</b>，在第一次看见敌人那一刻定一次：看见时距离 &gt; 8 格＝<b>已发现</b>（从容列阵，不扣士气）；≤ 8 格且当时开着戒备＝<b>有预期</b>（士气 −10）；关着＝<b>未预期</b>（士气 −30）。之后整场遭遇不变，脱敌 6 秒才清零、下一波重新判。这里没有“遭遇伤害倍率”，也没有反应延迟——未预期的代价只有士气。小地图与兵簇上的灰点＝未预期、黄点＝有预期、红杠＝已目视。<br><br><b>视野</b>是几何算出来的：正面 12 格，侧面 8.4 格，背后 4.8 格；站高地上每级 +1.5 格，洼地 −1.5 格；自己站在林子里视距 ×0.55；<b>森林能藏兵</b>，藏在林中的目标要贴到 3 格才暴露，从侧翼林子摸过去是拿先手的主要手段。单次伤害封顶在目标最大生命的 40%，防止叠乘一击秒杀。<br><br><b>文字命令</b>：在右侧输入一句话即可下令，例如“枪兵队和骑兵队去北桥”“全军戒备”“弓兵队攻击敌弓兵”“报告”。系统会回显命令解读（保留最近几条，旧的淡出）；缺部队、地点或目标时追问一句——选项带编号，回答“2”“第二个”或“弓兵”这类兵种名都行，说“取消”放弃。<b>组合句</b>可以排队：“枪兵队先去北桥再驻守”，到位后自动执行下一段。<b>改口也认得</b>：“撤销上一条”“别守了，上桥”“不用全军，骑兵队去就行”。<b>“别过河”</b>让部队只在西岸活动（东岸蒙淡红），说“可以过河”解除。常见错字（如“急结”“警备”）会自动纠正并注明。文字与按钮走同一套校验，抗命、地形限制同样生效。</p>
     </aside>
   </main>
+  <!-- 全图（121）：点小地图（蓝点以外）或按 M 打开；鼠标移到哪片地就报哪片名字；✕ 或 Esc 关。 -->
+  <div id="mapOverlay" hidden>
+    <div class="map-card">
+      <div class="map-head">
+        <h3>战场全图</h3>
+        <span class="map-sub">鼠标移到任意区域看名称 · 黄框＝主将此刻看到的那块 · 按 M 或 Esc 关闭</span>
+        <button class="action mini" id="mapClose" aria-label="关闭地图">✕ 关闭</button>
+      </div>
+      <div class="map-body">
+        <canvas id="mapCanvas" width="960" height="720" aria-label="战场全图（不含缩放）：地形、营地、本营、部队与主将视野框"></canvas>
+        <div id="mapTip" hidden></div>
+      </div>
+    </div>
+  </div>
   <!-- 经典 script 标签（非 ES module）：file:// 双击可直接运行，无 CORS 问题。
        加载顺序是依赖顺序：模拟层 → 命令层 → 界面层 → 装配。 -->
   <!-- 世界生成：种子 → 地形/河/桥/营地/本营/出生点/巡逻/地标。必须排在 sim.js 之前（sim 依赖它） -->
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
-       87–95 九轮漏升，线上 A 一度仍是 main.js?v=120，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
+       87–95 九轮漏升，线上 A 一度仍是 main.js?v=121，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=120"></script>
-  <script src="sim.js?v=120"></script>
+  <script src="worldgen.js?v=121"></script>
+  <script src="sim.js?v=121"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=120"></script>
+  <script src="troop.js?v=121"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=120"></script>
-  <script src="understand.js?v=120"></script>
+  <script src="battle_ctx.js?v=121"></script>
+  <script src="understand.js?v=121"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=120"></script>
-  <script src="speech.js?v=120"></script>
-  <script src="adjutant.js?v=120"></script>
-  <script src="intent.js?v=120"></script>
-  <script src="enemy_commander.js?v=120"></script>
-  <script src="ui.js?v=120"></script>
+  <script src="recorder.js?v=121"></script>
+  <script src="speech.js?v=121"></script>
+  <script src="adjutant.js?v=121"></script>
+  <script src="intent.js?v=121"></script>
+  <script src="enemy_commander.js?v=121"></script>
+  <script src="ui.js?v=121"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=120"></script>
-  <script src="main.js?v=120"></script>
+  <script src="voice.js?v=121"></script>
+  <script src="main.js?v=121"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=120"></script>
+  <script type="module" src="semantic.js?v=121"></script>
 </body>
 </html>

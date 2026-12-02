@@ -80,7 +80,7 @@
     function load() {
       if (loadPromise) return loadPromise;
       loadPromise = (async () => {
-        setProgress({ state: 'loading' });
+        setProgress({ state: 'loading', phase: 'engine' });
 
         // ① emscripten 的 Module 必须先于胶水脚本存在
         const Module = window.Module = window.Module || {};
@@ -107,12 +107,15 @@
         if (!createPath || !createFile) throw new Error('wasm 未导出 FS 接口');
         createPath('/', 'models', true, true);
 
-        const sizes = [];
+        // 进度必须**跨文件累加**：以前这里写的是 progress.loaded + 0，永远报 0，
+        // 界面上"下载中"却没有数字，看起来像卡住。loaded 是已落盘字节，跨文件累加。
+        let doneBytes = 0;
         for (const f of opt.files) {
-          const bytes = await fetchToFs(f, '/models/' + f, (got, total) => {
-            sizes.push(total || 0);
-            setProgress({ state: 'downloading', loaded: progress.loaded + 0, total: progress.total });
+          const bytes = await fetchToFs(f, '/models/' + f, (got) => {
+            setProgress({ state: 'downloading', file: f, loaded: doneBytes + got });
           });
+          doneBytes += bytes.length;
+          setProgress({ state: 'downloading', file: f, loaded: doneBytes });
           createFile('/models', f, bytes, true, true, true);
         }
 

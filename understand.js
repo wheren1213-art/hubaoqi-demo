@@ -238,7 +238,10 @@
   //   `unitWords()` 里认得的词。改名只解决"显示成什么"，解决不了"叫得响不响"。
   function unitWords(){
     const t={};
-    for(const u of REG.units)t[u.id]=[u.name,...(UNIT_ALIASES[u.id]||[])];
+    // 121：`aliases` 是玩家改名留下的旧名（c 层在改名时写进去、经 initRegistry 注进来）。
+    //   它和 UNIT_ALIASES 是两件事：后者是**兵种**的叫法（枪兵/长枪兵），前者是**这支部队**
+    //   曾经叫什么。两样都得能叫得响，否则「改成『一队』之后，『骑兵队』就没人应了」。
+    for(const u of REG.units)t[u.id]=[u.name,...(u.aliases||[]),...(UNIT_ALIASES[u.id]||[])];
     const mine=myCommander();
     if(mine)t[mine.id]=[...(t[mine.id]||[]),...ROLE_SELF_WORDS];
     if(REG.units.length)t.ALL=UNIT_ALIASES.ALL;
@@ -249,6 +252,43 @@
   function foeName(id){const e=REG.enemies.find(x=>x.id===id);return e?e.name:id;}
   function landmarkById(id){return REG.landmarks.find(l=>l.id===id)||null;}
   function landmarkNames(){return REG.landmarks.map(l=>l.name);}
+
+  // ── 部队改名闸（121）──────────────────────────────────────────────
+  // 玩家可以给自己的部队起名（「骑兵队」改叫「一队」），旧名自动留成别名（见 unitWords）。
+  //   所以这里只挡一类事：**新名字把话讲乱**。
+  //   撞名的后果不是显示难看，是解析歧义——「骑兵队去北桥」在两支同名部队之间分不开，
+  //   c 层只能回一句"要哪一支"，而玩家刚亲手起的名字，他会认为系统坏了。
+  // 校验放在 b 层：它手里有全部词表（兵种别名、主将身份词、敌军叫法），
+  //   界面只负责把 reason 显示出来，不自己写一套规则（第二套规则必然和第一套漂移）。
+  const NAME_MAX_LEN=6;
+  const NAME_CHARS=/^[\u4e00-\u9fa5A-Za-z0-9]+$/;
+  function checkUnitRename(id,name){
+    const raw=String(name==null?'':name).trim();
+    const self=REG.units.find(u=>u.id===id);
+    if(!self)return{ok:false,reason:'没有这支部队'};
+    if(!raw)return{ok:false,reason:'名字不能为空'};
+    if(raw.length>NAME_MAX_LEN)return{ok:false,reason:`最多 ${NAME_MAX_LEN} 个字`};
+    if(!NAME_CHARS.test(raw))return{ok:false,reason:'只用汉字、字母或数字'};
+    // "敌"开头是敌军的构词法（敌骑兵队）；允许它等于把两边的叫法搅在一起
+    if(/^敌/.test(raw))return{ok:false,reason:'「敌」开头是敌军的叫法'};
+    if(UNIT_ALIASES.ALL.indexOf(raw)>=0)return{ok:false,reason:`「${raw}」指的是全军`};
+    if(ROLE_SELF_WORDS.indexOf(raw)>=0&&self.role!=='commander'){
+      return{ok:false,reason:`「${raw}」是主将的叫法`};
+    }
+    for(const u of REG.units){
+      if(u.id===id)continue;
+      const words=[u.name,...(u.aliases||[]),...(UNIT_ALIASES[u.id]||[]),
+        ...(u.role==='commander'?ROLE_SELF_WORDS:[])];
+      if(words.indexOf(raw)>=0)return{ok:false,reason:`「${raw}」已经是${u.name}的叫法`};
+    }
+    for(const e of REG.enemies){
+      const words=[e.name,...(FOE_ALIASES[e.id]||[])];
+      // 只比**整词相等**：敌军叫「敌骑兵队」，它天然包含「骑兵队」——
+      //   用包含判会把"改回骑兵队"这种最正常的事挡掉。
+      if(words.indexOf(raw)>=0)return{ok:false,reason:`「${raw}」和敌军叫法撞了`};
+    }
+    return{ok:true,value:raw};
+  }
 
   // ── 角色称呼：主将（83）──────────────────────────────────────────
   // 主将以前只有 `leader.kind==='commander'` 这个数据标记，**没有名字**：我方叫「枪兵队」，
@@ -2792,6 +2832,8 @@
     bindCaps:bindCaps,declaredActions:declaredActions,
     declaredTactics:declaredTactics,TACTICS:TACTICS,
     initRegistry:initRegistry,cmdNorm:cmdNorm,cmdFindSpans:cmdFindSpans,
+    // 121：改名闸。界面只显示 reason，规则只此一份。
+    checkUnitRename:checkUnitRename,
     cmdCorrected:cmdCorrected,isQuestion:isQuestion,hasActionWord:hasActionWord,
     // 域外判定：c 层要在 isQuestion 之前先问一句"这到底是不是在讲战场"
     isOffTopic:isOffTopic,domainEvidence:domainEvidence,looksLikeCommand:looksLikeCommand,

@@ -222,6 +222,16 @@
   // 这里不判断语音能不能用、也不调识别服务：那是 a 层与装配的事。
   const VOICE_LABEL={idle:'🎤 按住',unsupported:'🎤 不可用',arming:'🎤 连接中',listening:'🎤 按住',
                      recording:'● 松开识别',transcribing:'… 识别中',error:'🎤 重试'};
+  // 120b：页面内语音模型的下载进度。存在的理由只有一条——37MB 的首次等待必须看得见，
+  //   否则界面只有"识别中"三个字，玩家会以为卡死。就绪后把 hint 交回状态机，不在这里留话。
+  function setVoiceProgress(p){
+    if(!voiceHintEl||!p)return;
+    if(p.state==='loading'&&p.phase==='engine'){voiceHintEl.textContent='正在加载语音识别引擎（约 12MB）…';return;}
+    if(p.state!=='downloading')return;
+    const mb=((p.loaded||0)/1e6).toFixed(1);
+    voiceHintEl.textContent=`正在下载语音模型 ${mb} MB / 约 25 MB（第一次用要等一会儿，下完就不再下）`;
+  }
+
   function setVoiceState(state,detail){
     if(!voiceBtnEl)return;
     voiceBtnEl.className='action'+(state&&state!=='idle'&&state!=='listening'?' '+state:'')+(state==='unsupported'?' error':'');
@@ -239,7 +249,7 @@
         ? '首次使用要下载语音模型（约 37MB），下载一次以后走缓存…'
         : '识别中…';
       else if(state==='error')h=(detail&&detail.message)||'语音不可用';
-      else if(state==='listening'&&detail&&detail.hint)h=detail.hint;
+      else if((state==='idle'||state==='listening')&&detail&&detail.hint)h=detail.hint;
       voiceHintEl.textContent=h;
     }
   }
@@ -300,8 +310,12 @@
       const txt=u.hp>0
         ? `${u.type} · ${u.speed} 格/秒 · ${v.hp}/${v.maxHp} HP · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'}${v.forced?'·加速':''} · ${S.alertWord(v)} · ${v.state}${v.stale>0?` · 情报 ${v.stale.toFixed(1)}s 前`:''}`
         : (u.captured ? '被俘' : '阵亡');
-      if(b.dataset.txt!==txt){
-        b.dataset.txt=txt;
+      // 121：签名里必须带**名字和兵种**。以前只比状态文字（`txt` 里没有名字），
+      //   改名之后这一行会一直显示旧名，直到 hp/士气/状态恰好变一次才刷新——
+      //   真机探针就是在 300ms 内读到了旧名字。
+      const sig=`${u.name}|${u.type}|${txt}`;
+      if(b.dataset.txt!==sig){
+        b.dataset.txt=sig;
         const flag=u===S.commander?' · 主将（鼠标指挥）':(v.stale>0?' · 待传令':'');
         b.innerHTML=`<span>${u.name}<small>${txt}${flag}</small></span><i class="unit-mark" style="background:${u.color}"></i>`;
       }
@@ -1159,6 +1173,53 @@
     } catch (_) { fogCanvas = null; return null; }   // 兜底：任何一步失败都退回逐格画
   }
 
+  // ── 头顶标识（121）：兵种图标 + 部队名 ─────────────────────────
+  // 为什么要它：八支部队都是一簇兵，光看形状分不出"哪支是骑兵"；名字只在右侧列表里有，
+  //   而玩家盯的是战场。头顶挂一块小牌，扫一眼就知道谁是谁。
+  // 尺寸一律除以 cam.zoom：牌子属于界面读数，不该跟着相机缩放变大变小
+  //   （主视图倍率目前只有一个，但验收模式会改 zoom，跟随缩放会让牌子忽大忽小）。
+  const UNIT_GLYPH={枪兵:'枪',弓兵:'弓',骑兵:'骑'};
+  function unitGlyph(type){return UNIT_GLYPH[type]||'兵';}
+  // 量字宽：node 的 canvas 桩没有 measureText（返回 undefined），直接 `.width` 会抛，
+  //   而"画不出来"不该让整帧断掉。退化成"一个汉字按 8px 估"。
+  function textWidth(g,txt){
+    try{
+      const m=g&&g.measureText?g.measureText(String(txt)):null;
+      if(m&&typeof m.width==='number')return m.width;
+    }catch(_){}
+    return String(txt).length*8;
+  }
+  function roundRectPath(g,x,y,w,h,r){
+    const k=Math.max(0,Math.min(r,Math.min(w,h)/2));
+    g.beginPath();
+    g.moveTo(x+k,y);g.lineTo(x+w-k,y);g.quadraticCurveTo(x+w,y,x+w,y+k);
+    g.lineTo(x+w,y+h-k);g.quadraticCurveTo(x+w,y+h,x+w-k,y+h);
+    g.lineTo(x+k,y+h);g.quadraticCurveTo(x,y+h,x,y+h-k);
+    g.lineTo(x,y+k);g.quadraticCurveTo(x,y,x+k,y);
+    g.closePath();
+  }
+  // 牌子挂在生命/士气条**上面**（条在簇顶内 6.6 像素处），所以 y 从条顶再往上让一格。
+  function drawUnitTag(u,bb,ax,by){
+    const nm=String(u.name||'');
+    if(!nm)return;
+    const fs=9.5/cam.zoom, h=12.5/cam.zoom, pad=2.2/cam.zoom, gap=1.8/cam.zoom;
+    ctx.font=`600 ${fs}px "Microsoft YaHei UI",sans-serif`;
+    const nameW=textWidth(ctx,nm);
+    const chip=h-2.6/cam.zoom;
+    const w=pad+chip+gap+nameW+pad;
+    const x=ax-w/2, y=by-h-1.6/cam.zoom;
+    ctx.fillStyle='rgba(14,19,17,.8)';roundRectPath(ctx,x,y,w,h,2.6/cam.zoom);ctx.fill();
+    // 图标底色用部队自己的颜色（和列表里的色块、小地图上的点同源）
+    ctx.fillStyle=u.team==='blue'?(u.color||'#478ac2'):'#a8564a';
+    roundRectPath(ctx,x+pad,y+1.3/cam.zoom,chip,chip,1.6/cam.zoom);ctx.fill();
+    ctx.fillStyle='#121714';ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.font=`700 ${chip*0.9}px "Microsoft YaHei UI",sans-serif`;
+    ctx.fillText(unitGlyph(u.type),x+pad+chip/2,y+1.3/cam.zoom+chip/2+0.2/cam.zoom);
+    ctx.fillStyle='#efe9d7';ctx.font=`600 ${fs}px "Microsoft YaHei UI",sans-serif`;
+    ctx.textAlign='left';ctx.fillText(nm,x+pad+chip+gap,y+h/2+0.3/cam.zoom);
+    ctx.textBaseline='alphabetic';
+  }
+
   function draw(){
     followCommander();     // 62：画面就是主将的视野，每帧先把他摆在中间（验收模式除外）
     clampCam();
@@ -1321,6 +1382,9 @@
       ctx.fillStyle=d.stance==='FORMED'?'#e3c96a':d.stamina<S.STAMINA.TIRED?'#cf6152':'#7fae7a';
       const staminaH=sh*(d.stamina/S.STAMINA.MAX);ctx.fillRect(bb.x1+1.4,bb.y0+.6+sh-staminaH,1.5,staminaH);
       ctx.globalAlpha=1;
+      // 121：头顶标识。画在状态条之上、且**不吃减淡 alpha**——溃退/滞后的部队可以画淡，
+      //   但"这是哪一支"必须一直读得清。
+      drawUnitTag(u,bb,ax,by);
       // 认知角标（2026-11-23 改读遇敌档）：红杠＝已发现，黄点＝有预期，灰点＝未预期/未接敌。
       //   白框闪烁的"措手不及"随反应延迟一起删了——那个状态已经不存在。
       if(d.meet==='已发现'){
@@ -1379,6 +1443,8 @@
         const bb=TROOP.troopBounds(e,ax,ay,view), bw=Math.max(15,bb.x1-bb.x0), bx=(bb.x0+bb.x1)/2-bw/2;
         if(st.maxHp){ctx.fillStyle='#211d1b';ctx.fillRect(bx-.5,bb.y0-6.6,bw+.9,2.6);ctx.fillStyle='#d77861';ctx.fillRect(bx,bb.y0-6.1,bw*(st.hp/st.maxHp),1.6);}
         ctx.globalAlpha=1;
+        // 121：滞后的敌军也挂名牌——玩家要判断"这是不是刚才那支"，名字比颜色有用。
+        drawUnitTag(e,bb,ax,bb.y0-6.6);
         ctx.strokeStyle='#9fb2c8';ctx.setLineDash([2,2]);ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);ctx.setLineDash([]);
         ctx.fillStyle='#9fb2c8';ctx.font=`${7/cam.zoom}px sans-serif`;ctx.fillText('⧗',bb.x1-8,bb.y0-9);
       }
@@ -1513,6 +1579,295 @@
     mctx.strokeRect(r.x/worldW()*W,r.y/worldH()*H,r.w/worldW()*W,r.h/worldH()*H);
     mctx.lineWidth=1;
   }
+   // ── 全图（121）────────────────────────────────────────────────
+  // 小地图 240×180：地形轮廓能看，地名看不清。这里摊开一张全图：
+  //   **点小地图（没点到蓝点）或按 M** 打开，鼠标移到哪片地就报哪片的名字，**✕ 或 Esc** 关。
+  // 画法与主视图、小地图同源——地形还是那张烘好的 terrainCanvas，营/本营/单位都读 SIM 的事实。
+  //   另算一套坐标的代价是"小地图说的和大图说的不是一回事"，那种 bug 查起来极贵。
+  const mapOv=document.getElementById('mapOverlay');
+  const mapCv=document.getElementById('mapCanvas');
+  const mapTipEl=document.getElementById('mapTip');
+  const mapCloseBtn=document.getElementById('mapClose');
+  const mapG=mapCv&&mapCv.getContext?mapCv.getContext('2d'):null;
+  let mapOpen=false, mapBase=null, mapBaseAt=-1e9, mapCellIdx=null;
+  let mapS=1, mapOX=0, mapOY=0, mapHover=null;
+  const escHtml=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+  const KIND_NOTE={
+    forest:'森林 · 可藏兵，林内视距 ×0.55', hill:'高地 · 每级视点 +1.5 格',
+    marsh:'洼地 · 视点 −1.5 格，看不清对岸', bridge:'桥 · 过河通道',
+    camp:'营地 · 营内回血回气', base:'本营 · 营内回血；被占则全军士气重挫',
+  };
+  const TERRAIN_NOTE={
+    plain:'平地 · 行军无阻碍', forest:'森林 · 可藏兵，视距 ×0.55',
+    hill:'高地 · 看得远', marsh:'洼地 · 视线受阻',
+    river:'河道 · 只能从桥上过', bridge:'桥 · 过河通道', road:'道路 · 行军快',
+  };
+
+  // 格 → 地标。地貌片用它自己的格表（worldgen 带出来的只读 `cells`），
+  //   桥/营/本营是矩形，按包围盒铺一格容差——桥是窄条，不铺容差鼠标永远差半格。
+  function mapIndex(){
+    if(mapCellIdx)return mapCellIdx;
+    const idx=new Map();
+    for(const l of (S.LANDMARKS||[])){
+      if(l.hidden)continue;
+      if(Array.isArray(l.cells)&&l.cells.length){
+        for(const c of l.cells){const k=c[0]+','+c[1];if(!idx.has(k))idx.set(k,l);}
+        continue;
+      }
+      const x1=Math.round((l.x1!=null?l.x1:l.x)-0.5), x2=Math.round((l.x2!=null?l.x2:l.x)+0.5);
+      const y1=Math.round((l.y1!=null?l.y1:l.y)-0.5), y2=Math.round((l.y2!=null?l.y2:l.y)+0.5);
+      for(let y=Math.max(0,y1);y<=Math.min(S.ROWS-1,y2);y++)
+        for(let x=Math.max(0,x1);x<=Math.min(S.COLS-1,x2);x++){
+          const k=x+','+y;if(!idx.has(k))idx.set(k,l);
+        }
+    }
+    mapCellIdx=idx;
+    return idx;
+  }
+  const inBox=(b,x,y)=>x>=b.x1&&x<=b.x2&&y>=b.y1&&y<=b.y2;
+  // 悬停查询：返回 {name,note} 或 null。**判定只此一处**，提示框与高亮都读它。
+  //   优先级：本营 > 营地 > 有名字的地貌 > 地形类别。营地压在地形之上，
+  //   因为玩家问"这是哪儿"时，"西北营地"比"平地"有用。
+  function mapInfoAt(x,y){
+    if(!(x>=0&&y>=0&&x<S.COLS&&y<S.ROWS))return null;
+    // 单位优先：看全图时"这支部队是谁"比"这块地叫什么"更常问。
+    //   友军按 reported（同一条迷雾规矩）；敌军只认非残影的情报档。
+    for(const u of (S.units||[])){
+      if(u.hp<=0)continue;
+      const v=S.reported?S.reported(u):u;
+      if(Math.hypot(v.x-x,v.y-y)<=0.9)
+        return {name:u.name,note:`${u.type} · ${Math.round(v.hp)}/${Math.round(v.maxHp)} 兵 · ${u.state||''}${v.stale>0?' · 情报滞后':''}`};
+    }
+    try{
+      const fs=S.enemyFogState?S.enemyFogState():null;
+      for(const e of (S.enemies||[])){
+        if(!fs||e.hp<=0)continue;
+        const st=fs.get(e.id);
+        if(!st||st.mode==='ghost')continue;
+        if(Math.hypot(st.x-x,st.y-y)<=0.9)
+          return {name:e.name,note:`敌军 · 约 ${Math.round(st.hp||0)} 兵${st.mode==='lagged'?' · 情报滞后':''}`};
+      }
+    }catch(_){}
+    for(const b of (S.bases||[]))if(inBox(b,x,y))
+      return {name:b.name,note:b.owner==='blue'?'本营 · 我方':'本营 · 已被敌军占着'};
+    for(const s of (S.sites||[]))if(inBox(s,x,y)){
+      const st=s.holder==='blue'?'我方控制':s.holder==='red'?'敌方控制'
+        :(s.progress>0.02?`争夺中 ${Math.round(s.progress*100)}%`:'无主');
+      return {name:s.name,note:'营地 · '+st};
+    }
+    const lm=mapIndex().get(x+','+y);
+    if(lm)return {name:lm.name,note:KIND_NOTE[lm.kind]||''};
+    const t=S.tileOf({x,y});
+    return {name:(S.names&&S.names[t])||'地形',note:TERRAIN_NOTE[t]||''};
+  }
+
+  // 地名标签**先登记、最后统一画**：部队的圆点如果后画，会盖在"我军本营"四个字上
+  //   （真机截图里主将就站在营里，蓝点正好压住营名）。登记时就把框算出来，
+  //   部队名字靠它避让；画放在最后，保证地名永远在最上层。
+  function labelBox(g,txt,x,y){
+    g.font='600 11px "Microsoft YaHei UI",sans-serif';
+    const w=textWidth(g,txt)+8;
+    // 贴边的地方（敌军本营在最东头）会被裁掉半个名字：把标签框拉回画布内
+    const W=mapCv&&mapCv.width?mapCv.width:960;
+    const cx=Math.min(Math.max(x,w/2+2),Math.max(w/2+2,W-w/2-2));
+    return {txt:String(txt),x:cx-w/2,y:y-10,w,h:13,tx:cx,ty:y};
+  }
+
+  // 底图：地形 + 薄雾 + 营/本营/桥名 + 单位点 + 视野框。画一次给若干帧复用，
+  //   悬停时只重贴底图 + 画一格高亮——否则鼠标一动就要重画 12000 个迷雾块。
+  function buildMapBase(){
+    if(!mapG)return;
+    const W=mapCv.width||960,H=mapCv.height||720;
+    mapS=Math.min(W/S.COLS,H/S.ROWS);
+    mapOX=(W-S.COLS*mapS)/2; mapOY=(H-S.ROWS*mapS)/2;
+    let c=mapBase;
+    if(!c){c=document.createElement('canvas');c.width=W;c.height=H;mapBase=c;}
+    const g=c.getContext('2d');
+    g.setTransform(1,0,0,1,0,0);
+    g.fillStyle='#161c1a';g.fillRect(0,0,W,H);
+    const tc=terrainCanvas();
+    if(tc){
+      g.imageSmoothingEnabled=true;
+      g.drawImage(tc,0,0,S.COLS*S.TILE,S.ROWS*S.TILE,mapOX,mapOY,S.COLS*mapS,S.ROWS*mapS);
+    }else{
+      for(let y=0;y<S.ROWS;y++)for(let x=0;x<S.COLS;x++){
+        g.fillStyle=S.colors[S.tileOf({x,y})];
+        g.fillRect(mapOX+x*mapS,mapOY+y*mapS,Math.ceil(mapS),Math.ceil(mapS));
+      }
+    }
+    // 薄雾：与小地图同口径——地形始终可见，只压一层淡淡的"没亲眼看过"
+    const fog=S.getFog();
+    if(fog&&fog.thin&&fog.bright){
+      const STEP=2,bucket=[];
+      for(let y=0;y<S.ROWS;y+=STEP)for(let x=0;x<S.COLS;x+=STEP){
+        const k=x+','+y;
+        if((fog.clear&&fog.clear.has(k))||fog.bright.has(k))continue;
+        if(fog.thin.has(k))bucket.push(x,y);
+      }
+      if(bucket.length){
+        g.beginPath();
+        for(let i=0;i<bucket.length;i+=2){
+          g.rect(mapOX+bucket[i]*mapS,mapOY+bucket[i+1]*mapS,Math.ceil(mapS*STEP),Math.ceil(mapS*STEP));
+        }
+        g.fillStyle='rgba(10,14,12,.13)';g.fill();
+      }
+    }
+    // 地名标签占位表：营地/本营/桥先占，部队名字后画时要避开它们，
+    //   否则开局那八支的名字会盖在"我军本营"上（真机截图里发生过）。
+    const nameBoxes=[];
+    const pendingLabels=[];
+    const deferLabel=(g,txt,x,y,col)=>{ const b=labelBox(g,txt,x,y); b.col=col; nameBoxes.push(b); pendingLabels.push(b); };
+    // 营地：矩形 + 归属色 + 名字（营地数 3~6，全写名字不会糊）
+    for(const sys of (S.sites||[])){
+      const x=mapOX+sys.x1*mapS,y=mapOY+sys.y1*mapS;
+      const w=(sys.x2-sys.x1+1)*mapS,h=(sys.y2-sys.y1+1)*mapS;
+      g.fillStyle=sys.holder==='blue'?'rgba(71,138,194,.35)':sys.holder==='red'?'rgba(186,89,75,.35)':'rgba(232,217,154,.28)';
+      g.fillRect(x,y,w,h);
+      g.strokeStyle=sys.holder==='blue'?'#8fc0e4':sys.holder==='red'?'#d99a8c':'#e8d99a';
+      g.lineWidth=1.4;g.setLineDash([4,3]);g.strokeRect(x+1,y+1,w-2,h-2);g.setLineDash([]);g.lineWidth=1;
+      deferLabel(g,sys.name,x+w/2,y-2,'#f0e5bd');
+    }
+    for(const b of (S.bases||[])){
+      const x=mapOX+b.x1*mapS,y=mapOY+b.y1*mapS;
+      const w=(b.x2-b.x1+1)*mapS,h=(b.y2-b.y1+1)*mapS;
+      const mine=b.owner==='blue',lost=b.owner!==b.side;
+      g.fillStyle=mine?'rgba(71,138,194,.32)':'rgba(186,89,75,.32)';
+      g.fillRect(x,y,w,h);
+      g.strokeStyle=mine?'#7fb2dc':'#d68d7c';g.lineWidth=1.6;
+      g.strokeRect(x+1,y+1,w-2,h-2);g.lineWidth=1;
+      deferLabel(g,lost?b.name+'（失守）':b.name,x+w/2,y-2,mine?'#bfe0f5':'#ffd0c2');
+    }
+    // 桥名：桥是"名字比形状更要紧"的地标——「去北桥」全靠它
+    for(const l of (S.LANDMARKS||[])){
+      if(l.kind!=='bridge'||l.hidden)continue;
+      deferLabel(g,l.name,mapOX+(l.cx!=null?l.cx:l.x)*mapS,mapOY+(l.cy!=null?l.cy:l.y+1)*mapS,'#f3e2b4');
+    }
+    // 单位：友军按 reported（小地图同一条规矩，看到的不是上帝视角），敌军按迷雾档
+    const fs=S.enemyFogState();
+    // 名字只给友军。但开局八支挤在一处，全画会叠成一团墨——先到先得，
+    //   与已画标签相交就跳过（圆点照画，鼠标移上去仍能看全）。
+    for(const u of S.allUnits){
+      if(u.hp<=0)continue;
+      if(u.team!=='blue'){
+        const st=fs.get(u.id);
+        if(!st||st.mode==='ghost')continue;      // 残影是旧位置，不往全图上画
+        g.globalAlpha=st.mode==='live'?1:.55;
+        g.fillStyle='#d77861';g.beginPath();g.arc(mapOX+st.x*mapS,mapOY+st.y*mapS,3,0,Math.PI*2);g.fill();
+        g.globalAlpha=1;
+        continue;
+      }
+      const v=S.reported(u);
+      g.globalAlpha=v.stale>0?.6:1;
+      g.fillStyle=u.color||'#478ac2';
+      g.beginPath();g.arc(mapOX+v.x*mapS,mapOY+v.y*mapS,3,0,Math.PI*2);g.fill();
+      if(u===S.commander){g.strokeStyle='#f2d97a';g.lineWidth=1.4;g.beginPath();g.arc(mapOX+v.x*mapS,mapOY+v.y*mapS,5.2,0,Math.PI*2);g.stroke();g.lineWidth=1;}
+      g.globalAlpha=1;
+      // 名字挂在点的**右侧**（读起来是"这个点叫某某"）。开局八支挤在一处，
+      //   与已画标签留 3px 余量，挨太近就跳过——否则八个名字会叠成一列黑条，
+      //   反而看不清哪个名字对应哪个点（真机截图抓到的）。
+      const tx=mapOX+v.x*mapS, ty=mapOY+v.y*mapS;
+      g.font='600 10px "Microsoft YaHei UI",sans-serif';g.textAlign='left';
+      const tw=textWidth(g,u.name)+6;
+      const box={x:tx+5,y:ty-6,w:tw,h:12};
+      const clash=nameBoxes.some(b=>
+        box.x-3<b.x+b.w&&b.x<box.x+box.w+3&&box.y-3<b.y+b.h&&b.y<box.y+box.h+3);
+      if(!clash){
+        nameBoxes.push(box);
+        g.fillStyle='rgba(10,14,12,.72)';g.fillRect(box.x,box.y,box.w,box.h);
+        g.fillStyle='#efe9d7';g.fillText(u.name,box.x+3,ty+4);
+      }
+      g.textAlign='left';
+    }
+    // 地名标签最后画，压在圆点之上（部队名字不会盖住地名，地名也不会被圆点咬掉一口）
+    for(const l of pendingLabels){
+      g.fillStyle='rgba(10,14,12,.74)';g.fillRect(l.x,l.y,l.w,l.h);
+      g.font='600 11px "Microsoft YaHei UI",sans-serif';g.textAlign='center';
+      g.fillStyle=l.col;g.fillText(l.txt,l.tx,l.ty);
+      g.textAlign='left';
+    }
+    // 视野框：让玩家知道"主将现在看的是哪一块"
+    const r=camRect();
+    g.strokeStyle='#f0dc83';g.lineWidth=1.6;
+    g.strokeRect(mapOX+r.x/S.TILE*mapS,mapOY+r.y/S.TILE*mapS,r.w/S.TILE*mapS,r.h/S.TILE*mapS);
+    g.lineWidth=1;
+    // 指北
+    g.font='600 12px "Microsoft YaHei UI",sans-serif';g.fillStyle='#c7d3b8';g.textAlign='left';
+    g.fillText('北 ↑',mapOX+8,mapOY+16);
+  }
+
+  function paintMap(){
+    if(!mapG)return;
+    if(!mapBase||S.simTime-mapBaseAt>0.5){buildMapBase();mapBaseAt=S.simTime;}
+    mapG.setTransform(1,0,0,1,0,0);
+    mapG.clearRect(0,0,mapCv.width||960,mapCv.height||720);
+    mapG.drawImage(mapBase,0,0);
+    if(mapHover){
+      const x=mapOX+mapHover.x*mapS,y=mapOY+mapHover.y*mapS;
+      mapG.strokeStyle='rgba(240,220,131,.95)';mapG.lineWidth=2;
+      mapG.strokeRect(x+0.5,y+0.5,Math.max(3,mapS-1),Math.max(3,mapS-1));
+      mapG.lineWidth=1;
+    }
+  }
+
+  function openMap(){
+    if(!mapOv||mapOpen)return;
+    mapOpen=true;mapHover=null;mapBase=null;mapCellIdx=null;
+    // 画布按地图比例定尺寸：格子是正的，字才不会被拉歪
+    try{
+      const w=960,h=Math.round(w*S.ROWS/S.COLS);
+      if(mapCv.width!==w||mapCv.height!==h){mapCv.width=w;mapCv.height=h;}
+    }catch(_){}
+    mapOv.style.display='grid';
+    if(mapOv.hidden!==undefined)mapOv.hidden=false;
+    buildMapBase();mapBaseAt=S.simTime;paintMap();
+  }
+  function closeMap(){
+    if(!mapOpen)return;
+    mapOpen=false;mapHover=null;
+    mapOv.style.display='none';
+    if(mapOv.hidden!==undefined)mapOv.hidden=true;
+    if(mapTipEl&&mapTipEl.hidden!==undefined)mapTipEl.hidden=true;
+    draw();
+  }
+  function toggleMap(){ mapOpen?closeMap():openMap(); }
+
+  if(mapCloseBtn&&mapCloseBtn.addEventListener)mapCloseBtn.addEventListener('click',closeMap);
+  if(mapOv&&mapOv.addEventListener)mapOv.addEventListener('click',e=>{ if(e.target===mapOv)closeMap(); });
+  if(mapCv&&mapCv.addEventListener){
+    mapCv.addEventListener('mousemove',e=>{
+      if(!mapOpen)return;
+      const r=mapCv.getBoundingClientRect();
+      const kx=(mapCv.width||960)/(r.width||mapCv.width||960);
+      const ky=(mapCv.height||720)/(r.height||mapCv.height||720);
+      const px=(e.clientX-r.left)*kx, py=(e.clientY-r.top)*ky;
+      const tx=Math.floor((px-mapOX)/mapS), ty=Math.floor((py-mapOY)/mapS);
+      const info=mapInfoAt(tx,ty);
+      mapHover=info?{x:tx,y:ty}:null;
+      if(mapTipEl){
+        if(!info){mapTipEl.hidden=true;}
+        else{
+          mapTipEl.hidden=false;
+          mapTipEl.innerHTML=`<b>${escHtml(info.name)}</b>`+(info.note?` <small>${escHtml(info.note)}</small>`:'');
+          // 位置相对**地图画布**：提示框挂在 .map-body 里，拿整个遮罩的 left 去减会多减掉
+          //   卡片内边距，实测提示框会偏到右边一大截（真机截图抓到的）。
+          const lx=e.clientX-r.left, ly=e.clientY-r.top;
+          const tipW=textWidth(null,mapTipEl.textContent||'')+30;
+          const tipH=mapTipEl.offsetHeight||22;
+          const flip=lx+tipW+16>(r.width||960);
+          // 放**光标下方**：地名标签就画在光标上方 10px 处，提示框贴着光标会把桥名压掉半个
+          //   （真机截图里"北桥"被自己的提示框吃掉右边一截）。下方放不下才翻到上方。
+          let top=ly+16;
+          if(top+tipH>(r.height||720)-6)top=Math.max(2,ly-tipH-14);
+          mapTipEl.style.left=(flip?Math.max(2,lx-tipW-14):lx+16)+'px';
+          mapTipEl.style.top=top+'px';
+        }
+      }
+      paintMap();
+    });
+    mapCv.addEventListener('mouseleave',()=>{ mapHover=null;if(mapTipEl)mapTipEl.hidden=true;paintMap(); });
+  }
+
   if(mini&&mini.addEventListener){
     // 点击跳转 + **按住拖动**（㊼）：主视图缩不到全图之后，小地图成了唯一的全局入口，
     //   只许"点一下跳一次"太笨——按住它，视野框就该像滑块一样跟着走。
@@ -1532,7 +1887,10 @@
         const d=Math.hypot(v.x-tx,v.y-ty);
         if(d<bd){bd=d;best=u;}
       }
-      if(!best||bd>5)return;
+      // 121：点到蓝点＝看那支部队；点到别处＝摊开全图。
+      //   阈值从 5 收到 3（≈6 屏幕像素）：蓝点本身只有 4px，收窄之后"想开图"几乎总能开成，
+      //   "想点某一队"仍然点得中（判的是离最近一支部队几个格，不是像素级命中）。
+      if(!best||bd>3){ openMap(); return; }
       const ok=selectUnit(best,false);
       const vt=viewTiles();
       const far=best.x<vt.x0||best.x>vt.x1||best.y<vt.y0||best.y>vt.y1;
@@ -1566,6 +1924,14 @@
       const tag=(e.target&&e.target.tagName)||'';
       if(/^(INPUT|TEXTAREA|SELECT)$/.test(tag))return;   // 正在打字就别抢按键
       const key=String(e.key||'');
+      // 121：开屏 / 改名弹窗开着时不抢键——那时玩家在填表，M 不该从底下弹出一张图。
+      try{
+        const cl=document.body&&document.body.classList;
+        if(cl&&(cl.contains('intro-open')||cl.contains('sheet-open')))return;
+      }catch(_){}
+      // 121：M ＝ 全图开关；Esc ＝ 关掉它。小地图点击是另一个入口，两条都走 openMap/closeMap。
+      if(key==='m'||key==='M'){ toggleMap(); return; }
+      if(key==='Escape'&&mapOpen){ closeMap(); return; }
       // 62 起只剩一个相机键：R ＝ 把画面拽回主将（验收模式下 R 也一样回到主将）。
       //   方向键平移整条去掉了——画面就是主将的视野，没有"把眼睛移开"这回事。
       if(key==='r'||key==='R'){ camFollow=true; zoomOverride=0; resetCamera(); draw(); return; }
@@ -1798,6 +2164,7 @@
     show,flush,lastToast,echo,echoText,lastEchoText,ask,clearAsk,
     // 语音按钮外观（a 层状态由装配层转进来；界面不含语音逻辑）
     setVoiceState,
+    setVoiceProgress,
     // 选择（命令层的"未点名回退"要用）
     liveSelection,get selection(){return selection},get selected(){return selected},
     canDirect,get commander(){return directUnit()},
@@ -1816,6 +2183,11 @@
     // 相机插值（测试用）：主将"此刻真正在哪"，与画面中心必须是同一个数
     commanderFrac,
     camRect,resetCamera,centerOn,ensureVisible,tileToScreen,screenToTile,
+    // 121：全图（点小地图 / 按 M 打开，✕ / Esc 关）。mapInfoAt 是悬停取名的唯一判据，
+    //   导出它是为了让闸门能直接问"这一格叫什么"，不必去模拟一次鼠标。
+    openMap,closeMap,toggleMap,isMapOpen:()=>mapOpen,mapInfoAt,
+    // 121：头顶标识的兵种字形（测试用它钉住"三种兵各有字，不许退化成占位符"）
+    unitGlyph,
     tileRect,   // 每格地面填充矩形（外扩 0.5）：测试用，盯住"相邻格必须重叠、缩放不留缝"
     tintAt,     // 地面明暗扰动：测试用，盯住"噪声必须是块级低频，不许回到逐格马赛克"
     // 供测试核对"视野裁剪不缺口"：返回本帧实际会画的格子范围与视口范围

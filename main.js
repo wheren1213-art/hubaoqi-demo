@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-02 120';
+  const BUILD = '2026-12-02 121';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -87,6 +87,51 @@
       SPEECH.wire({ onCut: cut => { try { UI.echo('副将（被打断）：' + cut.screen); } catch (_) {} } });
     }
   } catch (_) {}
+  // ── 部队改名（121）──────────────────────────────────────────────
+  // 玩家可以给自己的部队起名（「骑兵队」改叫「一队」）。两件事必须一起做到：
+  //   ① **旧名留成别名**——改完「骑兵队」还得认，否则玩家改个名把嘴改废了；
+  //   ② **在注入实体表之前灌进去**——b 层的别名表是 CMD.wire 那一刻建的，晚一步就得刷新才认。
+  // 名字存 localStorage：换一局不该重新起一遍名（起名是玩家对自己部队的设定，不是这一局的战术）。
+  const NAME_KEY = 'hbq.unitNames';
+  // 原名单独记一份：改过名之后 `u.name` 已经不是它了，"恢复原名"没有别的来源。
+  //   记在第一次读档**之前**——之后 u.name 会被存档覆盖。
+  function captureBaseNames(){ for (const u of SIM.units) if (!u.baseName) u.baseName = u.name; }
+  // 改名本身只有这一条路径：界面确认、测试注入、将来别处调用都走它。
+  function applyUnitNames(map){
+    if (!map || typeof map !== 'object') return 0;
+    let changed = 0;
+    for (const u of SIM.units) {
+      const nm = typeof map[u.id] === 'string' ? map[u.id].trim() : '';
+      if (!nm || nm === u.name) continue;
+      // 旧名进别名表并去重：反复改（骑兵队→一队→左翼）时三个名字都能叫
+      u.aliases = Array.from(new Set([...(u.aliases || []), u.name]));
+      u.name = nm;
+      changed++;
+    }
+    try { localStorage.setItem(NAME_KEY, JSON.stringify(map)); } catch (_) {}
+    // 重注实体表：只重注，不动队列/日志（改名不该把正在执行的命令清掉）
+    try { if (typeof CMD !== 'undefined' && CMD && CMD.rebind) CMD.rebind(); } catch (_) {}
+    if (changed) { try { UI.refresh(); } catch (_) {} }
+    return changed;
+  }
+  function loadSavedNames(){
+    try {
+      const raw = localStorage.getItem(NAME_KEY);
+      if (!raw) return;
+      applyUnitNames(JSON.parse(raw) || {});
+    } catch (_) {}
+  }
+  try { captureBaseNames(); loadSavedNames(); } catch (_) {}
+  // 给真机探针与调试留的口：改名不经过 DOM 也能验（不必去模拟填表）
+  try {
+    globalThis.UNIT_NAMES = {
+      apply: applyUnitNames,
+      current: () => Object.fromEntries(SIM.units.map(u => [u.id, u.name])),
+      base: () => Object.fromEntries(SIM.units.map(u => [u.id, u.baseName])),
+      check: (id, n) => (typeof UNDERSTAND !== 'undefined' ? UNDERSTAND.checkUnitRename(id, n) : { ok: true }),
+    };
+  } catch (_) {}
+
   ADJUTANT.wire({sim:SIM,ui:UI});
   CMD.wire({sim:SIM,ui:UI,rec:recHook});
   COMMANDER.wire(SIM);
@@ -103,19 +148,13 @@
     if (typeof VOICE === 'undefined' || !VOICE) return;
     if (!VOICE.isSupported()) { UI.setVoiceState('unsupported'); return; }
 
-    // 识别后端只跑在操作者本机（默认 127.0.0.1:8415）。页面一旦从别的机器或远端地址打开，
-    // 就一定连不上——线上托管正是这种情况，而且 https 页面去 fetch http 回环地址会被浏览器
-    // 按混合内容直接拦掉，用户按下去只得到一句看不懂的报错。所以先按页面来源判一次：
-    // 非本机来源直接标不可用，把"语音只在本机"的现状如实说清，键盘与点击下令不受影响。
-    // 将来识别服务也搬上线时（单端口合并），删掉这段判定即可。
+    // 120b：这里原来有一段早退——"从非回环地址打开就把 🎤 置灰"。那是 120 之前
+    // 「识别只能跑在本机 Python 服务」时代写的；120 把识别搬进页面之后它变成反的了：
+    // 线上是 https、hostname 不是回环地址，于是**每个访客的 🎤 都被判成「不可用」并置灰**，
+    // 而页内 wasm 明明是好的（`_probe120_live_asr` 直接调引擎能识别，走的不是这条 UI 路径，
+    // 所以 120 发布时没测出来）。现在页内引擎优先、本机 HTTP 只作兜底，远端页面照样能识别；
+    // 两条都不通时，错误文案会自己把原因说出来。LOCAL_HOSTS 仍用于校验 `?voice=`。
     const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]'];
-    const pageHost = (typeof location !== 'undefined' && location.hostname) || '';
-    if (pageHost && !LOCAL_HOSTS.includes(pageHost)) {
-      UI.setVoiceState('unsupported', {
-        message: '语音只在本机演示可用（需要同时运行本地识别服务）。此页面的键盘与点击下令不受影响。',
-      });
-      return;
-    }
 
     // 后端地址默认 127.0.0.1:8415；换端口时用 ?voice=http://127.0.0.1:8416 打开即可
     // 102：**只认回环地址**。以前把参数原样塞进 endpoint，一条构造好的链接就能让
@@ -134,11 +173,21 @@
       // 识别回来 = 麦克风这一趟用完了 → 放开语音层（内部再留 250ms 回声尾巴）。
       //   放在这里而不是松手时：松手到识别返回之间，声音仍会被录进去。
       try { if (typeof SPEECH !== 'undefined' && SPEECH) SPEECH.setMic(false); } catch (_) {}
+      // 开屏里的语音自检：结果只显示在开屏上，**不进命令层**——玩家还没开始玩，
+      //   一句"报告"不该变成一条已执行的军令。
+      if (INTRO && INTRO.isOpen()) { INTRO.speech(text, empty || !text); return; }
       if (empty || !text) { UI.echo('没听清，再说一次（或直接打字）。'); return; }
       UI.echo(`🎤 ${text}`);
       CMD.submit(text);              // 与手动输入完全同一入口：校验/追问/抗命照常
     });
-    VOICE.onStatus(({state,detail}) => UI.setVoiceState(state, detail));
+    VOICE.onStatus(({state,detail}) => {
+      UI.setVoiceState(state, detail);
+      if (INTRO && INTRO.isOpen()) INTRO.status(state, detail);
+    });
+    VOICE.onProgress(p => {
+      UI.setVoiceProgress(p);
+      if (INTRO && INTRO.isOpen()) INTRO.download(p);
+    });
 
     const btn = document.getElementById('voiceBtn');
     if (!btn || !btn.addEventListener) return;
@@ -193,15 +242,221 @@
     btn.addEventListener('keydown', ev => { if (ev.key === ' ' || ev.key === 'Enter') press(ev); });
     btn.addEventListener('keyup', ev => { if (ev.key === ' ' || ev.key === 'Enter') release(); });
 
-    // 启动时探一次后端：不可用就明说，别让人按了才发现
-    Promise.resolve(VOICE.checkBackend()).then(r => {
-      if (r && r.ok) {
-        UI.setVoiceState(VOICE.status(), { hint: '按住说话，松开即下令（本地识别，不联网）' });
-      } else {
-        UI.setVoiceState('error', { message: `识别服务未连接：${(r && r.error) || '未知原因'}　另开终端跑 python voice_backend.py` });
+    // 120b：**Ctrl 键也是按住说话**（开屏上就是这么教玩家的，所以必须真的能按）。
+    //   三个坑：
+    //     ① 长按会连发 keydown（e.repeat），不挡就会反复 press；
+    //     ② 在输入框里按 Ctrl 是复制粘贴，不算说话——判 activeElement，不跟命令框抢；
+    //     ③ 按住 Ctrl 又按了别的键＝组合键（Ctrl+C / Ctrl+A），这次当没说，立刻收手，
+    //        免得把一段静音当军令送出去。
+    const typingInField = () => {
+      const t = document.activeElement;
+      return !!(t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ''));
+    };
+    let ctrlHeld = false;
+    document.addEventListener('keydown', ev => {
+      if (ev.key !== 'Control') {
+        if (ctrlHeld) { ctrlHeld = false; release(); }    // ③ 有别的键按下，这次不算
+        return;
       }
+      if (ev.repeat || typingInField()) return;
+      if (ctrlHeld) return;
+      ctrlHeld = true;
+      press(ev);
     });
+    document.addEventListener('keyup', ev => {
+      if (ev.key !== 'Control' || !ctrlHeld) return;
+      ctrlHeld = false;
+      release();
+    });
+    // 切走窗口时手还按着 Ctrl 的话，keyup 收不到，会一直录到 15 秒上限
+    window.addEventListener('blur', () => { if (ctrlHeld) { ctrlHeld = false; release(); } });
+
+    // 120b：启动时不再探本机 HTTP 服务。页内引擎优先，探 127.0.0.1 在线上必然失败，
+    //   只会把 🎤 说成"服务未连接：另开终端跑 python voice_backend.py"——对访客是纯误导。
+    //   现在只报正常状态；引擎到底能不能用，等第一次按下去（或预热）时自己说话。
+    UI.setVoiceState(VOICE.status(), { hint: '按住 Ctrl 或按住 🎤 说话，松开即下令（识别在页面内跑，不联网）' });
   }
+  // ── 部队设置弹窗（121）────────────────────────────────────────────
+  // 开局先给部队起名。它不是"设置菜单"：名字是玩家接下来要**开口说**的词，
+  //   所以放在开局、语音自检之后——玩家刚试过说话，知道名字是要喊出来的。
+  // 校验不在界面里写：`UNDERSTAND.checkUnitRename` 手里有全部词表（兵种别名、主将身份词、
+  //   敌军叫法），界面只负责把 reason 显示出来。两套规则必然漂移，这是 90/118 的老教训。
+  function wireUnitSetup(){
+    const el=document.getElementById('unitSetup');
+    if(!el||!el.classList) return {open(){},close(){},isOpen:()=>false};
+    const rowsEl=document.getElementById('unitRows');
+    const errEl=document.getElementById('unitSetupErr');
+    const saveBtn=document.getElementById('unitSetupSave');
+    const skipBtn=document.getElementById('unitSetupSkip');
+    const resetBtn=document.getElementById('unitSetupReset');
+    const openBtn=document.getElementById('unitNamesBtn');
+    const GLYPH={枪兵:'枪',弓兵:'弓',骑兵:'骑'};
+    let open=false;
+    const inputs=[];                       // [{u,input}]：行与部队一一对应
+
+    function fill(){
+      inputs.length=0;
+      if(rowsEl)rowsEl.innerHTML='';
+      for(const u of SIM.units){
+        const row=document.createElement('div');row.className='unit-row';
+        const icon=document.createElement('i');icon.className='unit-icon';
+        icon.style.background=u.color||'#478ac2';icon.textContent=GLYPH[u.type]||'兵';
+        const kind=document.createElement('span');kind.className='unit-kind';
+        kind.textContent=u.type+(u.role==='commander'?' · 主将':'');
+        const input=document.createElement('input');
+        input.type='text';input.maxLength=6;input.value=u.name;
+        if(input.dataset)input.dataset.id=u.id;
+        input.setAttribute('aria-label',`${u.type}${u.role==='commander'?'（主将）':''}的名字`);
+        if(input.addEventListener){
+          input.addEventListener('input',validate);
+          input.addEventListener('keydown',ev=>{ if(ev.key==='Enter')commit(); });
+        }
+        const alias=document.createElement('span');alias.className='unit-alias';
+        alias.textContent=(u.aliases&&u.aliases.length)?`旧名 ${u.aliases.join('、')} 仍可用`:'';
+        row.appendChild(icon);row.appendChild(kind);row.appendChild(input);row.appendChild(alias);
+        if(rowsEl)rowsEl.appendChild(row);
+        inputs.push({u,input});
+      }
+    }
+    const valOf=r=>String((r.input&&r.input.value)||'').trim();
+    function validate(){
+      let err='';
+      const seen=new Map();
+      for(const r of inputs){
+        const v=valOf(r);
+        const res=(typeof UNDERSTAND!=='undefined'&&UNDERSTAND&&UNDERSTAND.checkUnitRename)
+          ? UNDERSTAND.checkUnitRename(r.u.id,v) : {ok:true,value:v};
+        if(r.input&&r.input.classList)r.input.classList.toggle('bad',!res.ok);
+        if(!res.ok){ if(!err)err=`${r.u.name}：${res.reason}`; continue; }
+        if(seen.has(res.value)){
+          if(!err)err=`「${res.value}」重了：${seen.get(res.value)}和${r.u.name}不能同名`;
+          if(r.input&&r.input.classList)r.input.classList.add('bad');
+          continue;
+        }
+        seen.set(res.value,r.u.name);
+      }
+      if(errEl)errEl.textContent=err;
+      if(saveBtn)saveBtn.disabled=!!err;
+      return !err;
+    }
+    function show(){
+      fill();validate();
+      open=true;
+      el.style.display='grid';
+      if(el.hidden!==undefined)el.hidden=false;
+      try{document.body.classList.add('sheet-open');}catch(_){}
+      const first=inputs[0];
+      if(first&&first.input&&first.input.focus)first.input.focus();
+    }
+    function hide(){
+      open=false;
+      el.style.display='none';
+      if(el.hidden!==undefined)el.hidden=true;
+      try{document.body.classList.remove('sheet-open');}catch(_){}
+    }
+    function commit(){
+      if(!validate())return;
+      const map={};
+      for(const r of inputs)map[r.u.id]=valOf(r)||r.u.baseName||r.u.name;
+      const n=applyUnitNames(map);
+      hide();
+      if(n)UI.echo(`部队名已改：${SIM.units.map(u=>u.name).join('、')}。旧名字照样认得。`);
+    }
+    function reset(){
+      for(const r of inputs)if(r.input&&r.u.baseName)r.input.value=r.u.baseName;
+      validate();
+    }
+    if(saveBtn&&saveBtn.addEventListener)saveBtn.addEventListener('click',commit);
+    if(skipBtn&&skipBtn.addEventListener)skipBtn.addEventListener('click',hide);
+    if(resetBtn&&resetBtn.addEventListener)resetBtn.addEventListener('click',reset);
+    if(openBtn&&openBtn.addEventListener)openBtn.addEventListener('click',show);
+    if(el.addEventListener)el.addEventListener('keydown',ev=>{ if(ev.key==='Escape')hide(); });
+    return {open:show,close:hide,isOpen:()=>open,validate,commit};
+  }
+  const UNIT_SETUP = wireUnitSetup();
+
+  // ── 开屏提示（120b）────────────────────────────────────────────────
+  // 要它解决的是两件事：① 语音的入口是"按住 Ctrl"，没有任何地方写，新玩家不可能猜到；
+  //   ② 第一次按下去要下 37MB，不提前说要等，玩家只会以为卡死然后关页面。
+  // 所以开屏里同时放操作要点、下载说明、和一个能就地验证的自检区（按住 Ctrl 说一句，
+  // 结果只显示在这里，不进命令层）。
+  function wireIntro() {
+    const el = document.getElementById('intro');
+    if (!el || !el.classList) return null;
+    const lineEl = document.getElementById('introVoice');
+    const startBtn = document.getElementById('introStart');
+    let open = true, warmed = false;
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const setLine = html => { if (lineEl) lineEl.innerHTML = html; };
+
+    // 预热：把 25MB 模型先拉下来，第一次按 Ctrl 就不用等 6 秒。
+    //   省流量模式与 2G 不预下——37MB 不该在别人的手机流量上偷偷跑。
+    const prewarm = () => {
+      if (warmed) return;
+      warmed = true;
+      try {
+        const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        if (c && (c.saveData || /(^|-)2g$/.test(String(c.effectiveType || '')))) return;
+        if (typeof VOICE !== 'undefined' && VOICE && VOICE.prewarm) VOICE.prewarm();
+      } catch (_) {}
+    };
+
+    const close = () => {
+      if (!open) return;
+      open = false;
+      el.classList.add('gone');
+      try { document.body.classList.remove('intro-open'); } catch (_) {}
+      setTimeout(() => { el.style.display = 'none'; }, 260);
+      try { sessionStorage.setItem('hbq.intro.seen', '1'); } catch (_) {}
+      // 关屏之后才预热：开屏本身要立刻可读，先下模型会拖慢它；玩家看说明、点地图的这十几秒
+      //   正好把模型下完。
+      setTimeout(prewarm, 800);
+      // 121：开屏关掉之后进部队设置——语音自检过、人就在局里了，先把自己的部队叫顺口，再开打。
+      setTimeout(() => { try { UNIT_SETUP.open(); } catch (_) {} }, 240);
+    };
+
+    // 同一个标签页里只显示一次：点「再来一局」是整页重载，不该把开屏再甩一遍。
+    //   但预热照旧——重载后引擎要重新实例化，不预热的话第一次按 Ctrl 又变回 6 秒。
+    let seen = false;
+    try { seen = sessionStorage.getItem('hbq.intro.seen') === '1'; } catch (_) {}
+    if (seen) {
+      open = false;
+      el.style.display = 'none';
+      try { document.body.classList.remove('intro-open'); } catch (_) {}
+      setTimeout(prewarm, 800);
+      return { isOpen: () => false, close() { }, speech() { }, status() { }, download() { } };
+    }
+
+    if (startBtn && startBtn.addEventListener) startBtn.addEventListener('click', close);
+    document.addEventListener('keydown', ev => {
+      if (!open) return;
+      if (ev.key === 'Enter' || ev.key === 'Escape') close();
+    });
+
+    return {
+      isOpen: () => open,
+      close,
+      speech(text, empty) {
+        if (empty || !text) { setLine('<span class="bad">没听清</span>　再说一次；不想试就点「开始游戏」直接打字。'); return; }
+        setLine(`<span class="ok">听清了</span>　你说：<span class="heard">「${esc(text)}」</span><br>语音这条路通了，点「开始游戏」进局。`);
+      },
+      status(state, detail) {
+        if (!open) return;
+        if (state === 'arming') setLine('正在申请麦克风权限，浏览器会弹一个允许框…');
+        else if (state === 'transcribing') setLine('识别中…');
+        else if (state === 'error') setLine(`<span class="bad">${esc((detail && detail.message) || '语音不可用')}</span>`);
+        else if (state === 'listening') setLine('麦克风已开：按住 <span class="intro-key">Ctrl</span> 说一句，松开就识别。');
+      },
+      download(p) {
+        if (!open || !p) return;
+        if (p.state === 'loading' && p.phase === 'engine') { setLine('正在加载语音识别引擎（约 12MB）…'); return; }
+        if (p.state !== 'downloading') return;
+        setLine(`正在下载语音模型 <b>${((p.loaded || 0) / 1e6).toFixed(1)} MB</b> / 约 25 MB　第一次用才要下，请稍等`);
+      },
+    };
+  }
+  const INTRO = wireIntro();
+
   try { wireVoice(); } catch (e) { try { UI.setVoiceState('error', { message: String(e && e.message || e) }); } catch (_) {} }
 
   // ── 再来一局（119）────────────────────────────────────────────────

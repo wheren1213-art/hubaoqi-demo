@@ -53,7 +53,7 @@
 
   function createVoiceLayer(env, options) {
     const opt = Object.assign({}, DEFAULTS, options || {});
-    const listeners = { text: [], status: [] };
+    const listeners = { text: [], status: [], progress: [] };
     let state = 'idle';       // idle|unsupported|arming|listening|recording|transcribing|error
     let lastError = null;
     let lastText = null;
@@ -145,7 +145,16 @@
 
     // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 37MB（wasm 11.5 + 模型 25）。
     // 拿不到就返回 null，退回本机 HTTP 服务——两条路都不通才是真的没语音。
-    let localEngine = null, localTried = false;
+    let localEngine = null, localTried = false, progressHooked = false;
+
+    // 下载进度只从引擎转出来一次：这里是 a 层，不认识界面，谁订阅谁自己画。
+    //   没有这一路，玩家看到的只有"识别中"三个字，37MB 的等待会被当成卡死。
+    function hookProgress(eng) {
+      if (progressHooked || !eng || typeof eng.onProgress !== 'function') return;
+      progressHooked = true;
+      eng.onProgress(p => emit('progress', p));
+    }
+
     function ensureLocal() {
       if (!opt.preferLocal) return Promise.resolve(null);
       if (localEngine) return Promise.resolve(localEngine);
@@ -153,11 +162,11 @@
       localTried = true;
       if (!env.document || typeof env.document.createElement !== 'function') return Promise.resolve(null);
       return new Promise((resolve) => {
-        if (globalThis.ASR_LOCAL) { localEngine = globalThis.ASR_LOCAL; return resolve(localEngine); }
+        if (globalThis.ASR_LOCAL) { localEngine = globalThis.ASR_LOCAL; hookProgress(localEngine); return resolve(localEngine); }
         const s = env.document.createElement('script');
         s.src = opt.localEngine;
         s.async = true;
-        s.onload = () => { localEngine = globalThis.ASR_LOCAL || null; resolve(localEngine); };
+        s.onload = () => { localEngine = globalThis.ASR_LOCAL || null; hookProgress(localEngine); resolve(localEngine); };
         s.onerror = () => resolve(null);     // 缺文件不算错误，回退即可
         env.document.head.appendChild(s);
       });
@@ -224,6 +233,23 @@
 
       onText(fn) { listeners.text.push(fn); return () => { const i = listeners.text.indexOf(fn); if (i >= 0) listeners.text.splice(i, 1); }; },
       onStatus(fn) { listeners.status.push(fn); return () => { const i = listeners.status.indexOf(fn); if (i >= 0) listeners.status.splice(i, 1); }; },
+      // 页面内识别引擎的下载进度（{state, loaded, total, file}）。只给界面看，不参与状态机。
+      onProgress(fn) { listeners.progress.push(fn); return () => { const i = listeners.progress.indexOf(fn); if (i >= 0) listeners.progress.splice(i, 1); }; },
+
+      // 提前把引擎与模型拉下来（120b：开屏关掉后在空闲时调）。
+      //   不开麦克风、不建 AudioContext，只下载与初始化——玩家第一次按 Ctrl 时就不用干等 6 秒。
+      //   失败只记一笔，不改状态：预加载没成，照着按住说话的老路走一样能识别。
+      async prewarm() {
+        try {
+          const eng = await ensureLocal();
+          if (!eng || typeof eng.load !== 'function') return false;
+          await eng.load();
+          return true;
+        } catch (e) {
+          lastError = { message: '语音模型预加载失败：' + String(e && e.message || e) };
+          return false;
+        }
+      },
 
       // 探测后端是否可用（不阻塞界面；失败只记状态，不影响打字下令）
       async checkBackend() {
