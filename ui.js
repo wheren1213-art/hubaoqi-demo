@@ -90,7 +90,12 @@
   //   **代价要记清楚**：63 起短令范围跟着画面走（见下面 viewTiles 注释），画面放大＝能喊到的范围变大。
   //   下限是被视距卡死的：小于 2×视距，视野圆会被裁掉一块，那就不是"主将的视野"了。
   const VIEW_TILES = 20;                              // 一屏 20 格高（= 视距 8 的直径 16 + 上下各 2 格余量）
-  const ZOOM_VIEW = canvas.height / (VIEW_TILES * S.TILE);   // 800÷(20×28) ≈ 1.071（每格 30 屏幕像素）
+  // 123：手机端铺满屏幕后高度方向不再是 600，倍率得跟着算——所以这里从 const 改成 let，
+  //   只由 layout() 改。桌面端不调用它，仍是 800×600 与 1.071，56 套测试的尺子一个字没动。
+  let ZOOM_VIEW = canvas.height / (VIEW_TILES * S.TILE);   // 800÷(20×28) ≈ 1.071（每格 30 屏幕像素）
+  // 123：手机上每格只有约 19 屏幕像素，兵簇名字按桌面的 9.5px 画会糊成一片。
+  //   只放大标注，不动兵、不动态势——那些是规则的可视化，比例变了就看不懂了。
+  let labelScale = 1;
   const cam = { x: 0, y: 0, zoom: ZOOM_VIEW };
   let camFollow = true;   // ?cam= 指定取景的截图验收模式会把它关掉（生产页面没有这个参数）
   let zoomOverride = 0;   // 同上：只有验收参数能覆盖倍率，别的路一律走 ZOOM_VIEW
@@ -111,7 +116,40 @@
     cam.x = Math.round(cam.x * cam.zoom) / cam.zoom;
     cam.y = Math.round(cam.y * cam.zoom) / cam.zoom;
   }
+  // 123：**画布尺寸只有这一条路改**。传 CSS 像素与 dpr，内部换算成画布像素。
+  //   桌面端一次都不调用：800×600 是 56 套测试的尺子，手机上铺满屏幕要另一把。
+  //   高度方向仍锁 20 格（VIEW_TILES），所以手机横屏倍率约 0.7、每格约 19.5px：
+  //   高度不变＝"主将视野"这条规则不变，**宽度随屏幕长出去**（约 43 格），
+  //   而短令范围本来就按画面算（63 起），所以手机上能喊到的范围同步变大——上司 123 轮拍板。
+  //   倍率变了必须重烘迷雾/小地图缓存吗：不。地形与小地图烘的是整张世界，与视口无关；
+  //   迷雾层按 sim 视野算、按尺寸铺——下面 fogLayer() 自己按 canvas 尺寸建。
+  function layout(cssW, cssH, dpr){
+    const k = dpr || 1;
+    const pw = Math.max(1, Math.round(cssW * k)), ph = Math.max(1, Math.round(cssH * k));
+    if (canvas.width === pw && canvas.height === ph) return false;
+    canvas.width = pw; canvas.height = ph;
+    ZOOM_VIEW = canvas.height / (VIEW_TILES * S.TILE);
+    cam.zoom = zoomOverride || ZOOM_VIEW;
+    clampCam();
+    followCommander();
+    draw();
+    return true;
+  }
   const camRect = () => ({ x: cam.x, y: cam.y, w: canvas.width / cam.zoom, h: canvas.height / cam.zoom });
+  // ── 122：战斗表现（纯展示，规则一概不读）─────────────────────────
+  // 上司原话：「战斗时画面上没有表示，看不出在战斗，也看不出兵力值体力值在下降」。
+  //   三处补：
+  //   ① 交战中的部队描一圈橙色呼吸框，双方之间打一道刀光——"在打"要一眼看见；
+  //   ② 每一刀飘一个红色数字（-14），0.85 秒上浮淡出——"在掉"要看得见掉多少；
+  //   ③ 状态条加粗（见下面 draw 里的条子），精力竖条同宽。
+  // 时间只取帧时钟：这三样不进 sim、不进存档、不参与任何判定。
+  const fxNow = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  const floaters = [];        // {x,y,txt,t0} 世界像素坐标，最多留存 0.85 秒
+  const hitSeen = new Map();  // u.id → 已消费的 lastHitAt（同一刀只飘一次）
+  const foeOf = u => (u.lastHitBy ? S.targetById(u.lastHitBy) : null);
+  let fxT0 = 0;               // 本帧时钟（draw 开头写）；drawUnitTag 里的呼吸用得到
+  let lastMarks = [];         // 上一帧的刀光位置（只给测试看：钉住"打起来真画了刀光"）
+
   function centerOn(wx, wy){ cam.x = wx - canvas.width / cam.zoom / 2; cam.y = wy - canvas.height / cam.zoom / 2; clampCam(); }
   // 画面（= 主将视野框）内的格范围，c 层判"这句短令谁能听见"用。
   //   +1 格的余量：兵簇会跨出中心格（未列阵最远到 1 格），卡在边界上的部队不该被算成画面外。
@@ -195,7 +233,19 @@
   //   点完地图立刻回到默认，不会出现"以为是移动，结果全军驻守在半路"。
   let pending=null;   // null＝默认（过去/打它）｜'DEFEND'＝下一个点指驻守｜'RALLY'＝集结
 
-  function show(message){statusText.textContent=message;}
+  // 123：手机端右栏整个隐藏，回执只剩这条浮动条（桌面端页面上没有 #mToast，写它无害）。
+  //   语音下令的回执、抗命、追问全部走 show()，所以只接这一处，不另抄一套文案。
+  const mToast=document.getElementById('mToast');
+  let mToastT=0;
+  function show(message){
+    statusText.textContent=message;
+    if(mToast){
+      mToast.textContent=message;
+      mToast.classList.add('on');
+      if(mToastT)clearTimeout(mToastT);
+      mToastT=setTimeout(()=>{mToast.classList.remove('on');},4200);
+    }
+  }
   // 取走模拟层攒的播报：立即类（toast）最后一条获胜，批量类（logEvent）拼一句、优先显示——
   // 与拆分前"show() 即时覆盖 + 帧末 flushLog"的可见效果一致
   function flush(){
@@ -234,6 +284,16 @@
 
   function setVoiceState(state,detail){
     if(!voiceBtnEl)return;
+    // 123：手机端右下那个话筒也要跟着变——#voiceBtn 在手机上被 CSS 藏起来了，
+    //   只改它的 class 等于没有任何反馈：录音中、识别中、出错全看不见。
+    try{
+      const mm=document.getElementById('mMic');
+      if(mm){
+        mm.classList.remove('arming','recording','transcribing','error');
+        if(state==='arming'||state==='recording'||state==='transcribing')mm.classList.add(state);
+        else if(state==='error'||state==='unsupported')mm.classList.add('error');
+      }
+    }catch(_){}
     voiceBtnEl.className='action'+(state&&state!=='idle'&&state!=='listening'?' '+state:'')+(state==='unsupported'?' error':'');
     voiceBtnEl.textContent=VOICE_LABEL[state]||VOICE_LABEL.idle;
     voiceBtnEl.disabled=(state==='unsupported');
@@ -1199,16 +1259,27 @@
     g.closePath();
   }
   // 牌子挂在生命/士气条**上面**（条在簇顶内 6.6 像素处），所以 y 从条顶再往上让一格。
-  function drawUnitTag(u,bb,ax,by){
+  function drawUnitTag(u,bb,ax,by,eng){
     const nm=String(u.name||'');
     if(!nm)return;
-    const fs=9.5/cam.zoom, h=12.5/cam.zoom, pad=2.2/cam.zoom, gap=1.8/cam.zoom;
+    // 123：labelScale 只在手机上 >1（每格约 19.5px，9.5px 的牌会糊）。桌面端它恒为 1，
+    //   所以这里的表达式与 123 之前逐字等价。
+    const s=labelScale;
+    const fs=9.5*s/cam.zoom, h=12.5*s/cam.zoom, pad=2.2*s/cam.zoom, gap=1.8*s/cam.zoom;
     ctx.font=`600 ${fs}px "Microsoft YaHei UI",sans-serif`;
     const nameW=textWidth(ctx,nm);
-    const chip=h-2.6/cam.zoom;
+    const chip=h-2.6*s/cam.zoom;
     const w=pad+chip+gap+nameW+pad;
     const x=ax-w/2, y=by-h-1.6/cam.zoom;
-    ctx.fillStyle='rgba(14,19,17,.8)';roundRectPath(ctx,x,y,w,h,2.6/cam.zoom);ctx.fill();
+    // 122：交战中名牌换成暗红底 + 橙边。混战里"哪几支在打"最先读到的是这块牌，
+    //   比在兵堆里找火花快得多（真机截图：两队同格叠在一起，火花被后画的队列盖掉）。
+    const pl=.5+.5*Math.sin(fxT0*0.011);
+    ctx.fillStyle=eng?'rgba(96,26,18,.88)':'rgba(14,19,17,.8)';
+    roundRectPath(ctx,x,y,w,h,2.6/cam.zoom);ctx.fill();
+    if(eng){
+      ctx.strokeStyle=`rgba(255,142,80,${(.5+.4*pl).toFixed(3)})`;
+      ctx.lineWidth=1.1/cam.zoom;ctx.stroke();ctx.lineWidth=1;
+    }
     // 图标底色用部队自己的颜色（和列表里的色块、小地图上的点同源）
     ctx.fillStyle=u.team==='blue'?(u.color||'#478ac2'):'#a8564a';
     roundRectPath(ctx,x+pad,y+1.3/cam.zoom,chip,chip,1.6/cam.zoom);ctx.fill();
@@ -1221,6 +1292,9 @@
   }
 
   function draw(){
+    const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
+    fxT0 = fxT;
+    const sparks = [];     // 122：本帧的刀光位置，全部单位画完再统一画（不然被后画的那簇盖掉）
     followCommander();     // 62：画面就是主将的视野，每帧先把他摆在中间（验收模式除外）
     clampCam();
     ctx.setTransform(1,0,0,1,0,0);
@@ -1368,23 +1442,51 @@
       //   主将框又占满中央，整簇糊成一团色块，多单位白做。
       // ⑸9 起一律按**编队包围盒**定位：方阵 0.65 格宽、线阵 1.4 格宽，写死 20px 就会条子飘在兵外面。
       const bb=TROOP.troopBounds(u,ax,ay,d);
-      const bw=Math.max(15,bb.x1-bb.x0), bx=(bb.x0+bb.x1)/2-bw/2, by=bb.y0-6.6;
+      const bw=Math.max(15,bb.x1-bb.x0), bx=(bb.x0+bb.x1)/2-bw/2, by=bb.y0-8.6;
       const bh=Math.max(16,bb.y1-bb.y0);
-      ctx.fillStyle='#211d1b';ctx.fillRect(bx-.5,by,bw+.9,2.6);
-      ctx.fillStyle=u.team==='blue'?'#9ac77e':'#d77861';ctx.fillRect(bx,by+.5,bw*(d.hp/d.maxHp),1.6);
-      ctx.fillStyle='#191d19';ctx.fillRect(bx-.5,by+2.8,bw+.9,2.6);
-      ctx.fillStyle=d.morale>=70?'#e3c96a':d.morale>=40?'#d59a55':'#cf6152';ctx.fillRect(bx,by+3.3,bw*(d.morale/100),1.6);
+      // 122：条子加粗（2.6→3.2 高，填充 1.6→2.2）。原来那一版在 1440 宽画面里只有一两像素，
+      //   掉血掉到 90% 都看不出来——上司原话「看不出兵力值体力值在下降」。
+      ctx.fillStyle='#211d1b';ctx.fillRect(bx-.6,by,bw+1.1,3.2);
+      ctx.fillStyle=u.team==='blue'?'#9ac77e':'#d77861';ctx.fillRect(bx,by+.5,bw*Math.max(0,d.hp/d.maxHp),2.2);
+      ctx.fillStyle='#191d19';ctx.fillRect(bx-.6,by+3.6,bw+1.1,3.2);
+      ctx.fillStyle=d.morale>=70?'#e3c96a':d.morale>=40?'#d59a55':'#cf6152';ctx.fillRect(bx,by+4.1,bw*Math.max(0,d.morale/100),2.2);
       // 右侧竖条：精力。戒备中转金色——一眼看出谁在烧精力、谁已经累了
       //   ⑸9：队形高的时候（线阵两排、纵阵五排）竖条不能跟着涨到 60px——那会读成一条杂线，
       //   所以钉死 18 像素高、贴包围盒顶端，长度只表示精力比例。
       const sh=Math.min(18,bh);
-      ctx.fillStyle='#191d19';ctx.fillRect(bb.x1+1.4,bb.y0+.6,1.5,sh);
+      // 122：精力竖条也加宽到 2.4——原来 1.5 宽，看不出在掉（"体力值在下降"看不见）
+      ctx.fillStyle='#191d19';ctx.fillRect(bb.x1+2.2,bb.y0+.6,2.4,sh);
       ctx.fillStyle=d.stance==='FORMED'?'#e3c96a':d.stamina<S.STAMINA.TIRED?'#cf6152':'#7fae7a';
-      const staminaH=sh*(d.stamina/S.STAMINA.MAX);ctx.fillRect(bb.x1+1.4,bb.y0+.6+sh-staminaH,1.5,staminaH);
+      const staminaH=sh*(d.stamina/S.STAMINA.MAX);ctx.fillRect(bb.x1+2.2,bb.y0+.6+sh-staminaH,2.4,staminaH);
       ctx.globalAlpha=1;
+      // 122：交战表现。判据用 S.isEngaged（与伤害结算同源：最近 3 秒内真的挨过打），
+      //   **不用 targetId**——刚下令"去追"那一刻就赋 targetId，拿它判会把行军画成交战。
+      const engNow=!stale&&S.isEngaged(u);
+      if(engNow){
+        // 呼吸框：0.3~0.75 之间来回。画在选中角标**里侧**（-2.4→-1.2），
+        //   否则两者重合，看起来像加粗的选中框，读不出"在打"。
+        const pl=.5+.5*Math.sin(fxT*0.011);
+        ctx.strokeStyle=`rgba(255,138,74,${(.30+.45*pl).toFixed(3)})`;
+        ctx.lineWidth=1.6/cam.zoom;
+        ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);
+        ctx.lineWidth=1;
+        // 刀光：画在"我"与"咬我那支"的中点。**登记后统一画**——两队同格叠在一起时，
+        //   后画的那一簇会把火花盖掉（真机截图就是这样，火花完全看不见）。
+        //   只画友军这一侧，两边都画就是两条重叠的线。
+        const foe=u.team==='blue'?foeOf(u):null;
+        if(foe&&foe.hp>0&&!S.isStale(foe)){
+          const fp=S.renderPos(foe);
+          sparks.push({x:(ax+(fp.x+.5)*S.TILE)/2, y:(ay+(fp.y+.5)*S.TILE)/2});
+        }
+      }
+      // 122：这一刀掉了多少——红色数字上浮淡出。同一刀只飘一次（按 lastHitAt 去重）。
+      if(!stale&&u.lastHitAt>=0&&hitSeen.get(u.id)!==u.lastHitAt){
+        hitSeen.set(u.id,u.lastHitAt);
+        if(u.lastHitDmg>0)floaters.push({x:bb.x1+4.5,y:bb.y0-3,txt:'-'+u.lastHitDmg,t0:fxT});
+      }
       // 121：头顶标识。画在状态条之上、且**不吃减淡 alpha**——溃退/滞后的部队可以画淡，
       //   但"这是哪一支"必须一直读得清。
-      drawUnitTag(u,bb,ax,by);
+      drawUnitTag(u,bb,ax,by,engNow);
       // 认知角标（2026-11-23 改读遇敌档）：红杠＝已发现，黄点＝有预期，灰点＝未预期/未接敌。
       //   白框闪烁的"措手不及"随反应延迟一起删了——那个状态已经不存在。
       if(d.meet==='已发现'){
@@ -1426,6 +1528,21 @@
         ctx.lineTo(fx-hd.y*1.4-hd.x*.6,fy+hd.x*1.4-hd.y*.6);
         ctx.lineTo(fx+hd.y*1.4-hd.x*.6,fy-hd.x*1.4-hd.y*.6);
         ctx.closePath();ctx.fill();
+        // 122：选中时把兵力/精力写成数字贴在脚下。条子看趋势、数字看"掉了多少"——
+        //   上司原话「看不出兵力值体力值在下降」，光加粗条子还是只能看出"短了一点"。
+        //   只给选中的画：八支全画就把战场糊成一片字。
+        if(!stale){
+          const ls=labelScale;
+          ctx.font=`600 ${9.5*ls/cam.zoom}px "Microsoft YaHei UI",sans-serif`;
+          ctx.textAlign='center';ctx.textBaseline='middle';
+          const l1=`兵力 ${Math.round(d.hp)} / ${d.maxHp}`;
+          const l2=`精力 ${Math.round(d.stamina)} / ${Math.round(S.STAMINA.MAX)}`;
+          const ly=bb.y1+9*ls/cam.zoom, gap=11*ls/cam.zoom;
+          ctx.lineWidth=2.4/cam.zoom;ctx.strokeStyle='rgba(16,12,10,.8)';
+          ctx.strokeText(l1,ax,ly);ctx.strokeText(l2,ax,ly+gap);
+          ctx.fillStyle='#efe9d7';ctx.fillText(l1,ax,ly);ctx.fillText(l2,ax,ly+gap);
+          ctx.lineWidth=1;ctx.textAlign='left';ctx.textBaseline='alphabetic';
+        }
       }
       if(!stale&&u.order==='DEFEND'&&u.hold){ctx.strokeStyle='#8fbf6a';ctx.strokeRect(u.hold.x*S.TILE+3,u.hold.y*S.TILE+3,14,14);}
     }
@@ -1444,7 +1561,7 @@
         if(st.maxHp){ctx.fillStyle='#211d1b';ctx.fillRect(bx-.5,bb.y0-6.6,bw+.9,2.6);ctx.fillStyle='#d77861';ctx.fillRect(bx,bb.y0-6.1,bw*(st.hp/st.maxHp),1.6);}
         ctx.globalAlpha=1;
         // 121：滞后的敌军也挂名牌——玩家要判断"这是不是刚才那支"，名字比颜色有用。
-        drawUnitTag(e,bb,ax,bb.y0-6.6);
+        drawUnitTag(e,bb,ax,bb.y0-6.6,false);
         ctx.strokeStyle='#9fb2c8';ctx.setLineDash([2,2]);ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);ctx.setLineDash([]);
         ctx.fillStyle='#9fb2c8';ctx.font=`${7/cam.zoom}px sans-serif`;ctx.fillText('⧗',bb.x1-8,bb.y0-9);
       }
@@ -1462,6 +1579,37 @@
         ctx.globalAlpha=1;
         ctx.fillStyle='#c7caba';ctx.font=`${9/cam.zoom}px sans-serif`;ctx.fillText('?',px+15,py+8);
       }
+    }
+    // 122：刀光最后画（所有单位都画完了）。带一圈深色描边，压在兵堆上也看得见。
+    if(sparks.length){
+      const r=6/cam.zoom, ph=(Math.floor(fxT/120)%3)-1, jt=ph*0.38*r;   // 每 120ms 换相：来回砍
+      for(const s of sparks){
+        for(const pass of [0,1]){
+          ctx.strokeStyle=pass?'rgba(255,228,158,.95)':'rgba(40,18,8,.75)';
+          ctx.lineWidth=(pass?1.8:3.6)/cam.zoom;
+          ctx.beginPath();
+          ctx.moveTo(s.x-r,s.y-r*.5+jt);ctx.lineTo(s.x+r,s.y+r*.5-jt);
+          ctx.moveTo(s.x-r*.5+jt,s.y+r);ctx.lineTo(s.x+r*.5-jt,s.y-r);
+          ctx.stroke();
+        }
+      }
+      ctx.lineWidth=1;
+    }
+    lastMarks=sparks;   // 122：只给测试读，钉住"打起来真的画了刀光，不是只改了状态"
+    // 122：掉血数字最后画（压在所有单位之上）。0.85 秒上浮 13 像素、末段淡出。
+    if(floaters.length){
+      ctx.font=`700 ${11/cam.zoom}px "Microsoft YaHei UI",sans-serif`;
+      ctx.textAlign='left';ctx.textBaseline='middle';
+      for(let i=floaters.length-1;i>=0;i--){
+        const f=floaters[i], age=fxT-f.t0;
+        if(age>850){floaters.splice(i,1);continue;}
+        const k=age/850, y=f.y-k*13/cam.zoom;
+        // 深色描边：飘过林地/草地时红字不糊
+        ctx.globalAlpha=(1-k*k)*.95;
+        ctx.lineWidth=2.6/cam.zoom;ctx.strokeStyle='rgba(18,12,10,.82)';ctx.strokeText(f.txt,f.x,y);
+        ctx.fillStyle='#ff6f55';ctx.fillText(f.txt,f.x,y);
+      }
+      ctx.globalAlpha=1;ctx.lineWidth=1;ctx.textBaseline='alphabetic';
     }
     // 选中部队的最后目击点：有预期时画个问号，玩家能看出情报指向哪里，也知道那是旧位置
     if(selected&&selected.hp>0&&selected.meet&&selected.alert!=='ALERT'&&selected.contact){
@@ -1908,6 +2056,9 @@
   //   把画面拖到哪而变化——那等于没有规则。要看别处，靠小地图看全貌＋点名下令。
   if(canvas.addEventListener){
     canvas.addEventListener('mousemove',e=>{
+      // 123：手机上不画悬停框。有的安卓 WebView 会把手指划动合成为 mousemove，
+      //   留下一个黄虚线框钉在屏幕上；触摸设备没有"指着哪一格"这回事。
+      if(document.body&&document.body.classList.contains('is-mobile'))return;
       const p=canvasPoint(e);
       // 悬停格：格线隐藏后这是"指在哪一格"的唯一依据。只在换格时重绘，别每个像素都全画一遍
       const t=screenToTile(p.sx,p.sy);
@@ -1989,6 +2140,10 @@
   }
   // ── 鼠标与按钮：与文字命令共用 SIM 的同一批执行器 ──
   function clickMap(event){
+    // 123：手机端主将队走摇杆，**点地图下令这条路整个关掉**（上司当轮定）。
+    //   不关的话手指一碰屏幕就是"主将过去/打它"——摇杆推着走的时候手指总会碰到地图。
+    //   桌面端 body 上没有 is-mobile，这一条恒为假。
+    if(document.body&&document.body.classList.contains('is-mobile'))return;
     const p=canvasPoint(event),t=screenToTile(p.sx,p.sy),x=t.x,y=t.y;
     const wp=screenToWorld(p.sx,p.sy);
     if(S.result){show('战斗已结束，刷新页面可再来一局。');return;}
@@ -2173,6 +2328,8 @@
     // 62：没有 setZoom / openingZoom 了——倍率只有一个（ZOOM_VIEW），由主将视距决定。
     cam:()=>({x:cam.x,y:cam.y,zoom:cam.zoom}),
     zoomView:()=>ZOOM_VIEW, viewTiles, followCommander,
+    // 123：手机端入口（只有 mobile.js 调）。桌面端一次都不调，画布仍是 800×600。
+    layout,setLabelScale:s=>{labelScale=Number(s)>0?Number(s):1;},
     // 63：地形烘图的体检口（测试用）——建了几次、烘出来多大。烘图是"每帧省 7000 次 fillRect"的
     //   全部依据，所以它必须能被独立验证，而不是只能靠肉眼看帧率。
     terrainStats:()=>({built:terrainBuilds,w:terrainCache?terrainCache.width:0,h:terrainCache?terrainCache.height:0,
@@ -2188,6 +2345,14 @@
     openMap,closeMap,toggleMap,isMapOpen:()=>mapOpen,mapInfoAt,
     // 121：头顶标识的兵种字形（测试用它钉住"三种兵各有字，不许退化成占位符"）
     unitGlyph,
+    // 122：还有没有在飘的数字 / 交战中该呼吸的框。主循环只在这几样或 sim 变了时才重画，
+    //   不返回它，飘字会卡在半空、呼吸框会冻住（重绘是按 dirty 标志来的）。
+    fxBusy:()=>floaters.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    // 122：这一刀掉了多少（测试用）。只读展示字段，不进任何判定。
+    lastHit:u=>u?{dmg:u.lastHitDmg|0,at:u.lastHitAt}:null,
+    breakoutOf:u=>!!(u&&u.breakout),
+    // 122：上一帧画了哪几处刀光（世界像素）。测试用它钉住"交战中真的画了"，而不是只看状态位。
+    combatMarks:()=>lastMarks.map(m=>({x:Math.round(m.x),y:Math.round(m.y)})),
     tileRect,   // 每格地面填充矩形（外扩 0.5）：测试用，盯住"相邻格必须重叠、缩放不留缝"
     tintAt,     // 地面明暗扰动：测试用，盯住"噪声必须是块级低频，不许回到逐格马赛克"
     // 供测试核对"视野裁剪不缺口"：返回本帧实际会画的格子范围与视口范围

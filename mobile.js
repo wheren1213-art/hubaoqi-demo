@@ -1,0 +1,222 @@
+// mobile.js — 手机端适配（2026-12-02 123）
+//
+// 只做四件事：认出这是不是手机、把画面铺满并按手机重排、把触摸换成摇杆、把话筒接到同一条语音入口。
+// 一条规则都不在这里判：
+//   · 摇杆走 SIM.driveStep（速度/地形/转身/突围全在 sim 里，这里只给方向）
+//   · 按住说话走 main.js 导出的 PTT（与桌面 🎤、Ctrl 同一个 press/release）
+//   · 短令范围读的是 UI.viewTiles()，画面变大它自己变大——123 轮上司拍板"跟着画面走"
+//
+// 识别规则（自动，可按 ?ui=mobile / ?ui=desktop 覆盖）：
+//   粗指针（手机/平板）＋（移动 UA 或短边 ≤900）＝ 手机版。
+//   只判 UA 会把"改了 UA 的桌面浏览器"和"平板"判错；只判粗指针会把带触屏的笔记本判错。
+//   两个条件同时成立才走手机版，判错的代价是布局不对而不是玩不了（右上还有「电脑版」可切）。
+(() => {
+  const $ = id => document.getElementById(id);
+  // 不用 URLSearchParams：`load_demo.js` 的 vm 沙箱里没有这个构造器，而本文件会被一起打包
+  //   进测试（57 套里有二十几套要加载 ui/main）。顶层的任何一次"浏览器有、node 没有"的调用
+  //   都会让整套测试在 boot 阶段就崩——123 第一版就是这么红了 7 套（`window is not defined`）。
+  function param(name) {
+    const s = String((typeof location !== 'undefined' && location.search) || '').replace(/^\?/, '');
+    for (const kv of s.split('&')) {
+      const i = kv.indexOf('=');
+      if (i > 0 && decodeURIComponent(kv.slice(0, i)) === name) return decodeURIComponent(kv.slice(i + 1));
+    }
+    return null;
+  }
+  const force = param('ui');
+
+  // 没有 window 就不是浏览器（`load_demo.js` 的 vm 沙箱只造 document）。这条必须放在最前面：
+  //   下面任何一处 `window.xxx` 在 node 里都是 ReferenceError，而 packages 里二十几套会加载本文件。
+  if (typeof window === 'undefined') return;
+  const nav = (typeof navigator !== 'undefined' && navigator) || {};
+  const win = window;
+  const coarse = !!(win.matchMedia && win.matchMedia('(pointer:coarse)').matches);
+  const multiTouch = (nav.maxTouchPoints || 0) > 1;
+  const uaMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(nav.userAgent || '');
+  const scr = win.screen || {};
+  const sw = scr.width || 1280;
+  const sh = scr.height || 800;
+  const shortSide = Math.min(sw, sh);
+  const auto = (coarse || multiTouch) && (uaMobile || shortSide <= 900);
+  const isMobile = force === 'mobile' ? true : force === 'desktop' ? false : auto;
+
+  if (!isMobile) return;
+
+  const body = document.body;
+  const canvas = $('map');
+  if (!canvas || !window.UI || !window.SIM) return;   // 资产没加载完就什么都不做
+
+  body.classList.add('is-mobile');
+  // 每格只有约 19.5 屏幕像素：兵簇名字与选中数字按桌面的 9.5px 画会糊成一片。
+  //   只放大标注，兵身与态势条不动——那些是规则的可视化，比例变了就读不懂了。
+  try { UI.setLabelScale(1.35); } catch (_) {}
+
+  // ── 横屏门 ─────────────────────────────────────────────────────────
+  // 竖屏不排版，直接挡一块"请横转"。理由：竖屏横向只剩十几格，连视距圆都装不下，
+  //   而"一屏 20 格高"是主将视野这条规则的下限，竖屏做不出来，只能要求转屏。
+  let portrait = window.innerHeight > window.innerWidth;
+  function checkOrient() {
+    portrait = window.innerHeight > window.innerWidth;
+    body.classList.toggle('portrait', portrait);
+    if (!portrait) requestAnimationFrame(fit);
+  }
+
+  // ── 画布铺满 ───────────────────────────────────────────────────────
+  // 高度方向仍锁 20 格（UI 里的 VIEW_TILES），所以倍率随屏幕高度变、宽度随屏幕长出去。
+  //   dpr 封顶 2：手机 3x 屏按 3 倍建画布（844×390 → 2532×1170，近 300 万像素），
+  //   像素风每帧重画 300 万像素在中端机上会掉到 20fps 以下，2 倍肉眼几乎无差。
+  function fit() {
+    if (portrait) return;
+    const w = document.documentElement.clientWidth || window.innerWidth;
+    const h = document.documentElement.clientHeight || window.innerHeight;
+    if (w < 2 || h < 2) return;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    try { UI.layout(w, h, Math.min(window.devicePixelRatio || 1, 2)); } catch (_) {}
+  }
+
+  // ── 摇杆（左下）：推住走，松手停 ──────────────────────────────────
+  // 手感的关键不在"给了方向"，而在"多久重设一次目标"：
+  //   太勤（每帧）＝每帧一次 A*，手机扛不住；
+  //   太懒（>0.4 秒）＝松手滑一段、拐弯有滞后。
+  //   170ms 与 0.18 秒的 UI 节流同量级，主将 3 格/秒时一次重设走约 0.5 格，衔接看不出断点。
+  const zone = $('joyZone'), base = $('joyBase'), knob = $('joyKnob');
+  const R = 52;              // 摇杆最大位移（CSS 像素）
+  const DEAD = 0.22;         // 死区：手指轻微抖动不该让全队起步
+  let act = false, vx = 0, vy = 0, ox = 0, oy = 0, lastPush = 0;
+
+  function setKnob(px, py) {
+    if (knob) knob.style.transform = `translate(${px.toFixed(1)}px,${py.toFixed(1)}px)`;
+  }
+  function readDir(ev) {
+    const t = (ev.touches && ev.touches[0]) || ev;
+    let dx = (t.clientX || 0) - ox, dy = (t.clientY || 0) - oy;
+    const len = Math.hypot(dx, dy) || 1;
+    const cl = Math.min(len, R);
+    setKnob(dx / len * cl, dy / len * cl);
+    let nx = dx / R, ny = dy / R;
+    const n = Math.hypot(nx, ny);
+    if (n < DEAD) { vx = 0; vy = 0; return; }
+    // 归一化：斜推不该比正推快（否则玩家一律斜着走）
+    vx = nx / n; vy = ny / n;
+  }
+  function pump(force) {
+    if (!act) return;
+    const u = SIM.commander;
+    if (!u || u.hp <= 0 || u.isRouted) return;
+    const now = performance.now();
+    if (!force && now - lastPush < 170) return;
+    lastPush = now;
+    if (!vx && !vy) return;
+    // 走不动（河岸、墙、人堆）时不报错也不重算：把下一次重设推迟 260ms，
+    //   手指还按着但前面真过不去，每 170ms 跑一次 A* 是纯浪费。
+    if (!SIM.driveStep(u, vx, vy)) lastPush = now + 260;
+  }
+  function stopDrive() {
+    act = false; vx = 0; vy = 0;
+    setKnob(0, 0);
+    const u = SIM.commander;
+    if (u) { try { SIM.driveStop(u); } catch (_) {} }
+  }
+  if (zone) {
+    zone.addEventListener('pointerdown', ev => {
+      const b = base ? base.getBoundingClientRect() : zone.getBoundingClientRect();
+      // 手指不一定按在正中心：以摇杆盘中心为原点，按下去那一刻就开始指方向，
+      //   不必先"把手指放到中心再推"（那在手机上很别扭）。
+      ox = b.left + b.width / 2; oy = b.top + b.height / 2;
+      act = true;
+      try { zone.setPointerCapture(ev.pointerId); } catch (_) {}
+      readDir(ev); pump(true);
+      ev.preventDefault();
+    }, { passive: false });
+    zone.addEventListener('pointermove', ev => {
+      if (!act) return;
+      readDir(ev); pump(true);
+      ev.preventDefault();
+    }, { passive: false });
+    const end = ev => { if (act) { stopDrive(); if (ev && ev.preventDefault) ev.preventDefault(); } };
+    zone.addEventListener('pointerup', end);
+    zone.addEventListener('pointercancel', end);
+    zone.addEventListener('pointerleave', ev => {
+      // 手指滑出摇杆区不该停：王者荣耀里手滑出去角色还在走（只要玻璃还认这个触点）。
+      //   这里用 pointer capture 已经把事件锁在本元素上，leave 只发生在"真的抬起"之后。
+      if (ev && ev.pointerType === 'mouse' && ev.buttons === 0) end(ev);
+    });
+  }
+  // 一直推着也要持续走：rAF 里节流调用，不另起 setInterval（省一个定时器）
+  (function driveLoop() {
+    if (act) pump(false);
+    requestAnimationFrame(driveLoop);
+  })();
+
+  // ── 按住说话（右下）──────────────────────────────────────────────
+  // 不自己实现录音：main.js 的 press/release 已经处理了"权限回来时手已松"、
+  //   PTT 与副将播报互斥、松手后 3 秒兜底放开麦克风。这里只做按钮到手指的映射。
+  const mic = $('mMic');
+  if (mic) {
+    const press = ev => {
+      if (ev && ev.preventDefault) ev.preventDefault();
+      mic.classList.add('on');
+      if (window.PTT) { try { window.PTT.press(ev); } catch (_) {} }
+    };
+    const release = ev => {
+      mic.classList.remove('on');
+      if (window.PTT) { try { window.PTT.release(ev); } catch (_) {} }
+    };
+    mic.addEventListener('pointerdown', press, { passive: false });
+    mic.addEventListener('pointerup', release);
+    mic.addEventListener('pointercancel', release);
+    mic.addEventListener('pointerleave', release);
+  }
+
+  // ── 右上角：全图 / 切电脑版 ─────────────────────────────────────
+  const mapBtn = $('mMap'), deskBtn = $('mDesk');
+  if (mapBtn) mapBtn.addEventListener('click', ev => { ev.preventDefault(); try { UI.toggleMap(); } catch (_) {} });
+  if (deskBtn) deskBtn.addEventListener('click', ev => {
+    ev.preventDefault();
+    const u = new URL(location.href);
+    u.searchParams.set('ui', 'desktop');     // 记住这一局的选择？不记——下次仍按设备自动判
+    location.href = u.toString();
+  });
+
+  // ── 主将状态（左上）：兵力 / 士气 ────────────────────────────────
+  // 右栏在手机上是隐藏的，玩家必须还能知道"主将还剩多少、士气还够不够"。
+  //   只做两条条子 + 一行字，不做部队列表：列表在手机横屏里会把地图压到一半。
+  const hpFill = $('mHpFill'), moFill = $('mMoFill'), hpTxt = $('mHpTxt'), nameEl = $('mName');
+  const MORALE_MAX = (SIM.MORALE && SIM.MORALE.MAX) || 100;
+  function hud() {
+    const u = SIM.commander;
+    if (!u) return;
+    const hp = Math.max(0, Math.min(1, u.hp / (u.maxHp || 1)));
+    const mo = Math.max(0, Math.min(1, u.morale / MORALE_MAX));
+    if (hpFill) hpFill.style.width = (hp * 100).toFixed(1) + '%';
+    if (moFill) moFill.style.width = (mo * 100).toFixed(1) + '%';
+    if (hpTxt) hpTxt.textContent = Math.round(u.hp) + ' / ' + Math.round(u.maxHp || 0);
+    if (nameEl) nameEl.textContent = u.name || '主将';
+    if (body) body.classList.toggle('m-routed', u.hp <= 0 || !!u.isRouted);
+  }
+  setInterval(hud, 250);
+
+  // ── 尺寸与方向 ───────────────────────────────────────────────────
+  let resizeT = 0;
+  function onResize() {
+    if (resizeT) clearTimeout(resizeT);
+    resizeT = setTimeout(() => { checkOrient(); fit(); }, 120);
+  }
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', onResize);
+
+  checkOrient();
+  fit();
+  hud();
+
+  // 调试口：验收与排查读它，别去扒全局变量
+  window.MOBILE = {
+    isMobile: true,
+    portrait: () => portrait,
+    fit,
+    get dir() { return { x: vx, y: vy }; },
+    get pressing() { return act; },
+  };
+})();

@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-02 121';
+  const BUILD = '2026-12-02 123';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -233,6 +233,12 @@
         } catch (_) {}
       }, 3000);
     };
+
+    // 123：手机端右下那个话筒接到**同一个** press/release。
+    //   不能各录各的：麦克风权限、PTT 与副将播报互斥、"权限回来时手已松"的兜底、
+    //   松手 3 秒放开麦克风，全在这两个函数里，抄一份出去就是两套行为。
+    //   装配层负责这件事，mobile.js 只管把手指映射成 press/release。
+    try { globalThis.PTT = { press, release }; } catch (_) {}
 
     btn.addEventListener('pointerdown', press);
     btn.addEventListener('pointerup', release);
@@ -503,7 +509,8 @@
     if(recSettle)recSettle(false);
     // 营地可以是 0 处（55：营地数是地图数据，不是常量）。这里原来直接读 `SIM.site.progress`，
     //   空营地地图上第一帧就 null.progress 抛异常，requestAnimationFrame 断掉 → 整局卡在开局。
-    if(f.changed||f.moving||f.moraleDirty||f.awareDirty||f.staminaDirty||troopDirty||(SIM.site&&SIM.site.progress>0))UI.draw();
+    // 122：交战中要一直重画——呼吸框与掉血数字是帧动画，只靠 changed 会卡在半空。
+    if(f.changed||f.moving||f.moraleDirty||f.awareDirty||f.staminaDirty||troopDirty||UI.fxBusy()||(SIM.site&&SIM.site.progress>0))UI.draw();
     UI.renderList();UI.updateInfo();UI.updateWar();
     ADJUTANT.observe(dt);   // c8 副将：只报变化，节流 1.6 秒一句，自己决定说不说（跟墙上的钟走）
     // e′ 语音层：自己排队、自己念完一句再取下一句（不抢占）。吃真实帧 dt 的毫秒数——

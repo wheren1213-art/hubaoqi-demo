@@ -147,7 +147,113 @@
     .cmdlog-row.offtopic { border-color:#4a5550; color:#8b948d; font-style:italic; }
     .cmdlog.collapsed #cmdLogList { display:none; }
     @media(max-width:900px){.app{grid-template-columns:1fr}.panel{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.panel h2,.panel>p,.hint{grid-column:1/-1}.unit-list{grid-column:1}.actions{grid-column:2;align-content:start}.status{grid-column:1/-1}}
-  </style>
+    /* ── 手机端（2026-12-02 123）─────────────────────────────────────
+     进页面时由 mobile.js 给 body 打上 is-mobile；这一整段在桌面端一个像素都不生效。
+     原则只有一条：**地图铺满**，其余全部浮在地图上，右栏整个不要。
+     为什么右栏是隐藏而不是收成抽屉：横向 844px 分走 280px 之后地图只剩 66%，
+     而手机上能看多远直接等于能喊到多远（63 起短令按画面算）。信息让位给地图。 */
+  .only-mob { display:none; }
+  #mHud,#mTools,#mMic,#joyZone,#mToast,#rotateGate { display:none; }
+
+  body.is-mobile { display:block; margin:0; padding:0; min-height:0; overflow:hidden;
+                   background:#0d1210; touch-action:none;
+                   -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
+  body.is-mobile .app { display:block; width:100%; }
+  body.is-mobile .board-wrap { padding:0; background:none; border:none; box-shadow:none; border-radius:0; }
+  body.is-mobile .topline,
+  body.is-mobile .legend,
+  body.is-mobile .cmdlog,
+  body.is-mobile .panel { display:none !important; }
+  body.is-mobile .mapview { position:fixed; inset:0; }
+  body.is-mobile #map { position:fixed; left:0; top:0; border:none; border-radius:0;
+                        background:#71805b; cursor:default; touch-action:none; }
+  body.is-mobile #camHint { display:none; }
+  /* 小地图：240×180 在手机上要吃掉四分之一屏，缩到 108×81 摆右上（点它照旧打开全图） */
+  body.is-mobile #minimap { position:fixed; right:calc(8px + env(safe-area-inset-right,0px));
+                            top:calc(52px + env(safe-area-inset-top,0px));
+                            width:108px; height:81px; opacity:.9; }
+
+  body.is-mobile .only-desk { display:none !important; }
+  /* 手机端 only-mob 一律显示：列表要 grid（一行一条），说明文字里的行内片段要 inline。
+     123 第一版只写了 ul，结果开屏里那行"按住右下 🎤 试一句"整段消失，前面只剩一个逗号。 */
+  body.is-mobile .only-mob { display:inline; }
+  body.is-mobile ul.only-mob { display:grid; }
+
+  /* 主将状态（左上）：右栏没了，玩家至少要知道还剩多少兵、士气够不够 */
+  body.is-mobile #mHud { display:block; position:fixed; z-index:15; pointer-events:none;
+                         left:calc(10px + env(safe-area-inset-left,0px));
+                         top:calc(10px + env(safe-area-inset-top,0px));
+                         width:186px; padding:7px 9px; border-radius:7px;
+                         background:rgba(14,20,17,.68); border:1px solid #4d5a45; }
+  body.is-mobile #mName { font-size:12px; font-weight:600; color:#eee7d4; margin-bottom:4px; }
+  body.is-mobile #mHud .row { display:flex; align-items:center; gap:6px; font-size:10px; color:#b9c6a2; }
+  body.is-mobile #mHud .row + .row { margin-top:3px; }
+  body.is-mobile #mHud .lbl { width:12px; flex:0 0 auto; }
+  body.is-mobile #mHud .bar { flex:1; height:7px; background:#1b2320; border:1px solid #3c463a;
+                              border-radius:99px; overflow:hidden; }
+  body.is-mobile #mHud .bar i { display:block; height:100%; width:100%; transition:width .18s linear; }
+  body.is-mobile #mHpFill { background:linear-gradient(90deg,#5f8f4a,#a6d07a); }
+  body.is-mobile #mMoFill { background:linear-gradient(90deg,#8a7340,#e0c25f); }
+  body.is-mobile #mHpTxt { width:56px; flex:0 0 auto; text-align:right; font-size:9px; color:#cfd8c2; }
+  body.is-mobile.m-routed #mHud { border-color:#8d4b3f; }
+
+  /* 右上：全图 / 切电脑版。都用手指尺寸（≥44px 高），不做小图标 */
+  body.is-mobile #mTools { display:flex; gap:6px; position:fixed; z-index:15;
+                           right:calc(10px + env(safe-area-inset-right,0px));
+                           top:calc(10px + env(safe-area-inset-top,0px)); }
+  body.is-mobile #mTools button { font:inherit; font-size:12px; color:#e6e2d3; padding:0 12px; min-height:34px;
+                                  border:1px solid #5c6a51; border-radius:6px; background:rgba(30,38,33,.82); }
+  body.is-mobile #mTools button:active { background:#4a5a40; }
+
+  /* 摇杆（左下）：按下即指方向，不必先把手指放到中心再推 */
+  body.is-mobile #joyZone { display:block; position:fixed; z-index:14; touch-action:none;
+                            left:calc(env(safe-area-inset-left,0px));
+                            bottom:calc(env(safe-area-inset-bottom,0px));
+                            width:204px; height:204px; }
+  body.is-mobile #joyBase { position:absolute; left:30px; bottom:28px; width:132px; height:132px;
+                            border-radius:50%; background:rgba(24,32,29,.5);
+                            border:1px solid #6d7c5f; box-shadow:inset 0 0 26px #0009; }
+  body.is-mobile #joyKnob { position:absolute; left:50%; top:50%; width:58px; height:58px;
+                            margin:-29px 0 0 -29px; border-radius:50%;
+                            background:radial-gradient(circle at 35% 30%,#cfd8bd,#7d8a6a);
+                            border:1px solid #46503f; box-shadow:0 3px 10px #0008; }
+
+  /* 按住说话（右下）：与桌面 🎤 同一个入口（main.js 的 PTT） */
+  body.is-mobile #mMic { display:grid; place-items:center; position:fixed; z-index:15; touch-action:none;
+                         right:calc(22px + env(safe-area-inset-right,0px));
+                         bottom:calc(30px + env(safe-area-inset-bottom,0px));
+                         width:92px; height:92px; border-radius:50%; font:inherit; font-size:26px;
+                         color:#e8e4d7; background:rgba(38,48,42,.8); border:2px solid #7d8a6a;
+                         box-shadow:0 6px 18px #0007; }
+  body.is-mobile #mMic small { display:block; font-size:10px; line-height:1.2; opacity:.82; margin-top:1px; }
+  body.is-mobile #mMic.on { background:#7a3e34; border-color:#e0725f; transform:scale(.96); }
+  body.is-mobile #mMic.recording { background:#7a3e34; border-color:#e0725f; box-shadow:0 0 0 6px rgba(224,114,95,.16); }
+  body.is-mobile #mMic.arming { border-color:#a9bd83; }
+  body.is-mobile #mMic.transcribing { border-color:#e0c25f; color:#efd89a; }
+  body.is-mobile #mMic.error { border-color:#c8543f; color:#f0b6ab; }
+
+  /* 回执：语音下令的结果、抗命、追问都走 show()，这里接住 */
+  body.is-mobile #mToast { display:block; position:fixed; z-index:16; pointer-events:none;
+                           left:50%; bottom:calc(142px + env(safe-area-inset-bottom,0px));
+                           transform:translateX(-50%) translateY(6px); max-width:min(72vw,560px);
+                           padding:7px 12px; border-radius:7px; font-size:12px; line-height:1.45;
+                           color:#e6e2d3; background:rgba(16,22,19,.9); border:1px solid #5c6a51;
+                           opacity:0; transition:opacity .18s ease,transform .18s ease; }
+  body.is-mobile #mToast.on { opacity:1; transform:translateX(-50%) translateY(0); }
+
+  /* 竖屏门：竖着只能看到十几格，装不下视距圆，做不了就只能要求转屏。
+     图标用 CSS 画的手机轮廓，不用 emoji——📱 在部分安卓 WebView 与无头浏览器里会被渲染成
+     一个被裁掉一半的彩色方块（123 截图实测），反而像页面坏了。 */
+  body.is-mobile.portrait #rotateGate { display:grid; position:fixed; inset:0; z-index:80;
+                                        place-items:center; padding:26px; text-align:center;
+                                        background:#0d1210; color:#cfd8c2; }
+  #rotateGate h2 { font-size:17px; margin:12px 0 6px; color:#eae6d1; }
+  #rotateGate p { font-size:12px; line-height:1.65; color:#9eaa9f; margin:0; max-width:280px; }
+  #rotateGate .rot-ico { width:44px; height:74px; margin:0 auto; border:2px solid #8d9a72; border-radius:9px;
+                         display:grid; place-items:center; animation:rotHint 1.9s ease-in-out infinite; }
+  #rotateGate .rot-ico i { display:block; width:24px; height:2px; background:#8d9a72; border-radius:2px; }
+  @keyframes rotHint { 0%,35% { transform:rotate(0) } 65%,100% { transform:rotate(90deg) } }
+</style>
 </head>
 <body class="intro-open">
   <!-- 开屏提示（120b）：默认显示，点「开始游戏」或按 Enter 关掉。
@@ -157,18 +263,29 @@
     <div class="intro-card">
       <h2>冷兵器战术指挥 · 试玩</h2>
       <p class="intro-sub">你是主将。全军听你的话，但得先让他们听懂你说什么。</p>
-      <ul class="intro-list">
+      <ul class="intro-list only-desk">
         <li><b>点地图</b>＝主将过去；<b>点敌军</b>＝打它</li>
         <li><b>打字下令</b>，如「枪兵队和骑兵队去北桥」「全军戒备」「报告」</li>
         <li><b>按住 <span class="intro-key">Ctrl</span> 说话</b>，松开即下令（也可以按住下面面板里的 🎤 按钮）</li>
         <li><b>看全图</b>＝点右下小地图，或按 <span class="intro-key">M</span>；鼠标移到哪片地就报哪片的名字（<span class="intro-key">Esc</span> 关）</li>
       </ul>
-      <p class="intro-note">
+      <!-- 手机端（123）：没有 Ctrl、没有鼠标，讲点地图和打字只会让人找不到地方 -->
+      <ul class="intro-list only-mob">
+        <li><b>左下摇杆</b>推着走：推住主将队就朝那个方向走，<b>松手即停</b></li>
+        <li><b>按住右下 🎤 说话</b>，松开即下令，如「全军戒备」「枪兵队去北桥」「报告」</li>
+        <li><b>看全图</b>＝点右上「全图」；小地图在右上角，点它也能打开</li>
+      </ul>
+      <p class="intro-note only-desk">
         <b>第一次按住 Ctrl，要先下载语音模型（约 37MB），请等十几秒。</b><br>
         下面这一栏会显示下载进度和识别结果；下过一次就有浏览器缓存，之后按下去 0.3 秒出字。
         不想用语音就完全不用管它，打字下令一样能玩。
       </p>
-      <div id="introVoice">按住 <span class="intro-key">Ctrl</span> 试一句，比如「报告」——识别结果会显示在这里。</div>
+      <p class="intro-note only-mob">
+        <b>第一次按住 🎤，要先下载语音模型（约 37MB），请等十几秒。</b><br>
+        下载与识别结果会显示在下面这一栏；下过一次就有缓存，之后按下去 0.3 秒出字。
+        手机版除摇杆外都靠语音下令，建议第一次在 Wi-Fi 下进。
+      </p>
+      <div id="introVoice"><span class="only-desk">按住 <span class="intro-key">Ctrl</span> 试一句</span><span class="only-mob">按住右下 🎤 试一句</span>，比如「报告」——识别结果会显示在这里。</div>
       <div class="intro-actions">
         <button class="action" id="introStart">下一步：给部队起名</button>
       </div>
@@ -189,6 +306,27 @@
       </div>
     </div>
   </div>
+  <!-- 手机端（123）：默认全部 display:none，body.is-mobile 时才出来。
+       桌面端一个像素都不占，布局与 122 逐字相同。 -->
+  <div id="rotateGate">
+    <div>
+      <div class="rot-ico"><i></i></div>
+      <h2>请把手机横过来</h2>
+      <p>这一局是横屏打的：竖着只能看到十几格，装不下主将的视野。</p>
+    </div>
+  </div>
+  <div id="mHud">
+    <div id="mName">主将</div>
+    <div class="row"><span class="lbl">兵</span><span class="bar"><i id="mHpFill"></i></span><span id="mHpTxt">0 / 0</span></div>
+    <div class="row"><span class="lbl">气</span><span class="bar"><i id="mMoFill"></i></span></div>
+  </div>
+  <div id="mTools">
+    <button id="mMap" type="button" title="战场全图">全图</button>
+    <button id="mDesk" type="button" title="改用电脑版布局">电脑版</button>
+  </div>
+  <div id="mToast"></div>
+  <div id="joyZone"><div id="joyBase"><div id="joyKnob"></div></div></div>
+  <button id="mMic" type="button" aria-label="按住说话">🎤<small>按住说</small></button>
   <main class="app">
     <section class="board-wrap">
       <div class="topline"><h1>冷兵器战术指挥 · 战术演示</h1><span class="badge">士气 / 集结 / 将旗 / 抗命 / 戒备 / 认知 / 巡逻 / 文字命令 / 战争迷雾</span><span id="buildTag" style="margin-left:auto;font-size:11px;opacity:.65;white-space:nowrap">版本加载中</span></div>
@@ -288,30 +426,33 @@
        加载顺序是依赖顺序：模拟层 → 命令层 → 界面层 → 装配。 -->
   <!-- 世界生成：种子 → 地形/河/桥/营地/本营/出生点/巡逻/地标。必须排在 sim.js 之前（sim 依赖它） -->
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
-       87–95 九轮漏升，线上 A 一度仍是 main.js?v=121，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
+       87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=121"></script>
-  <script src="sim.js?v=121"></script>
+  <script src="worldgen.js?v=123"></script>
+  <script src="sim.js?v=123"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=121"></script>
+  <script src="troop.js?v=123"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=121"></script>
-  <script src="understand.js?v=121"></script>
+  <script src="battle_ctx.js?v=123"></script>
+  <script src="understand.js?v=123"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=121"></script>
-  <script src="speech.js?v=121"></script>
-  <script src="adjutant.js?v=121"></script>
-  <script src="intent.js?v=121"></script>
-  <script src="enemy_commander.js?v=121"></script>
-  <script src="ui.js?v=121"></script>
+  <script src="recorder.js?v=123"></script>
+  <script src="speech.js?v=123"></script>
+  <script src="adjutant.js?v=123"></script>
+  <script src="intent.js?v=123"></script>
+  <script src="enemy_commander.js?v=123"></script>
+  <script src="ui.js?v=123"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=121"></script>
-  <script src="main.js?v=121"></script>
+  <script src="voice.js?v=123"></script>
+  <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
+       必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
+  <script src="mobile.js?v=123"></script>
+  <script src="main.js?v=123"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=121"></script>
+  <script type="module" src="semantic.js?v=123"></script>
 </body>
 </html>

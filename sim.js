@@ -1131,6 +1131,13 @@
       //   warnBlock（通报封锁）、alertTimer（6 秒已目视保持）、guardHold/guardFloor（戒备地板）。
       alert:'UNAWARE',contact:null,contactAt:-1,meet:null,meetAt:-1,
       lastFightAt:-1,
+      // 122：这一刀掉了多少（只给界面飘字用，不参与任何规则）。
+      //   兵力上限 3200、一刀十几点，血条比例上一次只掉 0.3%——不写数字，玩家看不出在掉血。
+      lastHitDmg:0, lastHitAt:-1,
+      // 122：突围标记。玩家在交战中再下一道"去某处"，置真；走出来（射程内无敌）才清。
+      //   为真时不执行"接敌停步"——见 orderMove 与两处停步判据。
+      //   为什么不设定时窗口：定时到了敌人还贴着，照样定住，玩家看到的还是"动不了"。
+      breakout:false,
       // 109：`stance` 是**唯一开关**，取值 LOOSE（未列阵）/ FORMED（列阵）。
       //   2026-11-23 起它同时就是"戒备／战斗准备"，三者是一件事。
       // `guard` 降级为派生量（0/1，只有 syncFormation 写），保留是为了面板与 AI 少改。
@@ -1959,7 +1966,17 @@
   //   104 起 x/y 本身就是 round(cx)，起点与成像天然一致，不存在"被拽回"的那条路。
   function sxOf(u){ensureCont(u);return Math.round(u.x);}
   function syOf(u){ensureCont(u);return Math.round(u.y);}
+  // 122：这支部队此刻是不是"正被咬住"（会在射程内站住打的那一档）。**只读，不改任何字段。**
+  //   必须在写 order / state / targetId **之前**调：那几个字段一被清掉，这里就永远返回假，
+  //   突围标记也就永远置不上（第一版就栽在这里：判在读完之后）。
+  //   判据三条取或：有交战目标（unitThink 刚给它挂的）、状态正在接敌停步、
+  //   最近 3 秒内真的挨过打（isEngaged，与伤害结算同源）。
+  function willStand(u){
+    return !!u.targetId||u.state==='接敌停步'||isEngaged(u);
+  }
   function orderMove(unit,x,y){
+    // 122：先记"下这道令的时候它是不是正被咬住"——下面几行会把 targetId/state 改掉。
+    const engagedNow=willStand(unit);
     const path=findPath(unit,sxOf(unit),syOf(unit),x,y);
     // 75：目标格有友军**不再**是拒绝的理由（同格上限 CAP，见 OVERLAP）；
     //   站不下的两种情形是：地形走不通、目标格有敌人或友军已站满。
@@ -1967,7 +1984,16 @@
     unit.rallyId=null;unit.syncId=null;
     if(path.length===0){unit.path=[];unit.targetId=null;unit.order='MOVE';unit.hold=null;unit.state='待命';toast(`${unit.name}已在目标位置。`);return true;}
     unit.goal=null;unit.path=path;unit.targetId=null;unit.order='MOVE';unit.hold=null;unit.state='移动';
-    toast(`${unit.name}正前往第 ${x+1} 列、第 ${y+1} 行。`);
+    // 122：玩家点名要去某处＝最高意志，与"站住打"冲突时以后者让路。
+    //   74 立的规矩是"路上射程内有敌就站住打"，本意是别让人白挨打；但敌人追着贴，
+    //   站住之后就永远站住——枪兵被弓兵咬住，玩家再下令也是原地不动（真机复现：
+    //   6 秒只挪 2.47 格，看着就是"下了令没反应"）。
+    //   突围期间仍然索敌还击（targetId 照设、交火照打），只是脚不停。
+    //   只对 MOVE 开：ADVANCE（扫荡）与 DEFEND（驻守）站住打是本分，不动。
+    unit.breakout=engagedNow;     // 每道移动令重新判，不吃上一道的旧标记
+    toast(engagedNow
+      ?`${unit.name}脱离接触，强行前往第 ${x+1} 列、第 ${y+1} 行。`
+      :`${unit.name}正前往第 ${x+1} 列、第 ${y+1} 行。`);
     return true;
   }
   function orderDefend(unit,x,y){
@@ -2413,9 +2439,14 @@
     const gid=++syncSeq;
     for(const a of assigned){
       const u=a.unit;
+      // 122：突围标记在**改字段之前**判。这里与 orderMove 是同一条规矩：
+      //   群体移动（groupAssign）与单支移动（orderMove）是两条执行路径，只改一处等于没改——
+      //   122 第一版就是只改了 orderMove，结果"主将队去北桥"走的是这一条，压根没置上。
+      const brk=kind==='MOVE'?willStand(u):false;
       u.rallyId=kind==='RALLY'?gid:null;u.syncId=gid;u.targetId=null;u.goal=null;
       u.order=kind;u.hold=kind==='DEFEND'?{x:a.x,y:a.y,r:HOLD.R}:null;
       u.holdWalk=null;u.holdTick=0;
+      u.breakout=brk;
       u.path=a.path.slice();   // 103：只换路径，位置原地不动
       u.state=a.path.length?(kind==='RALLY'?'集结':'移动'):(kind==='DEFEND'?'驻守':'待命');
     }
@@ -2527,6 +2558,45 @@
     toast(live.length>1?`${live.length} 支部队停止行动。`:(live.length?`${live[0].name}停止行动，保持当前位置。`:'没有可停止的部队。'));
     return live.length;
   }
+
+  // ── 摇杆直控（2026-12-02 123，手机端）────────────────────────────────
+  // 手机上没有鼠标，主将队改用王者荣耀那套：推住方向就走、松手就停。
+  // 与 orderMove 只差两点，**其余一律沿用现有移动积分器**（速度/地形/转身/配速/突围都不另写）：
+  //   ① 静默。摇杆每 0.18 秒重设一次目标，一条 toast 就能把屏幕刷满，回执反而看不见。
+  //   ② 目标取"判定格 + 方向 × 4 格"，走不通逐级缩到 1 格。
+  //      只给一格的话 A* 每 0.3 秒重启一次；4 格够撑到下次重设（0.18 秒 × 4.5 格/秒 ≈ 0.8 格），
+  //      又不会一推就指到地图那头。逐级回退是为了"顶着河岸推"时能沿边挪，而不是整个人不动。
+  const DRIVE_REACH = 4;
+  function driveStep(unit, dx, dy){
+    if(!unit||unit.hp<=0||unit.isRouted)return false;
+    const len=Math.hypot(dx,dy);
+    if(!(len>1e-4))return false;
+    const ux=dx/len, uy=dy/len;
+    const cx=sxOf(unit), cy=syOf(unit);
+    for(let r=DRIVE_REACH;r>=1;r--){
+      const tx=cx+Math.round(ux*r), ty=cy+Math.round(uy*r);
+      if(tx===cx&&ty===cy)continue;
+      if(!inside(tx,ty))continue;
+      if(!Number.isFinite(tileCost(unit,tx,ty)))continue;
+      const path=findPath(unit,cx,cy,tx,ty);
+      if(path===null||!path.length)continue;
+      // 被咬住时也照走：玩家手指还按着，就不是"站住打"该生效的场合（与 122 的突围同一条理由）
+      unit.breakout=willStand(unit);
+      unit.rallyId=null;unit.syncId=null;unit.goal=null;unit.hold=null;
+      unit.targetId=null;unit.order='MOVE';
+      unit.path=path;unit.state='移动';
+      return true;
+    }
+    return false;
+  }
+  // 松手即停。只收自己开的那个 MOVE——别的命令（驻守/撤退）不该被摇杆顺手清掉。
+  // targetId 一并清：走的时候 unitThink 会给索敌，松手后还追着打就不是"停"了。
+  function driveStop(unit){
+    if(!unit)return;
+    unit.path=[];
+    if(unit.order==='MOVE'){unit.order=null;unit.hold=null;unit.state='待命';}
+    unit.targetId=null;unit.goal=null;unit.breakout=false;unit.spd=0;
+  }
   function retreatUnits(list){
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     let ok=0;for(const u of live)if(orderRetreat(u,true))ok++;
@@ -2636,6 +2706,9 @@
     扣减兵力(target,damage);attacker.attackTimer=attacker.cooldown;target.lastHitBy=attacker.id;
     // 78：挨了这一下＝知道有人要杀你，伏击的"不动"到此为止（不还手会被打死，那不是军令是事故）。
     target.lastHitAt=simTime;
+    // 122：给界面留一笔"这一刀掉了多少"。纯展示字段，规则一概不读它——
+    //   兵力上限一千六、一刀十几点，血条比例一次只掉 1%，不写数字就看不出在掉（上司原话）。
+    target.lastHitDmg=damage;
     if(target.holdFire)exposed(target,'被攻击');
     // 挨了这一下就记住了方位。**只写 contact/contactAt，不动 alert、不抬戒备**——
     //   2026-11-23 删掉了"挨打抬戒备"与"枪声广播"：戒备是玩家的开关，不接受外部设定。
@@ -3021,8 +3094,18 @@
     // 站住不改 path：敌人死了/跑了，path 还在，接着走——这就是 A-move 与"停下不走了"的区别。
     if(u.path.length&&ENGAGE_STOP.includes(u.order)){
       const t=nearestFoe(u,e=>distance(u,e)<=u.range+RANGE_EPS+REACH2);
-      if(t){u.targetId=t.id;u.state='接敌停步';return;}
-      u.targetId=null;
+      if(t){
+        u.targetId=t.id;                 // 突围中也照打：还击靠 targetId，不靠停步
+        if(!(u.order==='MOVE'&&u.breakout)){u.state='接敌停步';return;}
+      } else {
+        u.targetId=null;
+      }
+      // 122：突围标记只在**真脱了身**时清：射程内没有敌人 **且** 最近 3 秒内没再挨刀。
+      //   只看"射程内没敌人"不够——弓兵在 3 格外射我、我的射程只有 1，一走出去就判"没敌人"、
+      //   标记被清，下一格被它追上又钉住（真机 10 帧里 9 帧就是这么冻住的）。
+      if(u.breakout&&!t&&!isEngaged(u))u.breakout=false;
+    } else if(!u.path.length){
+      u.breakout=false;                  // 122：到地方了，下一道移动令重新判
     }
     if(u.order==='RALLY'){
       // 集结中的部队同样会就地还击，不会站着挨打
@@ -3458,7 +3541,10 @@
         // 判据用"射程内"而不是"有 targetId"：目标走出射程后这一帧就该重新迈步，
         //   不等下一帧 unitThink 来清（清 targetId 在交火结算里，晚半帧就会多站一会儿）。
         const stopFoe=u.targetId?targetById(u.targetId):null;
-        if(ENGAGE_STOP.includes(u.order)&&stopFoe&&stopFoe.hp>0&&distance(u,stopFoe)<=u.range+RANGE_EPS+REACH2){u.state='接敌停步';continue;}
+        // 122：突围中不停步——玩家刚下过"去某处"，就不许被咬住定在原地。
+        //   期间照常挨打与还击（还击走交火结算，只看 targetId，不看这一条）。
+        const through=u.order==='MOVE'&&!!u.breakout;
+        if(!through&&ENGAGE_STOP.includes(u.order)&&stopFoe&&stopFoe.hp>0&&distance(u,stopFoe)<=u.range+RANGE_EPS+REACH2){u.state='接敌停步';continue;}
         ensureCont(u);
         let timeLeft=dt;
         while(u.path.length&&timeLeft>0){
@@ -4077,6 +4163,7 @@
     //   setHoldFire/exposed 是"伏着不动"的唯一开关，setArmed 是把"在等什么"挂到部队上。
     condMet,setHoldFire,exposed,setArmed,foeMatchesKind,watchersOf,
     groupAssign,ringPositions,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
+    driveStep,driveStop,            // 123：手机端摇杆直控（静默版移动，松手即停）
     setRiverBan,setCapture,CAPTURE,resolveCapture,captureRoll,
     // 98：全力冲锋开关；100 轮起 SPEED_MULT 真被移动链读（+50%），不再是占位
     RUSH,setRush,
