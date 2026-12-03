@@ -90,13 +90,32 @@
     .intro-note { margin:0 0 14px; padding:10px 12px; border-left:2px solid #c9a94e; background:#2a2b24;
                   font-size:12px; line-height:1.65; color:#c3c8b6; }
     .intro-note b { color:#e8cf85; }
+    /* 130：开屏自检区自己带话筒。以前这块只有一句"按住右下 🎤 试一句"——
+       而 #mMic 是 z-index 15 的浮层，开屏卡片是 z-index 60 盖在它上面，
+       手指根本按不到那个话筒，于是"按住说"这句话在开屏里等于没有入口。 */
     #introVoice { margin:0 0 16px; padding:10px 12px; min-height:56px; border:1px dashed #48534a;
-                  border-radius:6px; background:#1e2523; font-size:12px; line-height:1.6; color:#aab4a8; }
+                  border-radius:6px; background:#1e2523; font-size:12px; line-height:1.6; color:#aab4a8;
+                  display:flex; flex-direction:column; gap:8px; }
     #introVoice .heard { color:#e8e4d7; }
     #introVoice .bad { color:#e09a86; }
     #introVoice .ok { color:#a9c98a; }
+    #introMic { align-self:flex-start; display:inline-flex; align-items:center; gap:6px;
+                min-height:34px; padding:6px 14px; font:inherit; font-size:13px; font-weight:600;
+                color:#eae6d1; background:#2f3a33; border:1px solid #7d8a6a; border-radius:6px;
+                cursor:pointer; touch-action:none; -webkit-user-select:none; user-select:none;
+                -webkit-tap-highlight-color:transparent; }
+    #introMic small { font-weight:400; font-size:11px; opacity:.8; }
+    #introMic.on { background:#7a3e34; border-color:#e0725f; color:#f0b6ab; }
+    #introMic.arming { border-color:#a9bd83; }
+    #introMic.transcribing { border-color:#e0c25f; color:#efd89a; }
+    #introMic.error { border-color:#c8543f; color:#f0b6ab; }
+    #introMic[disabled] { opacity:.4; cursor:default; }
     .intro-actions { display:flex; justify-content:flex-end; gap:8px; }
     .intro-actions button.action { padding:9px 18px; font-size:13px; }
+    /* 130：模型没下好时「下一步」是 disabled 的。默认的灰不够看，这里压暗并去掉手感——
+       按钮上写着「正在加载语音模型…」，否则玩家会以为按坏了。 */
+    .intro-actions button.action[disabled] { opacity:.5; cursor:default; }
+    .intro-actions button.action[disabled]:active { transform:none; }
     /* 部队设置（121）：开局先给部队起名。旧名留成别名，所以改名不会把已有的说法讲坏。 */
     #unitSetup { position:fixed; inset:0; z-index:62; display:grid; place-items:center; padding:18px;
                  background:rgba(9,13,12,.86); }
@@ -345,7 +364,12 @@
                                            font-size:12px; gap:6px; margin-bottom:0; }
   body.is-mobile .intro-card .intro-note.only-mob { grid-column:2; font-size:11px; line-height:1.55;
                                                     padding:7px 9px; margin:0 0 8px; }
-  body.is-mobile #introVoice { grid-column:2; min-height:42px; margin:0 0 8px; padding:7px 9px; font-size:11px; }
+  body.is-mobile #introVoice { grid-column:2; min-height:42px; margin:0 0 8px; padding:7px 9px;
+                               font-size:11px; gap:6px; }
+  /* 130：手机上这个话筒是开屏里唯一能按到的语音入口（局内的 #mMic 被 z-index 60 的开屏盖住）。
+     手指目标按 40px 起算，比文字行高得多；撑满整格宽度，别让人找。 */
+  body.is-mobile #introMic { align-self:stretch; justify-content:center; min-height:40px; font-size:12px; }
+  body.is-mobile #introMic small { display:none; }
   body.is-mobile .intro-actions { grid-column:1/-1; align-items:center; justify-content:flex-end; gap:10px; }
   body.is-mobile .intro-actions .linkbtn { margin-right:auto; }
   .linkbtn { background:none; border:none; padding:4px 2px; font:inherit; font-size:11px;
@@ -402,16 +426,19 @@
         <li><b>满屏</b>＝点右上 <b>⛶</b>；iPhone 没有这个键，用「分享 → 添加到主屏幕」打开就满屏</li>
       </ul>
       <p class="intro-note only-desk">
-        <b>第一次按住 Ctrl，要先下载语音模型（约 37MB），请等十几秒。</b><br>
-        下面这一栏会显示下载进度和识别结果；下过一次就有浏览器缓存，之后按下去 0.3 秒出字。
-        不想用语音就完全不用管它，打字下令一样能玩。
+        <b>这一栏会先下语音模型（引擎 12MB ＋ 模型 25MB，共约 37MB，只下一次），下好「下一步」才亮。</b><br>
+        进度和识别结果都显示在下面；之后按住 <span class="intro-key">Ctrl</span> 或 🎤 直接出字。
+        不想用语音也不耽误玩：进局后打字下令一样。
       </p>
       <p class="intro-note only-mob">
-        <b>第一次按住 🎤，要先下载语音模型（约 37MB），请等十几秒。</b><br>
-        下载与识别结果会显示在下面这一栏；下过一次就有缓存，之后按下去 0.3 秒出字。
-        手机版除摇杆外都靠语音下令，建议第一次在 Wi-Fi 下进。
+        <b>下面这一栏会先下语音模型（共约 37MB，只下一次），下好「下一步」才亮。</b><br>
+        进度、你说了什么、有没有执行，都显示在这一栏。<b>建议第一次在 Wi-Fi 下进。</b>
+        下不动会直接放你进局，打字也能玩。
       </p>
-      <div id="introVoice"><span class="only-desk">按住 <span class="intro-key">Ctrl</span> 试一句</span><span class="only-mob">按住右下 🎤 试一句</span>，比如「报告」——识别结果会显示在这里。</div>
+      <div id="introVoice">
+        <div id="introVoiceLine">正在准备语音（约 37MB，只下一次）…</div>
+        <button id="introMic" type="button" aria-label="按住说话">🎤 <span id="introMicLabel">按住说</span><small>松开即识别</small></button>
+      </div>
       <div class="intro-actions">
         <!-- 126：原来右上角的「电脑版」挪到这里。真正会按它的是"平板接了键鼠"和"设备判错了"，
              属于救急入口，不该常驻在地图上占一块。 -->
@@ -568,31 +595,31 @@
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
        87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=129"></script>
-  <script src="sim.js?v=129"></script>
+  <script src="worldgen.js?v=130"></script>
+  <script src="sim.js?v=130"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=129"></script>
+  <script src="troop.js?v=130"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=129"></script>
-  <script src="understand.js?v=129"></script>
+  <script src="battle_ctx.js?v=130"></script>
+  <script src="understand.js?v=130"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=129"></script>
-  <script src="speech.js?v=129"></script>
-  <script src="adjutant.js?v=129"></script>
-  <script src="intent.js?v=129"></script>
-  <script src="enemy_commander.js?v=129"></script>
-  <script src="ui.js?v=129"></script>
+  <script src="recorder.js?v=130"></script>
+  <script src="speech.js?v=130"></script>
+  <script src="adjutant.js?v=130"></script>
+  <script src="intent.js?v=130"></script>
+  <script src="enemy_commander.js?v=130"></script>
+  <script src="ui.js?v=130"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=129"></script>
+  <script src="voice.js?v=130"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=129"></script>
-  <script src="main.js?v=129"></script>
+  <script src="mobile.js?v=130"></script>
+  <script src="main.js?v=130"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=129"></script>
+  <script type="module" src="semantic.js?v=130"></script>
 </body>
 </html>
