@@ -81,7 +81,7 @@
   //   太懒（>0.4 秒）＝松手滑一段、拐弯有滞后。
   //   170ms 与 0.18 秒的 UI 节流同量级，主将 3 格/秒时一次重设走约 0.5 格，衔接看不出断点。
   const zone = $('joyZone'), base = $('joyBase'), knob = $('joyKnob');
-  const R = 52;              // 摇杆最大位移（CSS 像素）
+  const R = 40;              // 摇杆最大位移（CSS 像素）：126 盘面缩到 112，位移跟着收，否则摇杆头会甩出盘外
   const DEAD = 0.22;         // 死区：手指轻微抖动不该让全队起步
   let act = false, vx = 0, vy = 0, ox = 0, oy = 0, lastPush = 0;
 
@@ -117,6 +117,7 @@
   }
   function stopDrive() {
     act = false; vx = 0; vy = 0;
+    if (zone) zone.classList.remove('pressing');
     setKnob(0, 0);
     // 124：冲锋不因松手而停（它是技能，不是摇杆），松手只是不再改方向。
     if (SIM.chargeState && SIM.chargeState()) return;
@@ -130,6 +131,7 @@
       //   不必先"把手指放到中心再推"（那在手机上很别扭）。
       ox = b.left + b.width / 2; oy = b.top + b.height / 2;
       act = true;
+      zone.classList.add('pressing');   // 126：只有推着的时候才亮，闲置时是一圈淡边
       try { zone.setPointerCapture(ev.pointerId); } catch (_) {}
       readDir(ev); pump(true);
       ev.preventDefault();
@@ -251,13 +253,52 @@
     }, { passive: false });
   }
 
-  // ── 右上角：全图 / 切电脑版 ─────────────────────────────────────
-  const mapBtn = $('mMap'), deskBtn = $('mDesk');
-  if (mapBtn) mapBtn.addEventListener('click', ev => { ev.preventDefault(); try { UI.toggleMap(); } catch (_) {} });
-  if (deskBtn) deskBtn.addEventListener('click', ev => {
+  // ── 右上角：全屏（126）──────────────────────────────────────────────
+  // 手机横屏仍然顶着浏览器的地址栏和工具栏（约占 60~90px，等于少看三四格）。安卓与桌面浏览器
+  //   有 Fullscreen API，点一下就是真满屏；进全屏之后才可能锁得住横屏。iPhone 的 Safari 不给
+  //   元素全屏（只有 iPad 给）——这种机器上按钮根本不出现，不做"点了没反应"的死键；
+  //   iPhone 的满屏走另一条路：分享 → 添加到主屏幕（index.html 里那两行 apple meta）。
+  const fullBtn = $('mFull'), tools = $('mTools');
+  const fullEl = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  const canFull = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+  function paintFull() {
+    if (!fullBtn) return;
+    const on = !!fullEl();
+    fullBtn.classList.toggle('on', on);
+    fullBtn.textContent = on ? '⤡' : '⛶';
+    fullBtn.title = on ? '退出全屏' : '全屏（横屏下没有地址栏）';
+  }
+  if (fullBtn && tools && canFull) {
+    tools.classList.add('on');
+    fullBtn.addEventListener('click', ev => {
+      ev.preventDefault();
+      const el = document.documentElement;
+      try {
+        if (fullEl()) {
+          (document.exitFullscreen || document.webkitExitFullscreen || function () {}).call(document);
+        } else {
+          const p = (el.requestFullscreen || el.webkitRequestFullscreen).call(el, { navigationUI: 'hide' });
+          if (p && p.then) p.then(() => {
+            try {
+              if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(() => {});
+            } catch (_) {}
+          }).catch(() => {});
+        }
+      } catch (_) {}
+      // 尺寸变化有延迟：全屏动画结束后再量一次，否则画布仍是旧视口大小
+      setTimeout(() => { paintFull(); fit(); }, 260);
+    });
+    document.addEventListener('fullscreenchange', () => { paintFull(); fit(); });
+    document.addEventListener('webkitfullscreenchange', () => { paintFull(); fit(); });
+    paintFull();
+  }
+
+  // 「电脑版」入口（126 从右上角挪到开屏卡片底部）：平板上接了键鼠、或设备判错时用
+  const introDesk = $('introDesk');
+  if (introDesk) introDesk.addEventListener('click', ev => {
     ev.preventDefault();
     const u = new URL(location.href);
-    u.searchParams.set('ui', 'desktop');     // 记住这一局的选择？不记——下次仍按设备自动判
+    u.searchParams.set('ui', 'desktop');
     location.href = u.toString();
   });
 

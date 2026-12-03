@@ -340,15 +340,19 @@
   //   2026-11-13 起「挨一刀不减士气」，原来那个随伤害缩放的冲击系数（.12→.0075）已整条删除，
   //   所以这里不再有"攻击放大要反向缩士气系数"的联动——士气与伤害彻底解耦，只留
   //   「士气高打得狠」这一个方向（见 attack 里的 zeal）。
+  // 127：底速整体 ×1.2（3/2.5/4.5 → 3.6/3.0/5.4，上司要求"部队移动速度整体提升 20%"）。
+  //   乘以编成表的 speed 列，**不动各处乘子**——戒备 ×0.8、冲锋 ×1.5、加速行军 ×1.2、
+  //   地形与林中系数照旧叠在上面，所以彼此的相对快慢一点没变，变的只是所有人共同的底速。
+  //   speed 就是真速（格/秒）：积分器直接读它，右栏也直接显示它，两处不用各算一遍。
   const ARMY_ALL = [
-    { id:'INF',  name:'主将队',   type:'枪兵', speed:3,   上限键:'枪兵',   range:1, damage:10, cooldown:1, role:'commander', person:null },
-    { id:'ARC',  name:'弓兵队',   type:'弓兵', speed:2.5, 上限键:'弓兵',   range:5, damage:7, cooldown:1.5 },
-    { id:'CAV',  name:'骑兵队',   type:'骑兵', speed:4.5, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2 },
-    { id:'INF2', name:'枪兵队乙', type:'枪兵', speed:3,   上限键:'枪兵',   range:1, damage:10, cooldown:1   },
-    { id:'INF3', name:'枪兵队丙', type:'枪兵', speed:3,   上限键:'枪兵',   range:1, damage:10, cooldown:1   },
-    { id:'ARC2', name:'弓兵队乙', type:'弓兵', speed:2.5, 上限键:'弓兵',   range:5, damage:7, cooldown:1.5 },
-    { id:'CAV2', name:'骑兵队乙', type:'骑兵', speed:4.5, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2 },
-    { id:'INF4', name:'枪兵队丁', type:'枪兵', speed:3,   上限键:'枪兵',   range:1, damage:10, cooldown:1   },
+    { id:'INF',  name:'主将队',   type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1, role:'commander', person:null },
+    { id:'ARC',  name:'弓兵队',   type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5 },
+    { id:'CAV',  name:'骑兵队',   type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2 },
+    { id:'INF2', name:'枪兵队乙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1   },
+    { id:'INF3', name:'枪兵队丙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1   },
+    { id:'ARC2', name:'弓兵队乙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5 },
+    { id:'CAV2', name:'骑兵队乙', type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2 },
+    { id:'INF4', name:'枪兵队丁', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1   },
   ];
   const ARMY = (globalThis.__SIM_CFG__ && globalThis.__SIM_CFG__.perSide)
     ? ARMY_ALL.slice(0, Math.max(1, Math.min(ARMY_ALL.length, globalThis.__SIM_CFG__.perSide)))

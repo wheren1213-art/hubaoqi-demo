@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-02 124';
+  const BUILD = '2026-12-03 127';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -293,7 +293,6 @@
     const rowsEl=document.getElementById('unitRows');
     const errEl=document.getElementById('unitSetupErr');
     const saveBtn=document.getElementById('unitSetupSave');
-    const skipBtn=document.getElementById('unitSetupSkip');
     const resetBtn=document.getElementById('unitSetupReset');
     const openBtn=document.getElementById('unitNamesBtn');
     const GLYPH={枪兵:'枪',弓兵:'弓',骑兵:'骑'};
@@ -373,7 +372,6 @@
       validate();
     }
     if(saveBtn&&saveBtn.addEventListener)saveBtn.addEventListener('click',commit);
-    if(skipBtn&&skipBtn.addEventListener)skipBtn.addEventListener('click',hide);
     if(resetBtn&&resetBtn.addEventListener)resetBtn.addEventListener('click',reset);
     if(openBtn&&openBtn.addEventListener)openBtn.addEventListener('click',show);
     if(el.addEventListener)el.addEventListener('keydown',ev=>{ if(ev.key==='Escape')hide(); });

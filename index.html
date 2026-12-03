@@ -2,7 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <!-- 126：手机全屏的两条路。安卓/桌面浏览器有 Fullscreen API，点右上 ⛶ 就进；
+       iPhone 的 Safari 不给网页全屏（只有 iPad 给），只能靠下面这两行——
+       从「分享 → 添加到主屏幕」打开的页面没有地址栏，等于全屏。两行都不影响桌面端。 -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#0d1210">
   <title>冷兵器战术指挥 Demo</title>
   <link rel="icon" href="data:,">
   <style>
@@ -124,6 +131,13 @@
     .map-body { position:relative; min-height:0; }
     #mapCanvas { width:100%; height:auto; border:1px solid #4d5a4b; border-radius:6px;
                  background:#1a201d; cursor:crosshair; }
+    /* 126：手机上横屏只有 375~412 高，960×720 按宽度铺满会算出 600 多高，
+       弹窗被撑出屏外、下半张图看不见（实测内容 632 / 可视 365）。只在手机端改成
+       "由可用高度反推宽度"：高度定死，宽度按 4:3 自己算，卡片跟着收窄。
+       桌面端保持 width:100%/height:auto，一个像素不动。 */
+    body.is-mobile .map-card { width:auto; max-width:96vw; max-height:calc(100vh - 12px); }
+    body.is-mobile .map-body { flex:0 0 auto; }
+    body.is-mobile #mapCanvas { width:auto; height:calc(100vh - 120px); max-width:96vw; }
     #mapTip { position:absolute; pointer-events:none; padding:3px 8px; border-radius:5px;
               background:rgba(12,16,14,.94); border:1px solid #6d7d5f; color:#eee8d4;
               font-size:12px; line-height:1.45; white-space:nowrap; }
@@ -153,7 +167,7 @@
      为什么右栏是隐藏而不是收成抽屉：横向 844px 分走 280px 之后地图只剩 66%，
      而手机上能看多远直接等于能喊到多远（63 起短令按画面算）。信息让位给地图。 */
   .only-mob { display:none; }
-  #mHud,#mTools,#mMic,#mSkills,#joyZone,#mToast,#rotateGate { display:none; }
+  #mHud,#mTools,#mMic,#mSkills,#joyZone,#mToast,#rotateGate,#mmOpen { display:none; }
 
   body.is-mobile { display:block; margin:0; padding:0; min-height:0; overflow:hidden;
                    background:#0d1210; touch-action:none;
@@ -168,10 +182,17 @@
   body.is-mobile #map { position:fixed; left:0; top:0; border:none; border-radius:0;
                         background:#71805b; cursor:default; touch-action:none; }
   body.is-mobile #camHint { display:none; }
-  /* 小地图：240×180 在手机上要吃掉四分之一屏，缩到 108×81 摆右上（点它照旧打开全图） */
-  body.is-mobile #minimap { position:fixed; right:calc(8px + env(safe-area-inset-right,0px));
+  /* 小地图（126 重排）：240×180 在手机上要吃掉四分之一屏，缩到 96×72 摆右上。
+     它现在是**打开全图唯一的可见入口**（123 那个独立的「全图」按钮已撤，理由见下方工具条注释）。
+     96×72 仍能看清河道与两岸营地；右上角补一个 ⤢ 角标，告诉手指"这块能点开"。 */
+  body.is-mobile #minimap { position:fixed; right:calc(10px + env(safe-area-inset-right,0px));
                             top:calc(52px + env(safe-area-inset-top,0px));
-                            width:108px; height:81px; opacity:.9; }
+                            width:96px; height:72px; opacity:.9; z-index:15; }
+  body.is-mobile #mmOpen { display:grid; place-items:center; position:fixed; z-index:16; pointer-events:none;
+                           right:calc(12px + env(safe-area-inset-right,0px));
+                           top:calc(54px + env(safe-area-inset-top,0px));
+                           width:16px; height:16px; border-radius:3px; font-size:11px; line-height:1;
+                           color:#eae6d1; background:rgba(14,20,17,.72); border:1px solid #6d7c5f; }
 
   body.is-mobile .only-desk { display:none !important; }
   /* 手机端 only-mob 一律显示：列表要 grid（一行一条），说明文字里的行内片段要 inline。
@@ -197,48 +218,73 @@
   body.is-mobile #mHpTxt { width:56px; flex:0 0 auto; text-align:right; font-size:9px; color:#cfd8c2; }
   body.is-mobile.m-routed #mHud { border-color:#8d4b3f; }
 
-  /* 右上：全图 / 切电脑版。都用手指尺寸（≥44px 高），不做小图标 */
-  body.is-mobile #mTools { display:flex; gap:6px; position:fixed; z-index:15;
+  /* 右上：只留一个全屏键（126）。
+     123 那两个键撤掉的理由：
+       ·「全图」——小地图本身就能点开，再放一个同名按钮等于同一件事两个入口，还白占 34px；
+       ·「电脑版」——手机上按到它的概率接近 0，真正需要它的是"平板接了键鼠"和"自动判错设备"，
+         属于救急不是常驻，挪到开屏卡片底部一行小字（#introDesk）。
+     全屏键默认不占位：iOS Safari 没有 Fullscreen API，给了就是死键，mobile.js 只在能用的机器上
+     把 .on 加上（iPad / 安卓 / 桌面浏览器都给）。 */
+  body.is-mobile #mTools { display:none; gap:6px; position:fixed; z-index:16;
                            right:calc(10px + env(safe-area-inset-right,0px));
                            top:calc(10px + env(safe-area-inset-top,0px)); }
-  body.is-mobile #mTools button { font:inherit; font-size:12px; color:#e6e2d3; padding:0 12px; min-height:34px;
-                                  border:1px solid #5c6a51; border-radius:6px; background:rgba(30,38,33,.82); }
+  body.is-mobile #mTools.on { display:flex; }
+  body.is-mobile #mTools button { font:inherit; font-size:15px; line-height:1; color:#e6e2d3;
+                                  padding:0; width:34px; height:34px;
+                                  border:1px solid #5c6a51; border-radius:6px; background:rgba(30,38,33,.66); }
   body.is-mobile #mTools button:active { background:#4a5a40; }
+  body.is-mobile #mTools button.on { border-color:#c3d493; color:#f2f6e6; }
 
-  /* 摇杆（左下）：按下即指方向，不必先把手指放到中心再推 */
+  /* 摇杆（左下）：按下即指方向，不必先把手指放到中心再推。
+     126 改淡改小：原来 132px 的深色圆 + 内阴影，在浅色草地上就是一块黑饼，压掉左下角二十格里的
+     十来格。现在盘面 112px、按下去才变亮，闲置时几乎只剩一圈细边——找不到位置时按一下就会亮，
+     不影响"它在那儿"的可发现性。 */
   body.is-mobile #joyZone { display:block; position:fixed; z-index:14; touch-action:none;
                             left:calc(env(safe-area-inset-left,0px));
                             bottom:calc(env(safe-area-inset-bottom,0px));
-                            width:204px; height:204px; }
-  body.is-mobile #joyBase { position:absolute; left:30px; bottom:28px; width:132px; height:132px;
-                            border-radius:50%; background:rgba(24,32,29,.5);
-                            border:1px solid #6d7c5f; box-shadow:inset 0 0 26px #0009; }
-  body.is-mobile #joyKnob { position:absolute; left:50%; top:50%; width:58px; height:58px;
-                            margin:-29px 0 0 -29px; border-radius:50%;
-                            background:radial-gradient(circle at 35% 30%,#cfd8bd,#7d8a6a);
-                            border:1px solid #46503f; box-shadow:0 3px 10px #0008; }
+                            width:176px; height:176px; }
+  body.is-mobile #joyBase { position:absolute; left:28px; bottom:22px; width:112px; height:112px;
+                            border-radius:50%;
+                            background:radial-gradient(circle at 50% 50%,rgba(232,239,219,.10),rgba(24,32,29,.18) 72%,rgba(24,32,29,.05));
+                            border:1px solid rgba(203,216,184,.34);
+                            box-shadow:0 0 0 1px rgba(0,0,0,.10);
+                            opacity:.62; transition:opacity .14s linear,background .14s linear; }
+  body.is-mobile #joyZone.pressing #joyBase { opacity:1;
+                            background:radial-gradient(circle at 50% 50%,rgba(232,239,219,.16),rgba(24,32,29,.30) 72%);
+                            border-color:rgba(222,234,200,.62); }
+  body.is-mobile #joyKnob { position:absolute; left:50%; top:50%; width:48px; height:48px;
+                            margin:-24px 0 0 -24px; border-radius:50%;
+                            background:radial-gradient(circle at 36% 30%,rgba(246,249,236,.86),rgba(168,180,150,.62));
+                            border:1px solid rgba(70,80,63,.55); box-shadow:0 2px 6px rgba(0,0,0,.28);
+                            opacity:.9; }
+  body.is-mobile #joyZone.pressing #joyKnob { opacity:1; }
 
   /* 按住说话（右下）：与桌面 🎤 同一个入口（main.js 的 PTT） */
   /* 124：主将状态技能键（竖排，话筒正上方；拇指够得着，压不到地图中央）。
-     从上到下＝冲锋 / 跟随 / 戒备，与桌面面板同一组语义。 */
-  /* 竖排三键的总高受横屏高度限制：390 高的机型上，
-     小地图底边 133 / 话筒顶边 268 之间只有 135px——三键按 34 高 + 6 间距排，正好 114，两头各留 9/12px。
-     按钮再高一点就会压住小地图（第一版 40 高，实测重叠 13px）。 */
-  body.is-mobile #mSkills { display:flex; flex-direction:column; gap:6px; position:fixed; z-index:15;
-                            right:calc(22px + env(safe-area-inset-right,0px));
-                            bottom:calc(134px + env(safe-area-inset-bottom,0px)); }
-  body.is-mobile #mSkills button { font:inherit; font-size:11px; color:#e6e2d3; width:92px; height:34px;
-                                   border-radius:9px; background:rgba(38,48,42,.82); border:1px solid #6f7d5f;
+     从上到下＝冲锋 / 跟随 / 戒备，与桌面面板同一组语义。
+     126 改成"弹性带"：上边界锁在小地图底边 +8，下边界锁在话筒顶边 −6，按钮在带内均分。
+     123 是写死 34px 高、bottom:134px——在 375 高的机器上（iPhone SE）小地图底边 133、
+     三键顶边 127，实测压住小地图 6px（上司试玩第一条就是它）。写死数值永远追不上机型，
+     这里改成两头都由别的元素决定，中间自己分，多矮的横屏都不会再撞。 */
+  body.is-mobile #mSkills { display:flex; flex-direction:column; justify-content:center; gap:6px;
+                            position:fixed; z-index:15;
+                            right:calc(10px + env(safe-area-inset-right,0px));
+                            top:calc(132px + env(safe-area-inset-top,0px));
+                            bottom:calc(116px + env(safe-area-inset-bottom,0px));
+                            overflow:hidden; }
+  body.is-mobile #mSkills button { font:inherit; font-size:11px; line-height:1.1; color:#e6e2d3;
+                                   width:88px; flex:1 1 0; min-height:28px; max-height:46px;
+                                   border-radius:9px; background:rgba(38,48,42,.68); border:1px solid #6f7d5f;
                                    touch-action:none; }
   body.is-mobile #mSkills button:active { background:#4a5a40; }
   body.is-mobile #mSkills button.selected { background:#54683f; border-color:#c3d493; color:#f2f6e6; }
   body.is-mobile #mSkills button:disabled { opacity:.45; }
   body.is-mobile #mCharge.aiming { background:#7a6a34; border-color:#e0c25f; }
   body.is-mobile #mMic { display:grid; place-items:center; position:fixed; z-index:15; touch-action:none;
-                         right:calc(22px + env(safe-area-inset-right,0px));
-                         bottom:calc(30px + env(safe-area-inset-bottom,0px));
-                         width:92px; height:92px; border-radius:50%; font:inherit; font-size:26px;
-                         color:#e8e4d7; background:rgba(38,48,42,.8); border:2px solid #7d8a6a;
+                         right:calc(10px + env(safe-area-inset-right,0px));
+                         bottom:calc(22px + env(safe-area-inset-bottom,0px));
+                         width:88px; height:88px; border-radius:50%; font:inherit; font-size:24px;
+                         color:#e8e4d7; background:rgba(38,48,42,.7); border:2px solid #7d8a6a;
                          box-shadow:0 6px 18px #0007; }
   body.is-mobile #mMic small { display:block; font-size:10px; line-height:1.2; opacity:.82; margin-top:1px; }
   body.is-mobile #mMic.on { background:#7a3e34; border-color:#e0725f; transform:scale(.96); }
@@ -255,6 +301,40 @@
                            color:#e6e2d3; background:rgba(16,22,19,.9); border:1px solid #5c6a51;
                            opacity:0; transition:opacity .18s ease,transform .18s ease; }
   body.is-mobile #mToast.on { opacity:1; transform:translateX(-50%) translateY(0); }
+
+  /* 对话框（126）：手机横屏只有 375~412 高，一列排下来必然要上下滑——实测开屏内容 377px、
+     卡片可视 343px（iPhone SE），底部「下一步」被切掉一半；起名 6 行更糟，按钮整个在屏幕外。
+     按"一列放不下就分列"办：开屏分左右两列，起名分两列各 3 行。分列之后两者都回到 220 上下，
+     一屏装得下，所以不再做分页（分页要多点一次，而这里的内容本来就是一屏的量）。 */
+  body.is-mobile .intro-card { width:min(96vw,780px); max-height:calc(100vh - 12px); overflow:hidden;
+                               display:grid; grid-template-columns:minmax(0,1.04fr) minmax(0,.96fr);
+                               gap:0 20px; align-content:start; padding:13px 18px 12px; }
+  body.is-mobile .intro-card h2 { grid-column:1/-1; font-size:16px; }
+  body.is-mobile .intro-card .intro-sub { grid-column:1/-1; font-size:11px; margin-bottom:9px; }
+  body.is-mobile .intro-card ul.only-mob { grid-column:1; grid-row:3 / span 2; align-self:start;
+                                           font-size:12px; gap:6px; margin-bottom:0; }
+  body.is-mobile .intro-card .intro-note.only-mob { grid-column:2; font-size:11px; line-height:1.55;
+                                                    padding:7px 9px; margin:0 0 8px; }
+  body.is-mobile #introVoice { grid-column:2; min-height:42px; margin:0 0 8px; padding:7px 9px; font-size:11px; }
+  body.is-mobile .intro-actions { grid-column:1/-1; align-items:center; justify-content:flex-end; gap:10px; }
+  body.is-mobile .intro-actions .linkbtn { margin-right:auto; }
+  .linkbtn { background:none; border:none; padding:4px 2px; font:inherit; font-size:11px;
+             color:#9db08c; text-decoration:underline; }
+
+  body.is-mobile .unit-setup-card { width:min(96vw,740px); max-height:calc(100vh - 12px); overflow:hidden;
+                                    padding:13px 18px 12px; }
+  body.is-mobile .unit-setup-card h2 { font-size:16px; }
+  body.is-mobile .unit-setup-card .intro-sub { font-size:11px; margin-bottom:6px; }
+  /* 两列按**行**读：左 1 右 2、左 3 右 4。用 columns 会变成竖着读（左 1-4、右 5-8），
+     起名这件事玩家是顺着往下填的，读序错了他会以为自己填错了行。 */
+  body.is-mobile .unit-rows { display:grid; grid-template-columns:1fr 1fr; gap:0 18px; margin:4px 0 2px; }
+  body.is-mobile .unit-row { display:grid; grid-template-columns:22px 74px minmax(0,1fr);
+                             break-inside:avoid; padding:5px 0; }
+  /* 小字"旧名仍可…"在横屏里要占掉两倍行高，6 行就是 6 行变 12 行——手机上省掉，规则写在上面那段说明里 */
+  body.is-mobile .unit-alias { display:none; }
+  body.is-mobile .unit-row input { padding:5px 8px; font-size:12px; }
+  body.is-mobile #unitSetupErr { margin:2px 0 6px; min-height:14px; font-size:11px; }
+  body.is-mobile #unitSetup .intro-actions button.action { padding:8px 14px; font-size:12px; }
 
   /* 竖屏门：竖着只能看到十几格，装不下视距圆，做不了就只能要求转屏。
      图标用 CSS 画的手机轮廓，不用 emoji——📱 在部分安卓 WebView 与无头浏览器里会被渲染成
@@ -288,7 +368,8 @@
       <ul class="intro-list only-mob">
         <li><b>左下摇杆</b>推着走：推住主将队就朝那个方向走，<b>松手即停</b></li>
         <li><b>按住右下 🎤 说话</b>，松开即下令，如「全军戒备」「枪兵队去北桥」「报告」</li>
-        <li><b>看全图</b>＝点右上「全图」；小地图在右上角，点它也能打开</li>
+        <li><b>看全图</b>＝点右上角的小地图（它右上有个 ⤢ 角标）</li>
+        <li><b>满屏</b>＝点右上 <b>⛶</b>；iPhone 没有这个键，用「分享 → 添加到主屏幕」打开就满屏</li>
       </ul>
       <p class="intro-note only-desk">
         <b>第一次按住 Ctrl，要先下载语音模型（约 37MB），请等十几秒。</b><br>
@@ -302,6 +383,9 @@
       </p>
       <div id="introVoice"><span class="only-desk">按住 <span class="intro-key">Ctrl</span> 试一句</span><span class="only-mob">按住右下 🎤 试一句</span>，比如「报告」——识别结果会显示在这里。</div>
       <div class="intro-actions">
+        <!-- 126：原来右上角的「电脑版」挪到这里。真正会按它的是"平板接了键鼠"和"设备判错了"，
+             属于救急入口，不该常驻在地图上占一块。 -->
+        <button class="linkbtn only-mob" id="introDesk" type="button">用电脑版布局打开</button>
         <button class="action" id="introStart">下一步：给部队起名</button>
       </div>
     </div>
@@ -316,7 +400,8 @@
       <p id="unitSetupErr"></p>
       <div class="intro-actions">
         <button class="action" id="unitSetupReset">恢复原名</button>
-        <button class="action" id="unitSetupSkip">先不改</button>
+        <!-- 126：「先不改」撤掉。它和「开始游戏」做的是同一件事——不填就是原名，
+             留着只让人多犹豫一次（上司试玩第 6 条）。要跳过直接点右边那个。 -->
         <button class="action" id="unitSetupSave">开始游戏</button>
       </div>
     </div>
@@ -336,8 +421,7 @@
     <div class="row"><span class="lbl">气</span><span class="bar"><i id="mMoFill"></i></span></div>
   </div>
   <div id="mTools">
-    <button id="mMap" type="button" title="战场全图">全图</button>
-    <button id="mDesk" type="button" title="改用电脑版布局">电脑版</button>
+    <button id="mFull" type="button" aria-label="全屏" title="全屏（再按一次退出）">⛶</button>
   </div>
   <div id="mToast"></div>
   <div id="joyZone"><div id="joyBase"><div id="joyKnob"></div></div></div>
@@ -353,6 +437,7 @@
       <div class="mapview">
         <canvas id="map" width="800" height="600" aria-label="俯视战场地图（主将视野）"></canvas>
         <canvas id="minimap" width="240" height="180" aria-label="小地图：整个战场全貌，黄框为主将视野；点蓝点可查看该部队，点其他位置打开全图"></canvas>
+        <span id="mmOpen" aria-hidden="true">⤢</span>
         <div id="camHint">主视图＝主将视野，不能缩放／平移：点空地＝过去 · 点敌军＝打它 · 全貌看右下小地图（点它或按 M 打开全图，鼠标移上去看地名） · 小地图点蓝点＝看那支部队 · R 回到主将 · G 整队（主将收编身边友军兵力）</div>
       </div>
       <div class="legend">
@@ -450,31 +535,31 @@
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
        87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=124"></script>
-  <script src="sim.js?v=124"></script>
+  <script src="worldgen.js?v=127"></script>
+  <script src="sim.js?v=127"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=124"></script>
+  <script src="troop.js?v=127"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=124"></script>
-  <script src="understand.js?v=124"></script>
+  <script src="battle_ctx.js?v=127"></script>
+  <script src="understand.js?v=127"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=124"></script>
-  <script src="speech.js?v=124"></script>
-  <script src="adjutant.js?v=124"></script>
-  <script src="intent.js?v=124"></script>
-  <script src="enemy_commander.js?v=124"></script>
-  <script src="ui.js?v=124"></script>
+  <script src="recorder.js?v=127"></script>
+  <script src="speech.js?v=127"></script>
+  <script src="adjutant.js?v=127"></script>
+  <script src="intent.js?v=127"></script>
+  <script src="enemy_commander.js?v=127"></script>
+  <script src="ui.js?v=127"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=124"></script>
+  <script src="voice.js?v=127"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=124"></script>
-  <script src="main.js?v=124"></script>
+  <script src="mobile.js?v=127"></script>
+  <script src="main.js?v=127"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=124"></script>
+  <script type="module" src="semantic.js?v=127"></script>
 </body>
 </html>
