@@ -53,7 +53,7 @@
 
   function createVoiceLayer(env, options) {
     const opt = Object.assign({}, DEFAULTS, options || {});
-    const listeners = { text: [], status: [], progress: [] };
+    const listeners = { text: [], status: [], progress: [], partial: [] };
     let state = 'idle';       // idle|unsupported|arming|listening|recording|transcribing|error
     let lastError = null;
     let lastText = null;
@@ -63,6 +63,13 @@
     // 102：识别代次。每开一次麦克风 +1；识别回来时若代次变了，说明这一句早被后面一次覆盖，
     //   结果直接丢掉——晚到的旧结果以前会盖掉玩家刚下的新命令（"枪兵队"晚到，把"全军停止"顶掉）。
     let gen = 0;
+    // 134：流式识别（边说边显示）。live 只在引擎**已就绪**时开——首次使用那 37MB 还在下，
+    //   这时没有流式可用，照老路整段识别；模型就绪之后每条新麦克风都会开流。
+    let live = null, liveGen = -1, liveEmitAt = 0, liveLast = '';
+    // 开流是异步的（引擎要 ensureLocal→openStream）。按下麦克风到流建好之间那 1~2 帧
+    //   （85~170ms）正好是句子的**第一个字**——这里先攒着，流建好立刻补喂，
+    //   否则每句话都会丢掉开头半拍（"全军"被听成"军"）。
+    let pendingFrames = null;
 
     const emit = (kind, payload) => {
       for (const fn of listeners[kind].slice()) {
@@ -83,6 +90,7 @@
         if (!collecting) { chunks = []; collecting = true; speechMs = 0; setState('recording'); }
         chunks.push(f32.slice());
         speechMs += frameMs;
+        feedLive(f32);
         if (speechMs >= opt.maxUtteranceMs) finalize();
         return;
       }
@@ -96,11 +104,30 @@
         if (!collecting) { chunks = []; collecting = true; speechMs = 0; quietMs = 0; setState('recording'); }
         speechMs += frameMs; quietMs = 0;
         chunks.push(f32.slice());
+        feedLive(f32);
       } else if (collecting) {
         quietMs += frameMs;
         chunks.push(f32.slice());          // 静音也留着，容易切到字尾
+        feedLive(f32);
         if (quietMs >= opt.silenceMs && speechMs >= opt.minSpeechMs) finalize();
         else if (speechMs + quietMs >= opt.maxUtteranceMs) finalize();
+      }
+    }
+
+    // 134：把这一帧喂给流式识别器，并按 ~150ms 节流把"已经认出来的字"播出去。
+    //   节流不是为了省 CPU（实测 32 倍速），是为了别让界面每 85ms 重排一次文字。
+    function feedLive(f32) {
+      if (!live || liveGen !== gen) {
+        if (pendingFrames) pendingFrames.push(f32.slice());
+        return;
+      }
+      let txt = '';
+      try { txt = live.feed(f32, rate); } catch (_) { live = null; return; }
+      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      if (txt && txt !== liveLast && now - liveEmitAt >= 150) {
+        liveLast = txt;
+        liveEmitAt = now;
+        emit('partial', { text: txt });
       }
     }
 
@@ -136,11 +163,40 @@
       const raw = concat(chunks);
       chunks = [];
       const durationMs = (raw.length / rate) * 1000;
+      // 流式这一趟的最终全文：录的时候已经在解了，这里只是收尾。
+      //   拿得到就用它（省掉再整段解一遍的 200ms）；拿不到才回退整段——两条路都能到终点。
+      const liveText = closeLive();
       if (durationMs < opt.minSpeechMs) {          // 误触，不打扰
         setState(opt.mode === 'ptt' ? 'listening' : 'listening');
         return;
       }
+      if (liveText) {
+        deliver(liveText, { ms: 0, audio_ms: Math.round(durationMs), streamed: true }, gen);
+        return;
+      }
       await transcribe(trim(raw));
+    }
+
+    function closeLive() {
+      if (!live) return '';
+      const l = live;
+      live = null; liveLast = ''; liveEmitAt = 0;
+      try { return String(l.close() || '').trim(); } catch (_) { return ''; }
+    }
+
+    // 开一路流式识别。只在引擎已就绪时开：首次那 37MB 还在下载，这时凭空等它等于把麦克风卡住。
+    async function openLive() {
+      if (live || !localEngine || typeof localEngine.openStream !== 'function') return;
+      const myGen = gen;
+      try {
+        const s = await localEngine.openStream();
+        if (myGen !== gen) { try { s.close(); } catch (_) { } return; }   // 等模型这一会儿已经换代了
+        live = s; liveGen = myGen; liveLast = ''; liveEmitAt = 0;
+        // 补喂"等流"这段时间的帧：第一帧就带字头，别让每句话都少半拍
+        const pend = pendingFrames || [];
+        pendingFrames = null;
+        for (const f of pend) feedLive(f);
+      } catch (_) { live = null; pendingFrames = null; }
     }
 
     // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 37MB（wasm 11.5 + 模型 25）。
@@ -232,6 +288,9 @@
       isRecording() { return collecting; },
 
       onText(fn) { listeners.text.push(fn); return () => { const i = listeners.text.indexOf(fn); if (i >= 0) listeners.text.splice(i, 1); }; },
+      // 134：边录边认出来的字（还可能是错的，随手会改）。只给界面看，不进命令层——
+      //   拿半句话去下令等于让玩家把"骑兵队撤"当成"骑兵队撤退"。
+      onPartial(fn) { listeners.partial.push(fn); return () => { const i = listeners.partial.indexOf(fn); if (i >= 0) listeners.partial.splice(i, 1); }; },
       onStatus(fn) { listeners.status.push(fn); return () => { const i = listeners.status.indexOf(fn); if (i >= 0) listeners.status.splice(i, 1); }; },
       // 页面内识别引擎的下载进度（{state, loaded, total, file}）。只给界面看，不参与状态机。
       onProgress(fn) { listeners.progress.push(fn); return () => { const i = listeners.progress.indexOf(fn); if (i >= 0) listeners.progress.splice(i, 1); }; },
@@ -284,6 +343,14 @@
           source.connect(node);
           node.connect(ctx.destination);             // 某些浏览器不接 destination 不触发回调
           setState('listening');
+          // 134：模型已在内存就走流式（边说边显示）；还在下载就等它好了再开，
+          //   这期间按老路整段识别，玩家不会因为"模型没下完"就用不了语音。
+          if (localEngine && typeof localEngine.isReady === 'function' && localEngine.isReady()) { pendingFrames = []; openLive(); }
+          else if (opt.preferLocal) {
+            ensureLocal().then(eng => {
+              if (eng && typeof eng.isReady === 'function' && eng.isReady() && (state === 'listening' || state === 'recording')) openLive();
+            }).catch(() => { });
+          }
           return true;
         } catch (e) {
           const denied = e && e.name === 'NotAllowedError';
@@ -311,6 +378,8 @@
 
     function cleanup() {
       collecting = false; held = false; chunks = []; speechMs = 0; quietMs = 0;
+      pendingFrames = null;
+      closeLive();
       try { if (node) { node.onaudioprocess = null; node.disconnect(); } } catch (e) {}
       try { if (source) source.disconnect(); } catch (e) {}
       try { if (ctx && ctx.close) ctx.close(); } catch (e) {}

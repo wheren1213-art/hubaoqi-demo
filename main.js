@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-03 130';
+  const BUILD = '2026-12-03 134';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -179,7 +179,12 @@
       if (empty || !text) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
       UI.voiceSaid(text);            // 129：手机上右栏是隐藏的，识别到的原文只能走语音窗
       UI.echo(`🎤 ${text}`);
-      CMD.submit(text);              // 与手动输入完全同一入口：校验/追问/抗命照常
+      CMD.submit(text, { source: 'voice' });   // 与手动输入同一入口，但来源带下去：134 起主将队不听语音
+    });
+    // 134：边说边显示。这一路**只给界面看**，不进命令层——半句话拿去下令等于替玩家改口。
+    VOICE.onPartial(({ text }) => {
+      if (INTRO && INTRO.isOpen()) { INTRO.hearing(text); return; }
+      UI.voiceHearing(text);
     });
     VOICE.onStatus(({state,detail}) => {
       UI.setVoiceState(state, detail);
@@ -554,6 +559,13 @@
       close,
       // 给 wireVoice 用的"非识别结果"提示：麦克风刚就绪要重按、上一句还在识别之类。
       note(text) { if (open && text) setLine(esc(text)); },
+      // 134：边说边显示。开屏是这个 demo 里玩家第一次说话的地方，识别文本必须在这里就看得见——
+      //   以前要等松手才出字，玩家在开屏就已经不知道自己在说什么了。
+      hearing(text) {
+        if (!open) return;
+        const t = String(text || '').trim();
+        if (t) setLine(`正在听：<span class="heard">「${esc(t)}」</span>`);
+      },
       speech(text, empty) {
         if (empty || !text) { setLine('<span class="bad">没听清</span>　再说一次；不想试就点「下一步」直接进局。'); return; }
         setLine(`<span class="ok">听清了</span>　你说：<span class="heard">「${esc(text)}」</span><br>语音这条路通了，点「下一步」继续。`);

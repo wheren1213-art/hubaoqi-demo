@@ -176,21 +176,28 @@
     mic.addEventListener('pointerleave', release);
   }
 
-  // ── 主将状态技能键（124）：冲锋 / 跟随 / 戒备 ────────────────────────
-  // 手机上**没有选中概念**，所以这三个键的作用对象与桌面不同，各自说清楚：
+  // ── 主将状态技能键（124）：冲锋 / 领军 / 坚守–出击 / 戒备 ─────────────
+  // 手机上**没有选中概念**，所以这几个键的作用对象与桌面不同，各自说清楚：
   //   冲锋＝主将队自己（124 拍板：按键控制主将队，语音命令下属部队）；
-  //   跟随＝一个开关，管圈内的部队；戒备＝全军（没有选中，就按"全军"下，与"全军戒备"同口径）。
-  const btnCharge = $('mCharge'), btnFollow = $('mFollow'), btnStance = $('mStance');
+  //   领军＝一个开关，管 25 格内的部队；坚守–出击＝只管领军部队的姿态；
+  //   戒备＝全军（没有选中，就按"全军"下，与"全军戒备"同口径）。
+  const btnCharge = $('mCharge'), btnFollow = $('mFollow'), btnStance = $('mStance'),
+        btnPosture = $('mPosture');
   function paintSkills() {
     if (btnFollow && SIM.followState) {
       const st = SIM.followState();
       btnFollow.classList.toggle('selected', !!st.on);
-      btnFollow.textContent = st.on ? (st.count ? `跟随 ${st.count}` : '跟随中') : '跟随';
+      btnFollow.textContent = st.on ? (st.count ? `领军 ${st.count}` : '领军中') : '领军';
     }
     if (btnCharge && SIM.chargeState) {
       const st = SIM.chargeState();
       btnCharge.classList.toggle('selected', !!st);
       btnCharge.textContent = st ? `冲 ${st.run}/${st.max}` : '冲锋';
+    }
+    if (btnPosture && SIM.postureState) {
+      const p = SIM.postureState();
+      btnPosture.classList.toggle('selected', p === 'sortie');
+      btnPosture.textContent = p === 'sortie' ? '出击' : '坚守';
     }
     if (btnStance) {
       const live = SIM.units.filter(u => u.hp > 0 && !u.isRouted);
@@ -206,6 +213,11 @@
   if (btnFollow) btnFollow.addEventListener('click', ev => {
     ev.preventDefault();
     if (SIM.followToggle) SIM.followToggle(!(SIM.followState && SIM.followState().on));
+    paintSkills();
+  });
+  if (btnPosture) btnPosture.addEventListener('click', ev => {
+    ev.preventDefault();
+    if (SIM.setPosture && SIM.postureState) SIM.setPosture(SIM.postureState() === 'sortie' ? 'hold' : 'sortie');
     paintSkills();
   });
   if (btnStance) btnStance.addEventListener('click', ev => {

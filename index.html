@@ -62,6 +62,8 @@
     #cmdEcho div:nth-last-child(2) { opacity:.68; }
     #cmdEcho div:nth-last-child(3) { opacity:.45; }
     #cmdEcho div:nth-last-child(4) { opacity:.28; }
+    /* 134：边说边显示的那一行。定稿后会被正字行顶掉，所以这里只是"草稿"的样子 */
+    #cmdEcho .live { color:#8f9a7e; font-style:italic; }
     .textcmd.clarify #cmdInput { border-color:#e0c25f; }
     /* 语音（a 层）：按住说话。状态只改边框与文字，不抢布局 */
     #voiceBtn { flex:0 0 auto; min-width:52px; }
@@ -280,19 +282,19 @@
 
   /* 按住说话（右下）：与桌面 🎤 同一个入口（main.js 的 PTT） */
   /* 124：主将状态技能键（竖排，话筒正上方；拇指够得着，压不到地图中央）。
-     从上到下＝冲锋 / 跟随 / 戒备，与桌面面板同一组语义。
+     从上到下＝冲锋 / 领军 / 坚守–出击 / 戒备，与桌面面板同一组语义。
      126 改成"弹性带"：上边界锁在小地图底边 +8，下边界锁在话筒顶边 −6，按钮在带内均分。
      123 是写死 34px 高、bottom:134px——在 375 高的机器上（iPhone SE）小地图底边 133、
      三键顶边 127，实测压住小地图 6px（上司试玩第一条就是它）。写死数值永远追不上机型，
      这里改成两头都由别的元素决定，中间自己分，多矮的横屏都不会再撞。 */
-  body.is-mobile #mSkills { display:flex; flex-direction:column; justify-content:center; gap:6px;
+  body.is-mobile #mSkills { display:flex; flex-direction:column; justify-content:center; gap:4px;
                             position:fixed; z-index:15;
                             right:calc(10px + env(safe-area-inset-right,0px));
                             top:calc(132px + env(safe-area-inset-top,0px));
                             bottom:calc(116px + env(safe-area-inset-bottom,0px));
                             overflow:hidden; }
   body.is-mobile #mSkills button { font:inherit; font-size:11px; line-height:1.1; color:#e6e2d3;
-                                   width:88px; flex:1 1 0; min-height:28px; max-height:46px;
+                                   width:88px; flex:1 1 0; min-height:24px; max-height:46px;
                                    border-radius:9px; background:rgba(38,48,42,.68); border:1px solid #6f7d5f;
                                    touch-action:none; }
   body.is-mobile #mSkills button:active { background:#4a5a40; }
@@ -347,6 +349,7 @@
   body.is-mobile .mv-r.ok .mv-t { color:#bfe0a8; }
   body.is-mobile .mv-r.fail .mv-t { color:#f0b0a2; }
   body.is-mobile .mv-r.sys .mv-t { color:#cfd6c6; }
+  body.is-mobile .mv-r.live .mv-t { color:#c9d3bb; font-style:italic; }
   body.is-mobile .mv-r.ask .mv-t { color:#efd89a; }
   /* 追问是唯一要"停在那里等回答"的东西：左边一条竖线＋底色，一眼看出这行没结束 */
   body.is-mobile .mv-r.ask { padding-left:6px; border-left:2px solid #e0c25f; background:rgba(224,194,95,.08); }
@@ -487,7 +490,8 @@
   <div id="joyZone"><div id="joyBase"><div id="joyKnob"></div></div></div>
   <div id="mSkills">
     <button id="mCharge" type="button" title="按住往外拖出方向，松手即冲">冲锋</button>
-    <button id="mFollow" type="button" title="主将附近的部队自动跟随">跟随</button>
+    <button id="mFollow" type="button" title="主将附近 25 格内的部队自动领军">领军</button>
+    <button id="mPosture" type="button" title="领军部队：坚守＝不主动出击；出击＝看见敌人就压上去">出击</button>
     <button id="mStance" type="button" title="转入戒备（列阵）">戒备</button>
   </div>
   <button id="mMic" type="button" aria-label="按住说话">🎤<small>按住说</small></button>
@@ -558,7 +562,8 @@
         <button class="action" data-mode="RALLY">集结</button>
         <button class="action" data-mode="RETREAT">撤退</button>
         <button class="action" id="stanceButton">戒备</button>
-        <button class="action" id="followButton" title="跟随（快捷键 F）：主将 8 格内的部队自动跟上主将，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离">跟随</button>
+        <button class="action" id="postureButton" title="领军部队的姿态：坚守＝不主动向视野内敌人移动，只在射程内还击；出击＝看见敌人就压上去，追到看不见为止">出击</button>
+        <button class="action" id="followButton" title="领军（快捷键 F）：主将 25 格内的部队自动跟上主将，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离">领军</button>
         <button class="action" id="chargeButton" title="冲锋：按住往外拖出方向、松手即冲（冲的时候可以用方向键/摇杆微调，再按一次收住）">冲锋</button>
         <button class="action" id="commanderButton">设为将旗</button>
         <button class="action stop" id="stopButton">停止</button>
@@ -595,31 +600,31 @@
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
        87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=130"></script>
-  <script src="sim.js?v=130"></script>
+  <script src="worldgen.js?v=134"></script>
+  <script src="sim.js?v=134"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=130"></script>
+  <script src="troop.js?v=134"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=130"></script>
-  <script src="understand.js?v=130"></script>
+  <script src="battle_ctx.js?v=134"></script>
+  <script src="understand.js?v=134"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=130"></script>
-  <script src="speech.js?v=130"></script>
-  <script src="adjutant.js?v=130"></script>
-  <script src="intent.js?v=130"></script>
-  <script src="enemy_commander.js?v=130"></script>
-  <script src="ui.js?v=130"></script>
+  <script src="recorder.js?v=134"></script>
+  <script src="speech.js?v=134"></script>
+  <script src="adjutant.js?v=134"></script>
+  <script src="intent.js?v=134"></script>
+  <script src="enemy_commander.js?v=134"></script>
+  <script src="ui.js?v=134"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=130"></script>
+  <script src="voice.js?v=134"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=130"></script>
-  <script src="main.js?v=130"></script>
+  <script src="mobile.js?v=134"></script>
+  <script src="main.js?v=134"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=130"></script>
+  <script type="module" src="semantic.js?v=134"></script>
 </body>
 </html>

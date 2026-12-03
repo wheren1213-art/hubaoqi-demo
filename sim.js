@@ -2073,38 +2073,86 @@
   function followUnit(list,target,escort){
     detachFollow(list);                                  // 124：点名跟随＝换成它自己的目标
     const live=list.filter(u=>u.hp>0&&!u.isRouted&&u!==target);
-    if(!live.length){toast('没有可执行跟随的部队。');return {n:0,failed:0};}
-    // 停距按序分层（2026-10-28 ㊷）：都取 2.5 时几支部队会挤在同一格上，
-    //   实测"全军向主将靠拢"后弓兵和骑兵并肩叠成一格。分层后各自站一圈，像真的随护。
-    let i=0;
+    if(!live.length){toast('没有可执行领军的部队。');return {n:0,failed:0};}
+    // 停距不再按序分层（2026-12-03 上司第 2 条更正）：分层会让主将停下时摆成一列纵队。
+    //   现在所有人同一个 2.5 格，挤开靠 followPathTo 的"占位认领 + 侧后方扇区"——
+    //   同一格不会被两支抢到（㊷ 那次并肩叠格的根因在原地的站位分配，不在这条距离上）。
     for(const u of live){
-      u.goal={follow:target.id,keepDist:2.5+(i++)*1.1,escort:!!escort};
+      u.goal={follow:target.id,keepDist:FOLLOW.RING,escort:!!escort};
       u.rallyId=null;u.syncId=null;u.targetId=null;u.hold=null;u.order='FOLLOW';
       u.path=[];   // 103：清路径不再动位置（位置只在积分器里推进）u.state='跟随';
     }
-    toast(`${live.length} 支部队${escort?'护卫':'跟随'}${target.name}。`);
+    toast(`${live.length} 支部队${escort?'护卫':'领军'}${target.name}。`);
     return {n:live.length,failed:0};
+  }
+  // 重铺一次跟随路径。**没找到路才冷却**（0.5 秒）：以前 followPathTo 返回 null 时每步（20 次/秒）
+  //   都会重扫 13×13 个空格、每个都试一次 A*。停距统一成 2.5 之后，主将站在桥头/林边这种
+  //   "围不下 7 支"的地方就会一直返回 null，7 支部队一起 140 次/秒地扫——这是这轮新增的坑，
+  //   只有在收拢判据从"够近就停"改成"站到自己的位上"之后才会露出来。
+  function refollow(u,t){
+    if(simTime < (u._refollowAt||-1))return;
+    const p=followPathTo(u,t);
+    u.path=p?p.slice(0,3):[];
+    u._refollowAt = p ? -1 : simTime+0.5;
   }
   function followStep(u){
     // u.goal 可能已经被 finishGoal 清空（上一帧发现目标没了），这里必须判空：
     //   原来直接读 u.goal.follow，主将阵亡后这一帧就会抛 TypeError，而 order 还挂着 FOLLOW，
-    //   部队永远停在"跟随待命"、也不再接受别的指令。
+    //   部队永远停在"领军待命"、也不再接受别的指令。
     const t=(u.goal&&u.goal.follow)?allUnits.find(o=>o.id===u.goal.follow&&o.hp>0):null;
-    if(!t){finishGoal(u,'跟随目标已阵亡');return;}
+    if(!t){finishGoal(u,'领军目标已阵亡');return;}
     // 护卫：优先打接近被护卫者 3 格内的敌人（敌贴近到 2.2 就脱离判定会漏；3 格≈贴身威胁圈）
     if(u.goal.escort){
       const threat=enemies.find(x=>x.hp>0&&distance(x,t)<=3);
       if(threat&&distance(u,threat)<=u.range+1+REACH2){u.targetId=threat.id;u.state='交战';return;}
       if(threat&&distance(u,threat)>u.range+1+REACH2){u.targetId=threat.id;u.path=findAttackPath(u,threat)||[];u.state=u.path.length?'接近目标':'交战';return;}
-    } else if(!u.path.length){
-      const foe=enemies.find(x=>x.hp>0&&distance(u,x)<=u.range+RANGE_EPS+REACH2);
-      if(foe){u.targetId=foe.id;u.state='交战';return;}
+    } else {
+      // 133：**接触即打**（坚守/出击都一样）。原来是"只在没走路时找射程内敌人"，
+      //   于是领军途中被贴脸会一路走过去不还手——那条漏洞顺手堵上：射程内先停下打。
+      const near=enemies.find(x=>x.hp>0&&distance(u,x)<=u.range+RANGE_EPS+REACH2);
+      if(near){u.targetId=near.id;if(u.path.length)u.path=[];u.state='交战';return;}
+      // 出击：射程内没有，就看**视野内**最近的敌人，看见了就压上去（上司：追到看不见为止）。
+      if(posture===POSTURE.SORTIE){
+        const foe=pickSortieFoe(u);
+        if(foe){
+          u.targetId=foe.id;
+          if(u.goal.sortie!==foe.id){u.goal.sortie=foe.id;u.path=[];}   // 换了目标才重铺
+          if(!u.path.length)sortieChase(u,foe);
+          u.state=u.path.length?'出击':'追击受阻';
+          return;
+        }
+        u.goal.sortie=null;   // 视野里没人了：清目标，回去跟队
+      }
     }
     u.targetId=null;
     const d=distance(u,t);
-    if(d<=u.goal.keepDist){u.path=[];u.state='跟随待命';return;}
-    if(!u.path.length){const p=followPathTo(u,t);u.path=p?p.slice(0,3):[];}
-    u.state=u.path.length?'跟随':'跟随待命';
+    const keep=u.goal.keepDist||FOLLOW.RING;
+    const settled = stillFor(t) >= FOLLOW.SETTLE;
+    if(!settled){
+      // 主将还在走：落后 keep+LAG 以内就站着等，别一路重铺路径
+      if(d<=keep){u.path=[];u.state='领军待命';return;}
+      if(!u.path.length){
+        if(d<=keep+FOLLOW.LAG){u.state='领军待命';return;}
+        refollow(u,t);
+      }
+      u.state=u.path.length?'领军':'领军待命';
+      return;
+    }
+    // 主将停稳 SETTLE 秒：**认一个位、站上去，站上了才停**。
+    //   这里不能写"进 keep 就停"——停距统一成 2.5 之后，"2.5 以内随便站"等于允许并排叠格：
+    //   实测 7 支会挤成 2 格（x=19 那一列站了 6 支）。所以停的判据从"离主将够近"改成"站到自己的位上"。
+    const slot=u.goal.slot;
+    if(slot && Math.hypot(u.x-slot.x, u.y-slot.y) <= 0.35){u.path=[];u.state='领军待命';return;}
+    if(!u.path.length)refollow(u,t);
+    u.state=u.path.length?'领军':'领军待命';
+  }
+  // 133：出击追击的接近路径。只在换目标或走完一段时重算（0.5 秒失败冷却）——
+  //   每步扫路径的话，七支一起扑上去会把 A* 打满。
+  function sortieChase(u,foe){
+    if(simTime<(u._sortieAt||-1))return;
+    const p=findAttackPath(u,foe);
+    if(p&&p.length){u.path=p.slice(0,6);u._sortieAt=-1;}
+    else u._sortieAt=simTime+0.5;
   }
   // 跟随的寻路落点（2026-10-28 ㊷ 修）。原实现直接把目标所在格交给 findPath，
   // 但那一格被**目标自己**占着，`occupied(tx,ty)` 会立刻返回 null，
@@ -2117,27 +2165,67 @@
   //   跟上去就等于踩到主将身上（跟随要的是 keepDist 距离，不是贴在一起）。
   //   75 放开的是"友军可以同格"，跟随的间距是**跟随自己的规矩**，比同格规则更具体。
   function followPathTo(u,t){
-    const tx0=Math.round(t.x),ty0=Math.round(t.y);
-    const direct=cellFree(tx0,ty0,u)?findPath(u,sxOf(u),syOf(u),tx0,ty0):null;
-    if(direct)return direct;
-    // 别人已经认领的站位要避开，否则两支部队会一起挑中同一个空位、并肩叠在一格上
-    //   （实测：同在主将正南的弓兵与骑兵会选中同一格）。只避开"还没站上去"的认领，
-    //   已经站在那里的人由 occupied 直接排除。
-    const taken=(x,y)=>allUnits.some(o=>o!==u&&o.hp>0&&o.goal&&o.goal.follow===u.goal.follow
-      &&o.goal.slot&&o.goal.slot.x===x&&o.goal.slot.y===y&&distance(o,{x,y})>0.9);
-    const tx=Math.round(t.x),ty=Math.round(t.y),angU=Math.atan2(u.y-t.y,u.x-t.x),cands=[];
-    for(let dy=-6;dy<=6;dy++)for(let dx=-6;dx<=6;dx++){
-      const x=tx+dx,y=ty+dy;
-      if(!inside(x,y))continue;
-      const dd=Math.hypot(x-t.x,y-t.y);
-      if(dd<0.9||dd>u.goal.keepDist+1.6)continue;
-      if(!Number.isFinite(tileCost(u,x,y))||!cellFree(x,y,u)||taken(x,y))continue;
-      const ang=Math.atan2(y-t.y,x-t.x);
-      const diff=Math.abs(Math.atan2(Math.sin(ang-angU),Math.cos(ang-angU)));   // 方位差，弧度
-      cands.push({x,y,score:dd+diff*1.6+Math.hypot(x-u.x,y-u.y)*.05});
+    const tx=Math.round(t.x),ty=Math.round(t.y),angU=Math.atan2(u.y-t.y,u.x-t.x);
+    const keep=u.goal.keepDist||FOLLOW.RING;
+    // 132：密度口径＝**包围盒不许重叠**（上司 2026-12-03 拍板）。一支部队铺 1.81 格
+    //   （105 的两圈 4×4：外圈 ±0.76 格 + 兵身 8px / 格宽 28px），而 131 只判"同格有没有人"——
+    //   隔一格的两支在画面上重叠 45%（实测 0.81 格 ≈ 23px）。所以锚点间距改按 MIN_D=2 格卡。
+    //   已站定的用实际位置、还在路上的用认领的位，两种都算：只算一种会趁人没到位抢同一块地。
+    const slotOf=o=>{
+      const s=o.goal&&o.goal.slot;
+      if(s&&Math.hypot(o.x-s.x,o.y-s.y)<=0.35)return {x:Math.round(o.x),y:Math.round(o.y)};
+      return s?{x:s.x,y:s.y}:null;
+    };
+    const taken=(x,y)=>allUnits.some(o=>{
+      if(o===u||o.hp<=0||!o.goal||o.goal.follow!==u.goal.follow)return false;
+      const s=slotOf(o);
+      return !!s&&Math.hypot(s.x-x,s.y-y)<FOLLOW.MIN_D;
+    });
+    // 已经认过的位先接着用：收拢是"各就各位"，位每帧重挑会让几支部队在同几个空格之间来回换，
+    //   看着像在原地打转。位失效的条件有四个——太远、跑到主将正面、被地形挡住、被同伴挤进 2 格。
+    const s0=u.goal.slot;
+    if(s0){
+      const dd0=Math.hypot(s0.x-t.x,s0.y-t.y);
+      const ang0=Math.atan2(s0.y-t.y,s0.x-t.x);
+      const face0=((Number(t.facing)||0)-2)*Math.PI/4;
+      const front0=Math.abs(Math.atan2(Math.sin(ang0-face0),Math.cos(ang0-face0))) < Math.PI*3/8;
+      if(dd0>=0.9 && dd0<=keep+2.4 && !front0 && !taken(s0.x,s0.y)
+         && Number.isFinite(tileCost(u,s0.x,s0.y)) && cellFree(s0.x,s0.y,u)){
+        const p=findPath(u,sxOf(u),syOf(u),s0.x,s0.y);
+        if(p)return p;
+      }
+      u.goal.slot=null;   // 旧位作废，别让 followStep 拿它判"已经站到了"
     }
-    cands.sort((a,b)=>a.score-b.score);
-    for(const c of cands){const p=findPath(u,sxOf(u),syOf(u),c.x,c.y);if(p){u.goal.slot={x:c.x,y:c.y};return p;}}
+    // 2026-12-03 上司原话：「靠近主将，但不要超过主将（站到主将的侧方、后方、斜后方）」。
+    //   facing 是 0..7 的八方位（directionTo 的口径），折成弧度就是 (facing-2)·45°。
+    //   挡掉"正面 + 两个斜前"＝八个方位里的三个，剩下的侧方、斜后、正后都放行。
+    const facingAng=(Number(t.facing)||0)-2, FRONT=Math.PI*3/8;   // ±67.5°
+    const norm=a=>Math.atan2(Math.sin(a),Math.cos(a));
+    const R=FOLLOW.MAX_R;
+    const collect=(sector)=>{
+      const out=[];
+      for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){
+        const x=tx+dx,y=ty+dy;
+        if(!inside(x,y))continue;
+        const dd=Math.hypot(x-t.x,y-t.y);
+        if(dd<0.9||dd>keep+R)continue;
+        if(!Number.isFinite(tileCost(u,x,y))||!cellFree(x,y,u)||taken(x,y))continue;
+        const ang=Math.atan2(y-t.y,x-t.x);
+        if(sector && Math.abs(norm(ang-facingAng*Math.PI/4))<FRONT)continue;   // 不站到主将前面
+        const diff=Math.abs(norm(ang-angU));      // 离自己现在这一侧多近
+        // 132：**先内环、后外环**。dd 直接进分数会让七支都抢最近那一圈，挤不下才被动外扩，
+        //   观感是"抢完再散"。改成 0.5 格一环、环优先，铺开就是一圈圈往外长。
+        const ring=Math.ceil(Math.max(0,dd-keep)/0.5);
+        out.push({x,y,score:ring*100+(Math.PI-diff)*0.7+Math.hypot(x-u.x,y-u.y)*.05});
+      }
+      out.sort((a,b)=>a.score-b.score);
+      return out;
+    };
+    // 先只找侧后方；全被地形或友军占死时才退回全向，宁可站前面也不卡死在半路。
+    for(const c of collect(true).concat(collect(false))){
+      const p=findPath(u,sxOf(u),syOf(u),c.x,c.y);
+      if(p){u.goal.slot={x:c.x,y:c.y};return p;}
+    }
     return null;
   }
   // 带目的地撤退（"全军撤到北桥"）：走到地标沿途不主动交战（被打了还击），到点转驻守
@@ -2615,13 +2703,54 @@
   //   语音/打字的命令优先级更高，被点名的部队脱离跟随。
   // 与「说一句『骑兵队跟着我』」的关系：那是**点名单支的持续跟随**（followUnit/followStep）；
   //   本开关只是"按圈批量下同一条令"，复用同一套 followStep——不另写第二套跟随逻辑。
-  //   所以跟随的手感（2.5/3.6/4.7 格分层停距、射程内有敌就地还手）与点名跟随时一模一样。
+  //   所以跟随的手感（统一 2.5 格停距、只站主将的侧后方、射程内有敌就地还手）与点名跟随时一模一样。
   const FOLLOW = {
-    RADIUS: 8,        // 进圈线（暂定，上司说可调）
-    EXIT: 9.5,        // 出圈线。与进圈线**故意不同**：同一个数会让站在边界上的部队每步进出一次
+    JOIN: 25,         // 开关一开，25 格内的同队都挂上（132）。原来 8 格，开局散在圈外的永远挂不上
+    RING: 2.5,        // 起始停距（第一环）。原先按加入顺序做 2.5/3.6/4.7 的阶梯，主将一停就拉成一列
+    MIN_D: 2.0,       // 两支跟随者锚点的最小间距（132）。包围盒 1.81 格，留 0.19 格缝，画面不再压在一起
+    MAX_R: 8,         // 围不下时半径往外试的上限；到 8 格还排不开就承认围不下，不无限外扩
+    SETTLE: 1.0,      // 主将连续静止超过这么久才收拢（免得他一步一停时部队来回抽动）
+    LAG: 1.0,         // 主将还在走时，落后超过 keep+LAG 就重铺路径。松到 3 会走三步停一步
     TICK: 0.3,        // 多久扫一次（与 A* 重算节奏同量级，不必每帧扫）
   };
   let followOn = false, followClock = 0;
+  // ── 133：主将姿态 坚守 / 出击（2026-12-03 上司拍板）────────────────────
+  // 只管**领军部队**：没挂 FOLLOW 的按自己的命令走（驻守、去某处、撤退），不受姿态影响。
+  //   · 坚守：不主动向**视野内**敌人移动，只在射程内还击（＝132 及以前的行为）。
+  //   · 出击：主动扑视野内最近的敌人，追到**看不见为止**（脱视野/阵亡就回队）。
+  //   两种姿态下"接触即打"都一样：射程内有敌就设 targetId，交火结算负责。
+  // 与「戒备」不是一件事：戒备管队形、精力、遇敌三档；姿态管**主动索敌**。
+  const POSTURE = { HOLD: 'hold', SORTIE: 'sortie' };
+  let posture = POSTURE.SORTIE;   // 默认出击（上司选的，不是保守的坚守）
+  function postureState(){ return posture; }
+  function setPosture(p){
+    const v = p === POSTURE.HOLD ? POSTURE.HOLD : POSTURE.SORTIE;
+    if (v === posture) return posture;
+    posture = v;
+    toast(v === POSTURE.HOLD
+      ? '领军部队转入坚守：不主动出击，敌人近身才还手。'
+      : '领军部队转入出击：看见敌人就压上去，追到看不见为止。');
+    return posture;
+  }
+  // 出击选目标：视野内最近的活敌。加一条"5 格内算贴身必见"——
+  //   只认 canSee 会因转身瞬间丢目标，部队在两格之间来回抖（追→看不见→回队→又看见）。
+  function pickSortieFoe(u){
+    let best = null, bd = Infinity;
+    for (const e of enemies) {
+      if (e.hp <= 0) continue;
+      const d = distance(u, e);
+      if (d >= bd) continue;
+      if (d > 5 && !canSee(u, e)) continue;
+      best = e; bd = d;
+    }
+    return best;
+  }
+  // 目标静止了多久（秒）。用位置采样 + simTime：8 个跟随者各问一次也读到同一个数，
+  //   不能写成 `_still += dt`——那样谁调用谁累加，同一个人会被算成 8 倍时间。
+  function stillFor(t){
+    if(t._sx !== t.x || t._sy !== t.y){ t._sx = t.x; t._sy = t.y; t._stillAt = simTime; return 0; }
+    return t._stillAt == null ? 0 : simTime - t._stillAt;
+  }
   // 摘出一个单位的跟随标记。**只清自己开的那道 FOLLOW 令**：
   //   如果它已经因为别的原因换了令（点名移动、驻守），把 order 清掉就是把它弄停了。
   function followDetach(u){
@@ -2634,10 +2763,10 @@
   function detachFollow(list){
     for(const u of (list||[]))followDetach(u);
   }
-  function followAttach(u, idx){
+  function followAttach(u){
     if(!u || u===commander || u.hp<=0 || u.isRouted || u.charge)return false;
     u.following=true;
-    u.goal={follow:commander.id, keepDist:2.5+idx*1.1, escort:false};
+    u.goal={follow:commander.id, keepDist:FOLLOW.RING, escort:false};
     u.rallyId=null;u.syncId=null;u.targetId=null;u.hold=null;u.order='FOLLOW';
     return true;
   }
@@ -2652,40 +2781,38 @@
   function followSync(dt){
     if(!followOn)return;
     // 主将没了，跟随就失去对象：整圈一起解除，不留一批 order=FOLLOW 的部队永远"跟随待命"。
-    if(!commander || commander.hp<=0 || commander.isRouted){followToggle(false, '主将已阵亡，跟随自动解除');return;}
+    if(!commander || commander.hp<=0 || commander.isRouted){followToggle(false, '主将已阵亡，领军自动解除');return;}
     followClock += dt;
     if(followClock < FOLLOW.TICK)return;
     followClock = 0;
-    let idx = 0;
+    // 2026-12-03 上司第 1 条更正：**不再按距离踢人**。原来的 EXIT=9.5 会在两种情况下散伙——
+    //   ① 队伍拉长（第 8 支的停距 10.2 就大于 9.5，进圈当场被踢）；② 主将冲锋把后队甩开。
+    //   现在圈只决定"谁能进来"，进来之后一直跟到：关掉开关 / 被点名 / 主将阵亡 / 自己没了。
     for(const u of units){
       if(u===commander)continue;
       if(u.hp<=0 || u.isRouted){u.following=false;continue;}
-      const d = distance(u, commander);
-      if(u.following){
-        if(d > FOLLOW.EXIT)followDetach(u);          // 掉出圈外：原地待命，不再追
-      } else if(d <= FOLLOW.RADIUS && followFree(u)){
-        followAttach(u, idx);
+      if(!u.following && distance(u, commander) <= FOLLOW.JOIN && followFree(u)){
+        followAttach(u);
       }
-      if(u.following)idx++;
     }
   }
   // 开关。on 时说一句为什么；off 时把圈里的人都放下（不是杀掉它们，是撒手）。
   function followToggle(on, why){
-    if(on && (!commander || commander.hp<=0)){toast('主将已阵亡，无法下达跟随。');return false;}
+    if(on && (!commander || commander.hp<=0)){toast('主将已阵亡，无法下达领军。');return false;}
     followOn = !!on;
     followClock = 0;
     if(!followOn){
       let n = 0;
       for(const u of units)if(u.following){followDetach(u);n++;}
-      if(n && !why)toast(`${n} 支部队解除跟随，就地待命。`);
+      if(n && !why)toast(`${n} 支部队解除领军，就地待命。`);
       if(why)toast(why);
       return true;
     }
     followSync(FOLLOW.TICK);   // 立刻扫一次，别等下一个 0.3 秒
     const n = units.filter(u=>u.following).length;
     toast(n
-      ? `${n} 支部队开始跟随：跟着主将走，主将冲锋时一起冲；点名叫到谁，谁就脱离跟随。`
-      : `已开启跟随：主将 ${FOLLOW.RADIUS} 格内的部队会自动跟上。现在身边没有可跟的部队。`);
+      ? `${n} 支部队开始领军：跟着主将走，主将冲锋时一起冲；点名叫到谁，谁就脱离领军。`
+      : `已开启领军：主将 ${FOLLOW.JOIN} 格内的部队会自动跟上。现在身边没有可跟的部队。`);
     return true;
   }
   // ── 冲锋（124）：一个属性、两个入口 ─────────────────────────────────
@@ -2777,7 +2904,7 @@
       u.breakout = true;                                // driveStep 会按 willStand 重算，这里盖回去
     }
   }
-  function followState(){return {on:followOn, radius:FOLLOW.RADIUS, count:units.filter(u=>u.following).length};}
+  function followState(){return {on:followOn, radius:FOLLOW.JOIN, count:units.filter(u=>u.following).length};}
   function chargeState(){
     const c = commander;
     if(!c || !c.charge)return null;
@@ -3814,7 +3941,7 @@
                 // 129：跟随不是"去某地"，是"一直跟着走"——它会每 3 格重新铺一次短路径
                 //   （followStep 里 `p.slice(0,3)`），走完那 3 格就掉进这里。不单独挡掉的话，
                 //   跟随中的部队每秒播一次"XX队已抵达目的地"，一屏全是这句，真正的战报全被顶掉。
-                else if(u.order==='FOLLOW'){u.state='跟随待命';}
+                else if(u.order==='FOLLOW'){u.state='领军待命';}
                 else if(u.nudging){u.nudging=false;u.state='待命';}
                 else {u.state='待命';toast(`${u.name}已抵达目的地。`);}
               } else if(!u.patrol||!u.patrol.length){u.state='驻守';}
@@ -4367,6 +4494,7 @@
     driveStep,driveStop,            // 123：手机端摇杆直控（静默版移动，松手即停）
     // 124：主将状态技能键——跟随圈与方向冲锋（同一个冲锋属性，两个入口）
     FOLLOW,CHARGE,followToggle,followState,followSync,detachFollow,
+    POSTURE,setPosture,postureState,
     chargeStart,chargeSteer,chargeStop,chargeState,
     setRiverBan,setCapture,CAPTURE,resolveCapture,captureRoll,
     // 98：全力冲锋开关；100 轮起 SPEED_MULT 真被移动链读（+50%），不再是占位

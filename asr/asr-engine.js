@@ -155,6 +155,56 @@
       return out;
     }
 
+    // ── 流式（133 之后加，134）：边说边出字 ────────────────────────────────
+    // 为什么要它：transcribe() 是"录完整段再送"，玩家要等到松手才看见认出了什么，
+    //   认错了也没机会当场改口。这个 wasm 本来就是 **online** 识别器，能力一直在，
+    //   只是被整段写法浪费了（实测：5.6 秒音频逐片喂，172ms 解完、partial 随喂随变）。
+    //
+    // 契约：openStream() → { feed(pcm, rate) → 当前全文, text() → 当前全文, close() → 最终全文 }
+    //   调用方（voice.js）按帧喂即可，采样率不必是 16k（这里重采样）。
+    //   **不认部队、地名、命令**，这一层只吐字——纠正在 b 层。
+    async function openStream() {
+      await load();
+      const stream = recognizer.createStream();
+      let committed = '';        // 端点触发时已经说完的那几截，拼在最终结果前面
+      let closed = false;
+      const read = () => {
+        const r = recognizer.getResult(stream);
+        return committed + String((r && r.text) || '');
+      };
+      const drain = () => { while (recognizer.isReady(stream)) recognizer.decode(stream); };
+      return {
+        feed(samples, sampleRate) {
+          if (closed) return committed;
+          try {
+            const pcm = resample(samples, sampleRate || opt.sampleRate, opt.sampleRate);
+            if (pcm && pcm.length) stream.acceptWaveform(opt.sampleRate, pcm);
+            drain();
+            // 端点（静音够久）在一句话中间触发时，recognizer 会把流归零；
+            //   不把已识别的那截存下来，玩家说到一半停顿就会丢前半句。
+            if (recognizer.isEndpoint && recognizer.isEndpoint(stream)) {
+              committed = read();
+              recognizer.reset(stream);
+            }
+            return read();
+          } catch (_) { return committed; }
+        },
+        text() { return closed ? committed : read(); },
+        close() {
+          if (closed) return committed;
+          closed = true;
+          try {
+            stream.inputFinished();
+            drain();
+            committed = read();
+          } catch (_) { }
+          try { recognizer.reset(stream); } catch (_) { }
+          try { stream.free(); } catch (_) { }
+          return committed.trim();
+        },
+      };
+    }
+
     async function transcribe(samples, sampleRate) {
       await load();
       const pcm = resample(samples, sampleRate || opt.sampleRate, opt.sampleRate);
@@ -177,6 +227,7 @@
     return {
       load,
       transcribe,
+      openStream,
       progress: () => ({ ...progress }),
       onProgress(fn) { listeners.progress.push(fn); return () => { const i = listeners.progress.indexOf(fn); if (i >= 0) listeners.progress.splice(i, 1); }; },
       isReady: () => !!recognizer,

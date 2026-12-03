@@ -257,10 +257,12 @@
     else if(toasts.length)show(toasts[toasts.length-1]);
   }
   function lastToast(){return S.peekLastToast();}
-  function refresh(){renderList();updateInfo();draw();refreshFollow();refreshCharge();}
+  function refresh(){renderList();updateInfo();draw();refreshFollow();refreshCharge();refreshPosture();}
   // 回显留存（D）：不再只留最后一条，追加保留最近 4 条，旧的逐级淡出——
   // "报告"这类多行内容不会被下一条命令立刻冲掉。textContent 仍是全部文字拼接，测试照常可读。
   function echo(t){
+    // 134：回显要落地时，先收掉"正在听"那行——否则同一句话会先以灰字出现、再以正字出现两遍
+    voiceHearingEnd();
     const row=document.createElement('div');
     row.textContent=t;
     cmdEchoEl.appendChild(row);
@@ -319,9 +321,50 @@
     voiceShow();
   }
   // 识别到的原文
-  function voiceSaid(text){ if(text)voiceRow('said','我说',text); }
+  function voiceSaid(text){ if(text){ voiceHearingEnd(); voiceRow('said','我说',text); } }
   // 不进命令日志的提示（没听清、语音不可用…）
-  function voiceNote(text){ if(text)voiceRow('sys','系统',text); }
+  function voiceNote(text){ if(text){ voiceHearingEnd(); voiceRow('sys','系统',text); } }
+
+  // ── 134：边说边显示 ────────────────────────────────────────────────────
+  // 为什么要有这一行：识别完才出字，玩家看到"骑兵队撤到北乔"时话已经说完了，
+  //   想改口得重说一遍；更糟的是他根本不知道自己被认成了什么。
+  //   现在录音期间每 150ms 把"已经认出来的字"写进**同一行**（不追加，否则一句话刷十几行），
+  //   松手时这行要么被最终结果顶掉、要么被清掉，由 voiceHearingEnd 收口。
+  let hearingRow = null, hearingSpan = null, echoLive = null, echoLiveSpan = null;
+  function voiceHearing(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    if (!hearingRow || !hearingRow.isConnected) {
+      const list = voiceListEl();
+      if (!list) return;
+      hearingRow = document.createElement('div');
+      hearingRow.className = 'mv-r said live';
+      const k = document.createElement('span'); k.className = 'mv-k'; k.textContent = '我说';
+      hearingSpan = document.createElement('span'); hearingSpan.className = 'mv-t';
+      hearingRow.appendChild(k); hearingRow.appendChild(hearingSpan);
+      list.appendChild(hearingRow);
+      while (list.children.length > 3) list.removeChild(list.firstChild);
+    }
+    hearingSpan.textContent = t;
+    voiceShow();
+    // 桌面：同样的字写到 #cmdEcho 的末行（原地改）。桌面没有语音窗，回显区就是唯一的窗口。
+    if (!echoLive || !echoLive.isConnected) {
+      echoLive = document.createElement('div');
+      echoLive.className = 'live';
+      echoLive.appendChild(document.createTextNode('🎤 '));
+      echoLiveSpan = document.createElement('span');
+      echoLive.appendChild(echoLiveSpan);
+      cmdEchoEl.appendChild(echoLive);
+      while (cmdEchoEl.children.length > 4) cmdEchoEl.removeChild(cmdEchoEl.firstChild);
+    }
+    echoLiveSpan.textContent = t;
+  }
+  function voiceHearingEnd() {
+    if (hearingRow && hearingRow.isConnected) hearingRow.remove();
+    hearingRow = null; hearingSpan = null;
+    if (echoLive && echoLive.isConnected) echoLive.remove();
+    echoLive = null; echoLiveSpan = null;
+  }
   // 状态行：录音中／识别中／下载模型。清空时只清文字，已写下的行留着（让玩家还能回看）
   function voiceState(text){
     if(!mVoiceStateEl)return;
@@ -2387,14 +2430,36 @@
     if(!followButton||!S.followState)return;
     const st=S.followState();
     followButton.classList.toggle('selected',!!st.on);
-    followButton.textContent=st.on?(st.count?`跟随中 ${st.count}`:'跟随中'):'跟随';
+    followButton.textContent=st.on?(st.count?`领军中 ${st.count}`:'领军中'):'领军';
     followButton.title=st.on
-      ? `跟随开着：主将 ${st.radius} 格内的部队自动跟上，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离。再按一次关掉。`
-      : `跟随（快捷键 F）：开启后主将 ${st.radius} 格内的部队自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
+      ? `领军开着：主将 ${st.radius} 格内的部队自动跟上，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离。再按一次关掉。`
+      : `领军（快捷键 F）：开启后主将 ${st.radius} 格内的部队自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
   }
   if(followButton)followButton.addEventListener('click',()=>{
     if(!S.followToggle)return;
     S.followToggle(!(S.followState&&S.followState().on));
+    flush();refresh();
+  });
+  // ── 133：坚守 / 出击（只管领军部队）──────────────────────────────
+  // 与戒备、领军都是独立开关：戒备管队形与精力，领军管"跟不跟"，姿态管"看见敌人主不主动上去"。
+  // 按钮上显示**当前姿态**（出击/坚守），点一下切到另一档——与"冲锋"那种按住拖不同，它是一次点击。
+  // 取元素放在函数里（与 refreshFollow 同一写法）：refresh() 在模块顶层更早就被调用过，
+  //   依赖外层 const 会踩 TDZ。
+  function refreshPosture(){
+    const btn=document.getElementById('postureButton');
+    if(!btn||!S.postureState)return;
+    const p=S.postureState();
+    const label=p==='sortie'?'出击':'坚守';
+    if(btn.textContent!==label)btn.textContent=label;
+    btn.classList.toggle('selected',p==='sortie');
+    btn.title=p==='sortie'
+      ? '领军部队现在是出击：看见视野内敌人就压上去，追到看不见为止。点一下转坚守。'
+      : '领军部队现在是坚守：不主动向视野内敌人移动，只在射程内还击。点一下转出击。';
+  }
+  const postureButton=document.getElementById('postureButton');
+  if(postureButton)postureButton.addEventListener('click',()=>{
+    if(!S.setPosture||!S.postureState)return;
+    S.setPosture(S.postureState()==='sortie'?'hold':'sortie');
     flush();refresh();
   });
   // 冲锋：按下开始瞄，拖动改方向（方向＝主将→指针），松手释放；拖不到 1.5 格算取消。
@@ -2547,7 +2612,7 @@
     // 播报与回显（供命令层回调）
     show,flush,lastToast,echo,echoText,lastEchoText,ask,clearAsk,
     // 129：手机端语音窗（识别原文／系统回执／状态行）
-    voiceSaid,voiceNote,voiceState,
+    voiceSaid,voiceNote,voiceState,voiceHearing,voiceHearingEnd,
     // 语音按钮外观（a 层状态由装配层转进来；界面不含语音逻辑）
     setVoiceState,
     setVoiceProgress,

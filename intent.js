@@ -765,9 +765,17 @@
   //   · 回答编号（"2"/"第二个"）→ 从本轮追问的编号选项里取；
   //   · 容错：问目标时答裸兵种（"弓兵"）指向敌方那一支；问地点时答类别（"桥"）
   //     命中多座就带编号重问"1.北桥 2.南桥"，而不是报"没听懂"。
-  let cmdPending=null;   // {cmd, question, src, options:[{id,label}] | null, chain:[cmd] | null}
+  let cmdPending=null;   // {cmd, question, src, source, options:[{id,label}] | null, chain:[cmd] | null}
+  // ── 134：语音命令的作用范围 ─────────────────────────────────────────────
+  // 上司原话：「语音命令控制的是其他部队，不对主将队生效，主将队只通过手动控制。」
+  // 为什么放在这里而不是解析层：玩家最常说的一句是「全军去北桥」，而"全军"在 b 层
+  //   是一个 `ALL` 记号，展开发生在 `cmdResolveUnits`（执行侧）。在解析层剔主将名字
+  //   剔不掉 ALL，只有到了"这把命令到底点了哪几支部队"这一步才剔得干净。
+  // `curIsVoice` 是模块级的：追问补全、组合句分段、plan 拆步都在同一串同步调用里，
+  //   逐层传参会漏（`planOf` 会把 cmd 复制成 plan 里的对象，挂在 cmd 上的标记会丢）。
+  let curIsVoice=false;
   function cmdClarify(cmd,question,src,options){
-    cmdPending={cmd,question,src,options:options||null,chain:cmdPending&&cmdPending.chain||null};
+    cmdPending={cmd,question,src,source:curIsVoice?'voice':'text',options:options||null,chain:cmdPending&&cmdPending.chain||null};
     askTurn(question,src);   // 79：上屏由副将的 screen 负责，这里不再二次 echo
   }
   function cmdReAsk(question,options){   // 同一个对话里换一批候选（如"桥"→两座桥），不另记日志
@@ -776,10 +784,14 @@
   }
   function cmdClearPending(){cmdPending=null;api.ui.clearAsk();}
 
-  function submitText(raw){
+  function submitText(raw, opts){
     const src=(raw||'').trim();
     if(!src)return;
     const sim=api.sim,ui=api.ui;
+    // 134：这一句是语音来的还是打字/点选来的。追问之后的回答（哪怕是用手指点的编号）
+    //   继承被追问那条命令的来源——否则"语音问了一半、手指点个编号"就绕过主将过滤了。
+    curIsVoice = !!(opts && opts.source==='voice')
+      || !!(cmdPending && cmdPending.source==='voice');
     // 训练记录（?rec=1 时才存在这个钩子）：在**最外层入口**开一条记录，
     //   之后 b 层解析与最终结果各自补进同一条。钩子不存在时零成本。
     if(api.rec)api.rec('in',{text:src,t:sim.simTime});
@@ -903,7 +915,8 @@
         const before=CMD_LOG.length;
         revising=true;
         let r=null;
-        try{ r=submitText(rv.newText); } finally { revising=false; }
+        // 来源要跟着走：语音说的"改去南桥"仍是语音命令，改完照样不该带主将队
+        try{ r=submitText(rv.newText, curIsVoice?{source:'voice'}:undefined); } finally { revising=false; }
         // 命令日志里记**玩家原话**：历史要能对上他说的那句，不能只留改写后的命令
         const row=CMD_LOG[CMD_LOG.length-1];
         if(row&&CMD_LOG.length>before)row.text=src;
@@ -1635,6 +1648,20 @@
       // 注记只写一条：主语是"画面内全部"时说明这条规矩；主语是选中的那支就不必再提范围
       if(fromView||cmd.subjectAuto)cmd.unsupported.push('未点名部队：只对画面内的部队生效');
     }
+    // 134：语音命令剔掉主将队（上司定的：主将队只手动控制）。
+    //   **必须放在这里**，不能放在 `cmdResolveUnits` 那一步：上面几条回退
+    //   （分兵取全部、战斗口令取画面内全部、沿用的上一条、选中）会重新把部队填满，
+    //   早剔等于白剔——「全军去北桥」正好走的就是"画面内全部"这条回退。
+    if(curIsVoice && sim.commander && list.indexOf(sim.commander)>=0){
+      const had=list.length;
+      list=list.filter(u=>u!==sim.commander);
+      if(!list.length && had){
+        const msg='主将队只能手动控制（点它，或打字下令）。语音命令只带其他部队——' +
+                  '要全军行动就说「其他部队去北桥」这样点名，或者先点住别的部队再说。';
+        emit(src,msg);
+        return {status:'FAILED',interp:'',feedback:msg};
+      }
+    }
     if(cmd.action!=='REPORT'){
       const live=list.filter(u=>u.hp>0&&!u.isRouted);
       if(!live.length){
@@ -2082,7 +2109,7 @@
         const ord=isAnchor
           ? orderOf({who:followers,act:'向主将靠拢',
               notes:['一直跟着：主将再动，他们也跟着动'].concat(notes())})
-          : orderOf({who:followers,act:escort?'护卫':'跟随',tgt:target.name,notes:notes()});
+          : orderOf({who:followers,act:escort?'护卫':'领军',tgt:target.name,notes:notes()});
         const st=r.n>0?'EXECUTED':'FAILED';
         emit(src, ord, st, lastToast());
         return {status:st,interp:orderText(ord),feedback:lastToast()};
