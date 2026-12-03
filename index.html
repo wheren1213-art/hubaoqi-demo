@@ -167,7 +167,7 @@
      为什么右栏是隐藏而不是收成抽屉：横向 844px 分走 280px 之后地图只剩 66%，
      而手机上能看多远直接等于能喊到多远（63 起短令按画面算）。信息让位给地图。 */
   .only-mob { display:none; }
-  #mHud,#mTools,#mMic,#mSkills,#joyZone,#mToast,#rotateGate,#mmOpen { display:none; }
+  #mHud,#mTools,#mMic,#mSkills,#joyZone,#mToast,#mVoice,#rotateGate,#mmOpen { display:none; }
 
   body.is-mobile { display:block; margin:0; padding:0; min-height:0; overflow:hidden;
                    background:#0d1210; touch-action:none;
@@ -302,6 +302,36 @@
                            opacity:0; transition:opacity .18s ease,transform .18s ease; }
   body.is-mobile #mToast.on { opacity:1; transform:translateX(-50%) translateY(0); }
 
+  /* 129：语音窗（左上）。手机上右栏整个隐藏，`echo()` 写的 #cmdEcho 看不见——
+     说了一句什么、系统认没认、要不要补一句，玩家全都不知道。
+     位置：左上角。四个角里只有这里是空的（左下摇杆、右下话筒与三键、右上小地图与全屏键）。
+     尺寸按"最多三行 + 一行状态"定：宽度 min(52vw,360px)，高度自然增长，38% 的屏高封顶。
+     不挡操作：pointer-events:none，手指穿过它照样推摇杆点地图。
+     闲置 8 秒自动淡出（有追问挂着时不淡出，见 ui.js 的 mVoicePin）。 */
+  body.is-mobile #mVoice { display:flex; flex-direction:column; gap:3px;
+                           position:fixed; z-index:16; pointer-events:none;
+                           left:calc(8px + env(safe-area-inset-left,0px));
+                           top:calc(8px + env(safe-area-inset-top,0px));
+                           width:min(52vw,360px); max-height:38vh; overflow:hidden;
+                           padding:6px 9px; border-radius:8px; font-size:11.5px; line-height:1.45;
+                           color:#e6e2d3; background:rgba(16,22,19,.82);
+                           border:1px solid #4f5c48; box-shadow:0 4px 14px #0006;
+                           opacity:0; transition:opacity .2s ease; }
+  body.is-mobile #mVoice.on { opacity:1; }
+  body.is-mobile #mVoiceState { font-size:11px; color:#c9d6b4; }
+  body.is-mobile #mVoiceState:empty { display:none; }
+  body.is-mobile .mv-r { display:flex; gap:6px; align-items:baseline; }
+  body.is-mobile .mv-k { flex:none; font-size:10.5px; color:#94a685; }
+  body.is-mobile .mv-t { flex:1 1 auto; min-width:0; overflow:hidden;
+                         display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  body.is-mobile .mv-r.said .mv-t { color:#f2f6e6; }
+  body.is-mobile .mv-r.ok .mv-t { color:#bfe0a8; }
+  body.is-mobile .mv-r.fail .mv-t { color:#f0b0a2; }
+  body.is-mobile .mv-r.sys .mv-t { color:#cfd6c6; }
+  body.is-mobile .mv-r.ask .mv-t { color:#efd89a; }
+  /* 追问是唯一要"停在那里等回答"的东西：左边一条竖线＋底色，一眼看出这行没结束 */
+  body.is-mobile .mv-r.ask { padding-left:6px; border-left:2px solid #e0c25f; background:rgba(224,194,95,.08); }
+
   /* 对话框（126）：手机横屏只有 375~412 高，一列排下来必然要上下滑——实测开屏内容 377px、
      卡片可视 343px（iPhone SE），底部「下一步」被切掉一半；起名 6 行更糟，按钮整个在屏幕外。
      按"一列放不下就分列"办：开屏分左右两列，起名分两列各 3 行。分列之后两者都回到 220 上下，
@@ -424,6 +454,9 @@
     <button id="mFull" type="button" aria-label="全屏" title="全屏（再按一次退出）">⛶</button>
   </div>
   <div id="mToast"></div>
+  <!-- 129：语音窗。状态行由 ui.js 写（录音中／识别中），下面的行按"我说 / 系统回执"两类追加，
+       最多留三条，旧的自动挤掉。 -->
+  <div id="mVoice" role="status" aria-live="polite"><div id="mVoiceState"></div></div>
   <div id="joyZone"><div id="joyBase"><div id="joyKnob"></div></div></div>
   <div id="mSkills">
     <button id="mCharge" type="button" title="按住往外拖出方向，松手即冲">冲锋</button>
@@ -535,31 +568,31 @@
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
        87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=127"></script>
-  <script src="sim.js?v=127"></script>
+  <script src="worldgen.js?v=129"></script>
+  <script src="sim.js?v=129"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=127"></script>
+  <script src="troop.js?v=129"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=127"></script>
-  <script src="understand.js?v=127"></script>
+  <script src="battle_ctx.js?v=129"></script>
+  <script src="understand.js?v=129"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=127"></script>
-  <script src="speech.js?v=127"></script>
-  <script src="adjutant.js?v=127"></script>
-  <script src="intent.js?v=127"></script>
-  <script src="enemy_commander.js?v=127"></script>
-  <script src="ui.js?v=127"></script>
+  <script src="recorder.js?v=129"></script>
+  <script src="speech.js?v=129"></script>
+  <script src="adjutant.js?v=129"></script>
+  <script src="intent.js?v=129"></script>
+  <script src="enemy_commander.js?v=129"></script>
+  <script src="ui.js?v=129"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=127"></script>
+  <script src="voice.js?v=129"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=127"></script>
-  <script src="main.js?v=127"></script>
+  <script src="mobile.js?v=129"></script>
+  <script src="main.js?v=129"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=127"></script>
+  <script type="module" src="semantic.js?v=129"></script>
 </body>
 </html>

@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-03 127';
+  const BUILD = '2026-12-03 129';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -176,7 +176,8 @@
       // 开屏里的语音自检：结果只显示在开屏上，**不进命令层**——玩家还没开始玩，
       //   一句"报告"不该变成一条已执行的军令。
       if (INTRO && INTRO.isOpen()) { INTRO.speech(text, empty || !text); return; }
-      if (empty || !text) { UI.echo('没听清，再说一次（或直接打字）。'); return; }
+      if (empty || !text) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
+      UI.voiceSaid(text);            // 129：手机上右栏是隐藏的，识别到的原文只能走语音窗
       UI.echo(`🎤 ${text}`);
       CMD.submit(text);              // 与手动输入完全同一入口：校验/追问/抗命照常
     });

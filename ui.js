@@ -268,8 +268,90 @@
   }
   function echoText(){return cmdEchoEl.textContent;}
   function lastEchoText(){const c=cmdEchoEl.children;return c.length?c[c.length-1].textContent:cmdEchoEl.textContent;}
-  function ask(question){cmdInput.placeholder=question;cmdBox.classList.add('clarify');show(question);}
-  function clearAsk(){cmdInput.placeholder=CMD_PLACEHOLDER;cmdBox.classList.remove('clarify');}
+  function ask(question){cmdInput.placeholder=question;cmdBox.classList.add('clarify');show(question);mVoicePin=true;}
+  function clearAsk(){cmdInput.placeholder=CMD_PLACEHOLDER;cmdBox.classList.remove('clarify');mVoicePin=false;}
+
+  // ── 129：语音窗（手机端左上）：我说了什么 + 系统怎么答 ──────────────────
+  // 为什么需要它：手机上右栏整个隐藏，`echo()` 写的 #cmdEcho 一个像素都看不见。
+  //   以前玩家按住说一句话，界面上唯一的反应是话筒变个颜色——认出来的字、认没认对、
+  //   要不要补一句，全靠猜。mToast 接的是战报（`show()`），也不能拿来顶命令回执。
+  //
+  // 数据来源刻意取**命令日志**而不是 echo 文本：日志每条带 status
+  //   （✅执行／❌未执行／❓追问），一句话到底执行没执行是它说了算；
+  //   echo 里只有句子，要判"执行没执行"得反过来从话里猜，那正是这套日志当初想消灭的事。
+  //   唯一的例外是「没听清」这类压根没进日志的提示，由 main.js 调 voiceNote 递进来。
+  //
+  // 桌面端不显示（CSS 里 #mVoice 默认 display:none），所以这里的写入对桌面端无副作用。
+  const mVoiceEl=document.getElementById('mVoice');
+  const mVoiceStateEl=document.getElementById('mVoiceState');
+  let mVoiceList=null, mVoiceHideT=0, mVoicePin=false, mVoiceSeen=0;
+  // 129：最近一次语音状态。下载进度与录音状态抢同一行，得有个先来后到——
+  //   玩家按住说话时那一行必须写"录音中"，不能被"下载模型 25.4/25MB"顶掉。
+  let mVoiceLiveState='';
+
+  const MV_LOG_KIND={EXECUTED:'ok',PARTIAL:'ok',QUEUED:'ok',FAILED:'fail',UNSUPPORTED:'fail',
+                     CANCELLED:'sys',CLARIFY:'ask',OFFTOPIC:'sys'};
+  const MV_LOG_LABEL={EXECUTED:'✅ 已执行',PARTIAL:'◐ 部分执行',QUEUED:'⏳ 已挂起',FAILED:'❌ 未执行',
+                      UNSUPPORTED:'🚫 没这功能',CANCELLED:'✖ 已取消',CLARIFY:'❓ 请确认',OFFTOPIC:'⬜ 不是命令'};
+
+  function voiceShow(){
+    if(!mVoiceEl)return;
+    mVoiceEl.classList.add('on');
+    if(mVoiceHideT){clearTimeout(mVoiceHideT);mVoiceHideT=0;}
+    // 追问挂着的时候不许自己淡出：那是"等你回一句话"，收起等于把问题藏了
+    mVoiceHideT=setTimeout(()=>{mVoiceHideT=0;if(!mVoicePin)mVoiceEl.classList.remove('on');},8000);
+  }
+  // 行容器单独建：状态行在 HTML 里（#mVoiceState），裁剪时不能把它一起删掉
+  function voiceListEl(){
+    if(!mVoiceEl)return null;
+    if(!mVoiceList){mVoiceList=document.createElement('div');mVoiceList.className='mv-list';mVoiceEl.appendChild(mVoiceList);}
+    return mVoiceList;
+  }
+  function voiceRow(kind,label,text){
+    const list=voiceListEl();
+    if(!list||!text)return;
+    const row=document.createElement('div');row.className='mv-r '+kind;
+    const k=document.createElement('span');k.className='mv-k';k.textContent=label;
+    const t=document.createElement('span');t.className='mv-t';t.textContent=text;
+    row.appendChild(k);row.appendChild(t);
+    list.appendChild(row);
+    while(list.children.length>3)list.removeChild(list.firstChild);
+    voiceShow();
+  }
+  // 识别到的原文
+  function voiceSaid(text){ if(text)voiceRow('said','我说',text); }
+  // 不进命令日志的提示（没听清、语音不可用…）
+  function voiceNote(text){ if(text)voiceRow('sys','系统',text); }
+  // 状态行：录音中／识别中／下载模型。清空时只清文字，已写下的行留着（让玩家还能回看）
+  function voiceState(text){
+    if(!mVoiceStateEl)return;
+    const t=text||'';
+    if(mVoiceStateEl.textContent!==t)mVoiceStateEl.textContent=t;
+    if(t)voiceShow();
+  }
+  // 命令日志 → 语音窗。只认**新条目**（n 大于上次见过的），否则开机就把上局的日志倒进来。
+  function voiceFromLog(entries){
+    if(!mVoiceEl||!entries||!entries.length)return;
+    // 121/129：日志被清空过（`CMD.clearLog()`）之后序号从 1 重来，那时 seen 已经很大，
+    //   不重置就再也不显示新条目了——界面上表现为"语音窗卡死不更新"。
+    const lastN=entries[entries.length-1].n||0;
+    if(lastN<mVoiceSeen)mVoiceSeen=0;
+    for(const e of entries){
+      if(!e||!(e.n>mVoiceSeen))continue;
+      mVoiceSeen=e.n;
+      // 任何一条**有结论**的命令都意味着"上一句追问已经被接住了"，这时才解除钉住
+      if(e.status!=='CLARIFY')mVoicePin=false;
+      const body=String(e.feedback||e.interp||'').trim();
+      voiceRow(MV_LOG_KIND[e.status]||'sys',MV_LOG_LABEL[e.status]||'系统',body);
+      if(e.status==='CLARIFY'){mVoicePin=true;voiceShow();}
+    }
+  }
+  // 开机对表：把已经存在的日志当成"看过"，语音窗只显示本局新说的话
+  function voiceInitSeen(){
+    let last=0;
+    try{const g=(typeof CMD!=='undefined'&&CMD.getLog)?CMD.getLog():[];if(g.length)last=g[g.length-1].n||0;}catch(_){}
+    mVoiceSeen=last;
+  }
 
   // ── 语音按钮的外观（a 层的状态由 main.js 转过来，界面只管画） ──
   // 这里不判断语音能不能用、也不调识别服务：那是 a 层与装配的事。
@@ -278,7 +360,15 @@
   // 120b：页面内语音模型的下载进度。存在的理由只有一条——37MB 的首次等待必须看得见，
   //   否则界面只有"识别中"三个字，玩家会以为卡死。就绪后把 hint 交回状态机，不在这里留话。
   function setVoiceProgress(p){
-    if(!voiceHintEl||!p)return;
+    if(!p)return;
+    // 37MB 的首次下载同样要进语音窗：手机上提示条在页头，页头在手机端是隐藏的，
+    //   只写 voiceHint 等于什么都没写（玩家会把"下载模型"当成"卡死"）。
+    //   但录音/识别这两件事优先：那是玩家刚做的动作，不能被后台进度顶掉。
+    let panel='';
+    if(p.state==='loading'&&p.phase==='engine')panel='… 正在加载识别引擎（约 12MB）';
+    else if(p.state==='downloading')panel=`… 下载语音模型 ${((p.loaded||0)/1e6).toFixed(1)} / 约 25MB`;
+    if(panel&&mVoiceLiveState!=='recording'&&mVoiceLiveState!=='transcribing')voiceState(panel);
+    if(!voiceHintEl)return;
     if(p.state==='loading'&&p.phase==='engine'){voiceHintEl.textContent='正在加载语音识别引擎（约 12MB）…';return;}
     if(p.state!=='downloading')return;
     const mb=((p.loaded||0)/1e6).toFixed(1);
@@ -286,6 +376,18 @@
   }
 
   function setVoiceState(state,detail){
+    // 129：先把状态写进语音窗，再管按钮外观——下面第一条是 `if(!voiceBtnEl)return`，
+    //   放它后面的话，"桌面端没有语音按钮"这种情形会把语音窗一起跳过去。
+    try{
+      mVoiceLiveState=state||'';
+      let st='';
+      if(state==='arming')st='… 正在打开麦克风';
+      else if(state==='recording')st='● 正在录音…（松手就识别）';
+      else if(state==='transcribing')st=(detail&&detail.loading)?'… 首次使用，正在加载语音模型':'… 识别中';
+      else if(state==='error')st='⚠ '+String((detail&&detail.message)||'语音出错').slice(0,60);
+      else if(state==='unsupported')st='⚠ 这台设备用不了语音：仍可打字下令';
+      voiceState(st);
+    }catch(_){}
     if(!voiceBtnEl)return;
     // 123：手机端右下那个话筒也要跟着变——#voiceBtn 在手机上被 CSS 藏起来了，
     //   只改它的 class 等于没有任何反馈：录音中、识别中、出错全看不见。
@@ -2413,6 +2515,12 @@
     const t=`共 ${c.total} 条：✅${c.EXECUTED} ◐${c.PARTIAL} ❌${c.FAILED} ❓${c.CLARIFY} 🚫${c.UNSUPPORTED} ✖${c.CANCELLED}${off}${queued}`+(valid?` · 成功率 ${Math.round(done/valid*100)}%`:'');
     if(cmdLogStatsEl.textContent!==t)cmdLogStatsEl.textContent=t;
   }
+  // 129：日志一变，手机端语音窗跟着写一条。挂在渲染里而不是另开订阅：
+  //   CMD.onLogChange 只有一个槽位，再挂一个就把 renderLog 顶掉（桌面右栏会变空）。
+  function renderLogAndVoice(){
+    renderLog();
+    try{voiceFromLog(CMD.getLog());}catch(_){}
+  }
   document.getElementById('cmdLogExport').addEventListener('click',()=>CMD.exportLog());
   document.getElementById('cmdLogClear').addEventListener('click',()=>CMD.clearLog());
   document.getElementById('cmdLogToggle').addEventListener('click',()=>{
@@ -2425,7 +2533,10 @@
   function boot(){
     resetCamera();         // 开局：画面落在主将身上（62 起这是唯一的取景方式）
     camFromQuery();        // 截图验收可指定取景，生产页面没有这个参数
-    CMD.onLogChange=renderLog;
+    // 129：先把已有日志当成"看过"，再把带语音窗的渲染挂上去——
+    //   顺序反了的话，开机那一刻会把上一局存下来的日志整批倒进语音窗。
+    voiceInitSeen();
+    CMD.onLogChange=renderLogAndVoice;
     renderLog();           // 恢复上次会话的日志（localStorage，file:// 下通常可用）
     renderList();updateInfo();updateWar();draw();
   }
@@ -2435,6 +2546,8 @@
     draw,renderList,updateInfo,updateWar,refresh,
     // 播报与回显（供命令层回调）
     show,flush,lastToast,echo,echoText,lastEchoText,ask,clearAsk,
+    // 129：手机端语音窗（识别原文／系统回执／状态行）
+    voiceSaid,voiceNote,voiceState,
     // 语音按钮外观（a 层状态由装配层转进来；界面不含语音逻辑）
     setVoiceState,
     setVoiceProgress,

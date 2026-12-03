@@ -3811,6 +3811,10 @@
                 // 到点即战（74）：以前这里说"已抵达目的地"，然后人就没了下文——
                 //   order 还挂着 MOVE，谁也不会再管它。现在当场转驻守，守位＝脚下这一格。
                 else if(u.order==='MOVE'){settleIntoHold(u);toast(`${u.name}已抵达目的地，就地驻守。`);}
+                // 129：跟随不是"去某地"，是"一直跟着走"——它会每 3 格重新铺一次短路径
+                //   （followStep 里 `p.slice(0,3)`），走完那 3 格就掉进这里。不单独挡掉的话，
+                //   跟随中的部队每秒播一次"XX队已抵达目的地"，一屏全是这句，真正的战报全被顶掉。
+                else if(u.order==='FOLLOW'){u.state='跟随待命';}
                 else if(u.nudging){u.nudging=false;u.state='待命';}
                 else {u.state='待命';toast(`${u.name}已抵达目的地。`);}
               } else if(!u.patrol||!u.patrol.length){u.state='驻守';}
