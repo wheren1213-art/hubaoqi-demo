@@ -334,6 +334,31 @@
   // 124：技能键的外观（跟随中/冲锋中/戒备中）跟着规则层走，250ms 一次够用
   setInterval(paintSkills, 250);
 
+  // ── 输入框把页面放大之后怎么退回去（141）─────────────────────────
+  // iOS Safari 对 font-size <16px 的输入框，一聚焦就把整页放大（约 1.3 倍），失焦**不退回**；
+  //   而 body 原来是 touch-action:none，双指也缩不回来——就是"显示范围回不来、也不能缩放"。
+  //   字号已在 index.html 的 @media(pointer:coarse) 抬到 16px，正常不再触发；这条是兜底：
+  //   万一已经被放大，失焦时把 viewport 重设一次，浏览器才会按 initial-scale 重新排版。
+  //   只改 CSS 值不够（缩放状态不跟着变），必须让 meta 先变成 maximum-scale=1 再改回来。
+  function resetZoom() {
+    const vp = document.querySelector('meta[name="viewport"]');
+    const base = 'width=device-width,initial-scale=1,viewport-fit=cover';
+    const sc = (window.visualViewport && window.visualViewport.scale) || 1;
+    if (vp && sc > 1.01) {
+      vp.setAttribute('content', base + ',maximum-scale=1');
+      // 隔两帧再改回：同一帧改两次，Safari 定位不到布局变化，会当成没改。
+      requestAnimationFrame(() => requestAnimationFrame(() => vp.setAttribute('content', base)));
+    }
+    // 放大后浏览器常把输入框顶到屏幕上方，收键盘就停在半截——回原点。
+    try { window.scrollTo(0, 0); } catch (_) {}
+    checkOrient();
+    fit();
+  }
+  document.addEventListener('focusout', ev => {
+    const t = ev.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) setTimeout(resetZoom, 90);
+  }, true);
+
   // ── 尺寸与方向 ───────────────────────────────────────────────────
   let resizeT = 0;
   function onResize() {
@@ -355,5 +380,6 @@
     fit,
     get dir() { return { x: vx, y: vy }; },
     get pressing() { return act; },
+    resetZoom,
   };
 })();

@@ -98,7 +98,7 @@
                   background:#262420; font-size:12px; line-height:1.7; color:#d8cfb8; }
     .intro-goal b { color:#f0d9a4; }
     .intro-goal .ph { color:#9d9484; }
-    body.is-mobile .intro-card .intro-goal { grid-column:1/-1; font-size:11px; margin-bottom:9px; }
+    /* 手机上的位置在下面手机段里统一排（141：任务块挪到左列，不再占满整行把按钮顶出屏） */
     /* 130：开屏自检区自己带话筒。以前这块只有一句"按住右下 🎤 试一句"——
        而 #mMic 是 z-index 15 的浮层，开屏卡片是 z-index 60 盖在它上面，
        手指根本按不到那个话筒，于是"按住说"这句话在开屏里等于没有入口。 */
@@ -197,8 +197,12 @@
   .only-mob { display:none; }
   #mHud,#mTools,#mMic,#mSkills,#joyZone,#mToast,#mVoice,#rotateGate,#mmOpen { display:none; }
 
+  /* 141：touch-action 从 none 改成 manipulation。none 把双指缩放一起禁掉了——iOS 在输入框
+     （字号 <16px）聚焦时会自动把页面放大，失焦又不退回，玩家想自己缩回去都没有手势可用，
+     就是上司报的"显示范围回不来，也不能缩放调整"。manipulation 只禁双击缩放，保留 pinch。
+     真正需要"手指别跟我抢"的地方各自标了 none：地图 #map、摇杆 #joyZone、话筒与技能键。 */
   body.is-mobile { display:block; margin:0; padding:0; min-height:0; overflow:hidden;
-                   background:#0d1210; touch-action:none;
+                   background:#0d1210; touch-action:manipulation;
                    -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
   body.is-mobile .app { display:block; width:100%; }
   body.is-mobile .board-wrap { padding:0; background:none; border:none; box-shadow:none; border-radius:0; }
@@ -258,6 +262,7 @@
                            top:calc(10px + env(safe-area-inset-top,0px)); }
   body.is-mobile #mTools.on { display:flex; }
   body.is-mobile #mTools button { font:inherit; font-size:15px; line-height:1; color:#e6e2d3;
+                                  touch-action:none;
                                   padding:0; width:34px; height:34px;
                                   border:1px solid #5c6a51; border-radius:6px; background:rgba(30,38,33,.66); }
   body.is-mobile #mTools button:active { background:#4a5a40; }
@@ -365,22 +370,33 @@
      卡片可视 343px（iPhone SE），底部「下一步」被切掉一半；起名 6 行更糟，按钮整个在屏幕外。
      按"一列放不下就分列"办：开屏分左右两列，起名分两列各 3 行。分列之后两者都回到 220 上下，
      一屏装得下，所以不再做分页（分页要多点一次，而这里的内容本来就是一屏的量）。 */
-  body.is-mobile .intro-card { width:min(96vw,780px); max-height:calc(100vh - 12px); overflow:hidden;
-                               display:grid; grid-template-columns:minmax(0,1.04fr) minmax(0,.96fr);
-                               gap:0 20px; align-content:start; padding:13px 18px 12px; }
-  body.is-mobile .intro-card h2 { grid-column:1/-1; font-size:16px; }
-  body.is-mobile .intro-card .intro-sub { grid-column:1/-1; font-size:11px; margin-bottom:9px; }
-  body.is-mobile .intro-card ul.only-mob { grid-column:1; grid-row:3 / span 2; align-self:start;
-                                           font-size:12px; gap:6px; margin-bottom:0; }
-  body.is-mobile .intro-card .intro-note.only-mob { grid-column:2; font-size:11px; line-height:1.55;
-                                                    padding:7px 9px; margin:0 0 8px; }
-  body.is-mobile #introVoice { grid-column:2; min-height:42px; margin:0 0 8px; padding:7px 9px;
-                               font-size:11px; gap:6px; }
+  /* 141 重排。原来四段"两列 + 列表跨两行 + 任务块另起一行"在 iPad mini 横屏（844×390）量到
+     卡片内高 508px、屏幕只有 378px，**「下一步」落在 top=467 完全在屏外**，而卡片是
+     overflow:hidden——按不到就等于进不去游戏。139 加「本局任务」那 76px 是最后一根稻草。
+     现在按五行硬排，每行高度都由内容决定，任务块从"跨两列"挪到左列第 3 行：
+       第1行 抬头 / 第2行 副标 / 第3行 任务(左)·语音说明(右) / 第4行 操作清单(左)·语音条(右) / 第5行 按钮
+     仍留 overflow-y:auto 兜底：再小的机器（640×360）能滚到按钮，而不是截断。 */
+  body.is-mobile .intro-card { width:min(96vw,820px); max-height:calc(100vh - 10px);
+                               display:grid; grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr);
+                               gap:5px 18px; align-content:start; padding:10px 16px 10px;
+                               overflow:hidden auto; overscroll-behavior:contain; }
+  body.is-mobile .intro-card h2 { grid-column:1/-1; grid-row:1; font-size:16px; margin:0 0 2px; }
+  body.is-mobile .intro-card .intro-sub { grid-column:1/-1; grid-row:2; font-size:11px; margin:0; }
+  body.is-mobile .intro-card .intro-goal { grid-column:1; grid-row:3; align-self:start;
+                                           font-size:10.5px; line-height:1.5; margin:0; padding:6px 8px; }
+  body.is-mobile .intro-card .intro-note.only-mob { grid-column:2; grid-row:3; align-self:start;
+                                                    font-size:10.5px; line-height:1.45;
+                                                    padding:6px 8px; margin:0; }
+  body.is-mobile .intro-card ul.only-mob { grid-column:1; grid-row:4; align-self:start;
+                                           font-size:11.5px; gap:5px; margin:0; }
+  body.is-mobile #introVoice { grid-column:2; grid-row:4; align-self:start;
+                               min-height:40px; margin:0; padding:6px 8px; font-size:11px; gap:5px; }
   /* 130：手机上这个话筒是开屏里唯一能按到的语音入口（局内的 #mMic 被 z-index 60 的开屏盖住）。
      手指目标按 40px 起算，比文字行高得多；撑满整格宽度，别让人找。 */
   body.is-mobile #introMic { align-self:stretch; justify-content:center; min-height:40px; font-size:12px; }
   body.is-mobile #introMic small { display:none; }
-  body.is-mobile .intro-actions { grid-column:1/-1; align-items:center; justify-content:flex-end; gap:10px; }
+  body.is-mobile .intro-actions { grid-column:1/-1; grid-row:5; align-items:center;
+                                  justify-content:flex-end; gap:10px; margin-top:2px; }
   body.is-mobile .intro-actions .linkbtn { margin-right:auto; }
   .linkbtn { background:none; border:none; padding:4px 2px; font:inherit; font-size:11px;
              color:#9db08c; text-decoration:underline; }
@@ -396,7 +412,12 @@
                              break-inside:avoid; padding:5px 0; }
   /* 小字"旧名仍可…"在横屏里要占掉两倍行高，6 行就是 6 行变 12 行——手机上省掉，规则写在上面那段说明里 */
   body.is-mobile .unit-alias { display:none; }
-  body.is-mobile .unit-row input { padding:5px 8px; font-size:12px; }
+  /* 141：输入框字号 12px → 16px。iOS Safari 对 font-size <16px 的输入框，一聚焦就自动把整页
+     放大（约 1.3 倍），且失焦后**不退回**：横屏画面被裁掉一半，玩家还以为"手机版不见了"。
+     16px 是 Safari 的自动缩放门槛，低于它就是拿整页缩放换一行字。高度用 padding 收回来。 */
+  body.is-mobile .unit-row input { padding:3px 7px; font-size:16px; }
+  /* 起名卡片一起兜底：4 个 16px 输入框在 375 高的机器上会把按钮挤出去，允许它自己滚。 */
+  body.is-mobile .unit-setup-card { overflow:hidden auto; overscroll-behavior:contain; }
   body.is-mobile #unitSetupErr { margin:2px 0 6px; min-height:14px; font-size:11px; }
   body.is-mobile #unitSetup .intro-actions button.action { padding:8px 14px; font-size:12px; }
 
@@ -412,6 +433,13 @@
                          display:grid; place-items:center; animation:rotHint 1.9s ease-in-out infinite; }
   #rotateGate .rot-ico i { display:block; width:24px; height:2px; background:#8d9a72; border-radius:2px; }
   @keyframes rotHint { 0%,35% { transform:rotate(0) } 65%,100% { transform:rotate(90deg) } }
+
+  /* 141：触屏设备把输入框一律抬到 16px。手机被判成"桌面版"（点过「用电脑版布局打开」、
+     或平板接了键鼠）时走的是桌面样式，字号 12px 一样会触发 iOS 自动缩放；
+     桌面用鼠标的场合（pointer:fine）不受影响，还是 12px。 */
+  @media (pointer:coarse) {
+    #cmdInput, .unit-row input { font-size:16px; }
+  }
 </style>
 </head>
 <body class="intro-open">
@@ -608,13 +636,13 @@
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
        87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=139"></script>
+  <script src="worldgen.js?v=140"></script>
   <!-- 主图：汝南（224×168 手绘逐格图 ＋ 两阶段关卡）。**139 起它是默认地图**——
        载入即把世界交给 sim.js，不带任何参数进游戏就是这一张。
        必须排在 sim.js 之前：sim 在载入时就把世界定下来了（`__SIM_WORLD__`）。
        还留着生成器 `?map=gen`（worldgen 程序生成图）：它没有关卡数据、不走两阶段，
        用途是给"换一张随机图"和 node 侧 58 套测试当基准，不是玩家入口。 -->
-  <script src="map_runan.js?v=139"></script>
+  <script src="map_runan.js?v=140"></script>
   <script>
     // 世界来源：默认＝汝南。`?map=gen` 才退回 `WORLDGEN.build(SEED)`。
     //   地图模块缺席（文件没加载成功）时也退回生成器，不让玩家停在报错页。
@@ -622,30 +650,30 @@
       globalThis.__SIM_WORLD__ = globalThis.MAP_RUNAN.world();
     }
   </script>
-  <script src="sim.js?v=139"></script>
+  <script src="sim.js?v=140"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=139"></script>
+  <script src="troop.js?v=140"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=139"></script>
-  <script src="understand.js?v=139"></script>
+  <script src="battle_ctx.js?v=140"></script>
+  <script src="understand.js?v=140"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=139"></script>
-  <script src="speech.js?v=139"></script>
-  <script src="adjutant.js?v=139"></script>
-  <script src="intent.js?v=139"></script>
-  <script src="enemy_commander.js?v=139"></script>
-  <script src="ui.js?v=139"></script>
+  <script src="recorder.js?v=140"></script>
+  <script src="speech.js?v=140"></script>
+  <script src="adjutant.js?v=140"></script>
+  <script src="intent.js?v=140"></script>
+  <script src="enemy_commander.js?v=140"></script>
+  <script src="ui.js?v=140"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=139"></script>
+  <script src="voice.js?v=140"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=139"></script>
-  <script src="main.js?v=139"></script>
+  <script src="mobile.js?v=140"></script>
+  <script src="main.js?v=140"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=139"></script>
+  <script type="module" src="semantic.js?v=140"></script>
 </body>
 </html>

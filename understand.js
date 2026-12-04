@@ -189,6 +189,29 @@
       //   现在剥成"各队"（见 parseCommand 的第一行替换）。
       '三军','各队','众将','全体将士','诸位']
   };
+  // 141：兵种词的归属。UNIT_ALIASES 是按**三支老部队的 id** 写的（INF 就是那支枪兵队），
+  //   汝南图有四支、其中一支名字正好叫「枪兵队」，于是这个词被挂在主将队身上：
+  //   ① 起名屏默认就判「枪兵队 与 主将队 重了」，按钮灰着——不点输入框改个名就进不了局；
+  //   ② 语音说「枪兵队」会打到主将队头上。
+  //   **只让一步**：兵种词里凡是有部队的名字（或旧名）正好等于它，这个词就归那一支；
+  //   其余词照旧按 id 表给（"枪兵""长枪兵"仍指主将队）。不比"同兵种几支"——
+  //   生成图本来就有四支枪兵，按数量判会把"枪兵"从所有队伍身上摘掉，话就没人应了。
+  const TYPE_WORDS = {
+    '枪兵': ['枪兵队', '枪兵', '长枪兵'],
+    '弓兵': ['弓兵队', '弓兵', '弓箭手'],
+    '骑兵': ['骑兵队', '骑兵', '铁骑'],
+  };
+  function typeWordsOf(u) {
+    const words = TYPE_WORDS[u.type] || UNIT_ALIASES[u.id] || [];
+    if (!words.length) return [];
+    // 没有 type＝老注入（部分单测只给 id/name）：按 id 表全给，行为与本轮之前一致。
+    if (!u.type) return words;
+    const all = (REG && REG.units) || [];
+    return words.filter(w => {
+      const owner = all.find(x => x.name === w || (x.aliases || []).indexOf(w) >= 0);
+      return !owner || owner.id === u.id;
+    });
+  }
   const FOE_ALIASES={
     E_INF:['敌枪兵队','敌枪兵','敌方枪兵'],
     E_ARC:['敌弓兵队','敌弓兵','敌方弓兵'],
@@ -264,7 +287,7 @@
     // 121：`aliases` 是玩家改名留下的旧名（c 层在改名时写进去、经 initRegistry 注进来）。
     //   它和 UNIT_ALIASES 是两件事：后者是**兵种**的叫法（枪兵/长枪兵），前者是**这支部队**
     //   曾经叫什么。两样都得能叫得响，否则「改成『一队』之后，『骑兵队』就没人应了」。
-    for(const u of REG.units)t[u.id]=[u.name,...(u.aliases||[]),...(UNIT_ALIASES[u.id]||[])];
+    for(const u of REG.units)t[u.id]=[u.name,...(u.aliases||[]),...typeWordsOf(u)];
     const mine=myCommander();
     if(mine)t[mine.id]=[...(t[mine.id]||[]),...ROLE_SELF_WORDS];
     // 137：编号简称。「枪兵队乙」在嘴里常说成「乙队」，而 `t[u.id]` 里只有全名，
@@ -308,7 +331,7 @@
     }
     for(const u of REG.units){
       if(u.id===id)continue;
-      const words=[u.name,...(u.aliases||[]),...(UNIT_ALIASES[u.id]||[]),
+      const words=[u.name,...(u.aliases||[]),...typeWordsOf(u),
         ...(u.role==='commander'?ROLE_SELF_WORDS:[])];
       if(words.indexOf(raw)>=0)return{ok:false,reason:`「${raw}」已经是${u.name}的叫法`};
     }
