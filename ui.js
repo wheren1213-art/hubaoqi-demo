@@ -638,10 +638,18 @@
         +(siteHot?`（最烈 ${siteHot.name} ${Math.round(siteHot.progress*100)}%）`:'')
       : '—';
     const baseTxt=b=>!b?'—':(b.owner===b.side?'完好':'失守');
+    // 139：有场景时第一行报"这一阶段要干什么"。文案只从 `S.scenario.phases` 取——
+    //   界面上不许另写一份目标，否则改了裁决、面板还在说旧的。
+    const scn=S.scenario, ph=scn&&Array.isArray(scn.phases)?scn.phases:null;
+    const goalTxt=ph&&ph.length
+      ? `任务 阶段${S.phase||1}·${(ph[(S.phase||1)-1]||ph[ph.length-1]).title}：${(ph[(S.phase||1)-1]||ph[ph.length-1]).goal}\n`
+      : '';
+    // 这张图只有我方本营（敌方没有后方），此时不要硬拼一句"敌 —"。
+    const baseLine=eb?`本营 我${baseTxt(wb)} / 敌${baseTxt(eb)}`:`本营 ${baseTxt(wb)}`;
     // 52：敌军 3→5 支，"x/3" 这种写死的分母会显示成 "敌军 5/3"。分母一律问 d 层。
     const t=S.result
       ? `战斗结束：${S.resultWhy||''}。`
-      : `我方 ${blueAlive}/${S.units.length} · 敌军 ${redAlive}/${S.enemies.length} · 主将 ${S.commanderDown('blue')?(S.commander&&S.commander.leader&&S.commander.leader.captured?'被俘':'阵亡'):'在阵'}\n营地 ${siteTxt}\n本营 我${baseTxt(wb)} / 敌${baseTxt(eb)} · 我方均气 ${avgMorale(S.units)}${blueRouted?` · 溃退 ${blueRouted}`:''} · 敌方均气 ${avgMorale(S.enemies)}${redRouted?` · 溃退 ${redRouted}`:''}`;
+      : goalTxt+`我方 ${blueAlive}/${S.units.length} · 敌军 ${redAlive}/${S.enemies.length} · 主将 ${S.commanderDown('blue')?(S.commander&&S.commander.leader&&S.commander.leader.captured?'被俘':'阵亡'):'在阵'}\n营地 ${siteTxt}\n${baseLine} · 我方均气 ${avgMorale(S.units)}${blueRouted?` · 溃退 ${blueRouted}`:''} · 敌方均气 ${avgMorale(S.enemies)}${redRouted?` · 溃退 ${redRouted}`:''}`;
     if(warInfo.textContent!==t)warInfo.textContent=t;
   }
 
@@ -935,13 +943,43 @@
     return riverCache;
   }
   function onWater(wx, wy) {
-    const rp = riverProfile(), TT = S.TILE;
+    const TT = S.TILE;
+    // 网格河（`SIM.gridRiver`）：按格查，不按带子。带子口径在网状的河上会把陆地算成水。
+    if (S.gridRiver) {
+      const x = Math.floor(wx / TT), y = Math.floor(wy / TT);
+      if (x < 0 || y < 0 || x >= S.COLS || y >= S.ROWS) return false;
+      return (S.tileBase ? S.tileBase(x, y) : S.terrain[y][x]) === 'river';
+    }
+    const rp = riverProfile();
     const y = Math.floor(wy / TT);
     if (y < rp.first || y > rp.last) return false;
     const r = rp.rows[y];
     return !!r && Math.abs(wx - r.c) < r.w * .46;
   }
+  // 网格河：把每一格水拼成一条路径，再用**模糊**化开直角。
+  //   为什么不用描边：这张图没有"一条中心线"（Y 形河网 + 逐格变宽），描边画不出来；
+  //   为什么不用"低分辨率掩膜放大"：那要再开两张 1500×1100 的画布，而这一步只是烘图时跑一次，
+  //   直接对路径做三次模糊（岸 / 水 / 浅光）更省内存，边也更软。
+  function paintRiverCells(g) {
+    const C = S.COLS, R = S.ROWS, TT = S.TILE;
+    const p = new Path2D();
+    let any = false;
+    for (let y = 0; y < R; y++) for (let x = 0; x < C; x++) {
+      if (S.tileBase(x, y) === 'river') { p.rect(x * TT, y * TT, TT, TT); any = true; }
+    }
+    if (!any) return;
+    g.save();
+    const blur = (v) => { try { g.filter = 'blur(' + v + 'px)'; } catch (_) { g.filter = 'none'; } };
+    // 模糊半径必须**接近半格**（28px/2）：半径小了 28px 的直角还在，就是 90 轮那种"方块河"；
+    //   半径大了窄河（本图最窄 3 格）会被糊成一条淡带。三遍半径递减＝岸宽、水实、浅光。
+    blur(15); g.fillStyle = '#3f5f6a'; g.fill(p);           // 岸：垫宽一圈、压暗
+    blur(10); g.fillStyle = '#4a7d8f'; g.fill(p);           // 水：本色
+    blur(6); g.globalAlpha = .40; g.fillStyle = '#538894'; g.fill(p);   // 浅光
+    g.globalAlpha = 1; g.filter = 'none';
+    g.restore();
+  }
   function paintRiver(g) {
+    if (S.gridRiver) return paintRiverCells(g);
     const rp = riverProfile(), TT = S.TILE;
     if (rp.first < 0) return;
     g.lineCap = 'round';
@@ -1133,15 +1171,32 @@
       }
       const horiz = (xb - xa) >= (yb - ya);      // 桥面沿东西（本项目河是纵向的，这是常态）
       const cwx = (xa + xb + 1) / 2 * TT, cwy = (ya + yb + 1) / 2 * TT;
-      if (!horiz) {                               // 竖向桥：worldgen 不会生成，留着兜底（照旧整格铺）
-        for (let y = ya; y <= yb; y++) for (let x = xa; x <= xb; x++) {
-          g.fillStyle = '#8d744c'; g.fillRect(x * TT, y * TT, TT, TT);
+      if (!horiz) {
+        // 竖向桥（桥面沿南北，跨东西向的水）。本图四座桥里三座是这种，worldgen 从不生成，
+        //   原来这里"整格铺木色"——铺出来是一块 3×6 格的方形木砖，横看竖看都是方块。
+        //   改成沿南北铺一条木板道：板宽取桥格宽减边、板缝 8px 一档、两端各垫一块石座。
+        const th = Math.min(34, (xb - xa + 1) * TT - 8);
+        const cxw = (xa + xb + 1) / 2 * TT;
+        const y0 = ya * TT - 4, y1 = (yb + 1) * TT + 4;
+        for (let q = y0; q < y1; q += 8) {
+          const h = Math.min(8, y1 - q);
+          const t1 = jit(q * 17 + 3), t2 = jit(q * 31 + 9);
+          g.fillStyle = '#8d744c';
+          g.fillRect(cxw - th / 2 + t1, q, th + (t2 - t1), h);
+          g.fillStyle = 'rgba(96,76,50,.5)';                  // 板缝：横着的一条暗线
+          g.fillRect(cxw - th / 2 + t1, q, th + (t2 - t1), 1.5);
+          g.fillStyle = 'rgba(190,168,124,.20)';              // 顶面高光
+          g.fillRect(cxw - th / 2 + t1 + 4, q, 2, h);
         }
+        g.fillStyle = '#7c6a52';                              // 石座：两端收口
+        g.fillRect(cxw - th / 2 - 3, y0 - 6, th + 6, 7);
+        g.fillRect(cxw - th / 2 - 3, y1 - 1, th + 6, 7);
         continue;
       }
       const th = Math.min(24, (yb - ya + 1) * TT - 6);        // 桥面厚度：不跟格数线性涨
       const half = th / 2;
-      const r = rp.rows[Math.max(0, Math.min(R - 1, Math.round(cwy / TT - .5)))];
+      // 横向桥的"只铺有水那段"要读河的中心线；网格河的图没有中心线，直接按桥格自己两端收。
+      const r = S.gridRiver ? null : rp.rows[Math.max(0, Math.min(R - 1, Math.round(cwy / TT - .5)))];
       const L = r ? r.c - r.w / 2 - 6 : xa * TT + 2;         // 只在有水的那一段，两端各多 6px
       const Rt = r ? r.c + r.w / 2 + 6 : (xb + 1) * TT - 2;
       // 板面：每 6px 一带，上下边各自抖一点 → 边缘是木头的，不是直尺的
@@ -1886,6 +1941,18 @@
     for(const b of S.bases){
       mctx.fillStyle=b.owner==='blue'?'#7fb2dc':'#d68d7c';
       mctx.fillRect(b.x1*cw,b.y1*ch,(b.x2-b.x1+1)*cw,(b.y2-b.y1+1)*ch);
+    }
+    // 关卡：敌军**刷出瞬间**的位置（地图给的一次性快照，不跟人走）。
+    //   这里刻意不过迷雾：援军从哪个方向来，是这一关要告诉玩家的信息；
+    //   用空心方框区分"已知会出现的位置"与"此刻看见的部队"（后者是实心小点，见下）。
+    if(S.scenarioMarks){
+      for(const m of S.scenarioMarks()){
+        mctx.strokeStyle='#e08a7a';mctx.lineWidth=1.5;
+        mctx.strokeRect(m.x*cw-3,m.y*ch-3,6,6);
+        mctx.fillStyle='rgba(224,138,122,.85)';
+        mctx.fillRect(m.x*cw-1,m.y*ch-1,2,2);
+      }
+      mctx.lineWidth=1;
     }
     const fs=S.enemyFogState();
     for(const u of S.allUnits){

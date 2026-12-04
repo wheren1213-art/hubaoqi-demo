@@ -402,10 +402,17 @@
   // `perSide` 必须跟着 ARMY 表走：出生点由生成器按 perSide 生成，写死 5 而编成 8 支时，
   //   `spawns.blue[5..7]` 是 undefined，`base(undefined.x, ...)` 会当场抛。
   // `enemyIds` 同理：c′ 拿 `e.patrol` 当"归我管"的判据，没发到路线的部队不进军团、不动。
-  const WORLD = globalThis.WORLDGEN ? globalThis.WORLDGEN.build(SEED, {
+  const WORLD = globalThis.__SIM_WORLD__ || (globalThis.WORLDGEN ? globalThis.WORLDGEN.build(SEED, {
     cols: COLS, rows: ROWS, perSide: ARMY.length, enemyIds: ARMY.map(a => 'E_' + a.id),
-  }) : null;
+  }) : null);
   if (!WORLD) throw new Error('worldgen.js 没有加载：河/桥/营地/本营/地标全部由它生成，不能缺');
+  // 关卡（地图自带）：有它的时候，编成、敌军、胜负都由关卡数据说话。
+  //   `__SIM_WORLD__` 是装配层的注入口（固定地图／单测用）；不注入时 WORLD 来自生成器，
+  //   生成器不带 scenario，整条关卡分支不生效，行为与之前一字不差。
+  const SCN = WORLD.scenario || null;
+  // 河是一张**网**（不是"一条南北带"）时，渲染与"这一点是不是水"都得按格查，不能按逐行带子算。
+  //   见 ui.js 的 paintRiver / onWater：默认图仍走原来的中心线打法，行为不变。
+  const GRID_RIVER = WORLD.riverDraw === 'cells';
   // 灌进**已经建好的** terrain 数组，而不是 `const terrain = WORLD.terrain`：
   //   terrain 是 const 引用，很多闭包按引用捕获它（视线、寻路、渲染都直接读 terrain[y][x]），
   //   换引用会让先捕获的地方继续指着旧数组——典型症状是"逻辑按新图走、画面还是旧图"。
@@ -1191,8 +1198,22 @@
   //   所以"双方相等"不是靠人守，是**结构上不可能不相等**。
   // 站位（56 起由生成器给）：本营朝河那一侧一字排开（y 间距 4 格），
   //   开局看得清、点得中，不用先拖半天队形；生成器保证这一带是平地（保护区）。
+  // 关卡编成（地图自带）：按兵种从 ARMY_ALL 取数值，只换 id、名字与顺序。
+  //   为什么不再按 `perSide` 裁：关卡数据是"这一关有几支、叫什么、什么兵种"的**唯一事实源**，
+  //   再让 sim 自己裁一遍就成了两处说法（顺序与名字都会对不上，而命令层认名字）。
+  const ARMY_SCN = (SCN && Array.isArray(SCN.army) && SCN.army.length)
+    ? SCN.army.map(a => {
+        const t = ARMY_ALL.find(x => x.type === a.type) || ARMY_ALL[0];
+        return {
+          id: a.id, name: a.name, type: a.type, speed: t.speed, 上限键: t.上限键,
+          range: t.range, damage: t.damage, cooldown: t.cooldown,
+          role: a.id === 'INF' ? 'commander' : null, person: null,
+        };
+      })
+    : null;
+  const ARMY_USE = ARMY_SCN || ARMY;
   const SB = WORLD.spawns.blue, SR = WORLD.spawns.red;
-  const units = ARMY.map((a, i) => base(SB[i].x, SB[i].y, {
+  const units = ARMY_USE.map((a, i) => base(SB[i].x, SB[i].y, {
     id:a.id, name:a.name, type:a.type, team:'blue', color:BLUE_INK[i % BLUE_INK.length],
     speed:a.speed, hp:兵力上限(a.上限键, null), maxHp:兵力上限(a.上限键, null), morale:开局士气(),
     上限键:a.上限键,
@@ -1204,7 +1225,34 @@
   }));
   // 敌方由**同一张 ARMY 表**生成（id 加 `E_` 前缀、名字加"敌"），所以"双方同构"只有一份编成可改。
   // `E_INF` 仍是 enemies[0]：敌主将挂在它身上（见下方 leader 赋值）。
-  const enemies = ARMY.map((a, i) => base(SR[i].x, SR[i].y, {
+  // **关卡模式下一支都不在场上**：第一阶段地图上不放敌军，五支在阶段 1 达成那一刻才刷（见 spawnWave）。
+  //
+  // 做法是**开局就把这五支建好、兵力为 0**，而不是到时候再 new：
+  //   `allUnits` 是开局拼好的数组，往 `enemies` 里 push 不会进 `allUnits`——新刷的兵在寻路、占位、
+  //   视野、伤害里全是隐形的。那种 bug 只在真机上"敌人站着不还手"时才暴露，单测很难抓到。
+  //   兵力 0 的部队在所有判据里就等于"不在场"（cellState / countIn / 目标筛选一律看 hp>0）。
+  const WAVE = (SCN && SCN.wave && Array.isArray(SCN.wave.groups))
+    ? SCN.wave.groups.reduce((acc, g) => acc.concat(g.at.map(p => ({ x: p.x, y: p.y, group: g.key, camp: g.camp }))), [])
+    : [];
+  const enemies = ARMY_SCN
+    ? WAVE.map((p, i) => {
+        const t = ARMY_ALL.find(a => a.type === SCN.wave.type) || ARMY_ALL[0];
+        const u = base(p.x, p.y, {
+          id: 'E' + (i + 1), name: '敌军' + '甲乙丙丁戊'[i] + '队', type: SCN.wave.type, team: 'red',
+          color: RED_INK[i % RED_INK.length], speed: t.speed,
+          // morale 必须显式给：base() 的默认值里没有它，漏了就是 undefined，
+          //   士气结算一旦做加减就成了 NaN（第一版实测：刷出 7 秒后这支部队 hp 变 NaN）。
+          hp: 0, maxHp: 兵力上限(t.上限键, null) * (SCN.wave.hpScale || 1),
+          morale: 开局士气(),
+          上限键: t.上限键, facing: 6, range: t.range, damage: t.damage, cooldown: t.cooldown,
+          state: '待发', role: null, person: null,
+        });
+        u.spawnAt = { x: p.x, y: p.y };
+        // `auto` 是 c′ 自主档的开关与记忆。camp 在刷出时定死（"先压向最近的营地"是开局那一刻的最近）。
+        u.auto = { camp: p.camp, group: p.group, reached: false, hunting: false };
+        return u;
+      })
+    : ARMY.map((a, i) => base(SR[i].x, SR[i].y, {
     id:'E_' + a.id, name:'敌' + a.name, type:a.type, team:'red', color:RED_INK[i % RED_INK.length],
     speed:a.speed, hp:兵力上限(a.上限键, null), maxHp:兵力上限(a.上限键, null), morale:开局士气(),
     上限键:a.上限键,
@@ -1238,15 +1286,20 @@
   // 敌军也有主将（㊺）：主将战败＝本局结束，两边对称。
   //   挂在主将队（`enemies[0]`）上——它因此**不再巡逻**，改坐镇本营（c′ 的"将不离营"，见 enemy_commander.js）。
   //   不这么做的话，胜负就被"谁先撞见谁"决定，玩家会觉得赢得莫名其妙、输得也莫名其妙。
-  enemies[0].leader={kind:'commander',name:ARMY_ALL[0].person?'敌'+ARMY_ALL[0].person:'敌主将',alive:true};
+  //   关卡模式的敌军没有主将队（上司定），这里就没有可挂的部队——胜负交给关卡裁决。
+  if (enemies[0] && !SCN) enemies[0].leader={kind:'commander',name:ARMY_ALL[0].person?'敌'+ARMY_ALL[0].person:'敌主将',alive:true};
   // 2026-11-12 拍板：上面两份「差额兵力」不再写在上限表里，改由将领加成通道给。
   //   开局按带将后的上限满编（此时未损失，不涉及回血）；**不走 重算上限()**，
   //   那条路径是给中途挂将用的，语义不同，别混用。蓝红同一行代码，敌我对称。
   for(const 将队 of [units[0], enemies[0]]){
+    // 关卡模式的敌军开局兵力为 0（不在场），这里不能给它补满——补了它就等于开局站在场上。
+    if(!将队 || 将队.hp<=0)continue;
     将队.maxHp = 兵力上限(将队.上限键, 将队.leader);
     将队.hp = 将队.maxHp;
   }
-  const rivalCommander=enemies[0];
+  // 关卡模式下没有敌主将（五支都不带将），`commanderOf('red')` 必须是 null，
+  //   否则 `commanderDown('red')` 会拿一支没有 leader 的普通部队去判，语义会拧成"敌方主将已阵亡"。
+  const rivalCommander = (enemies[0] && enemies[0].leader) ? enemies[0] : null;
   let rallySeq=0;                // 集结批次号，用来判断"是否到齐"
   let syncSeq=0;                 // 编组序号：同组的部队按最慢者配速，避免添油
   // ── 目标点状态（㊺ / 54 改为五处营地）────────────────────────────
@@ -1255,6 +1308,41 @@
   //   那会让五处营地共用一个进度条：任一处被占，五处一起变色。
   const siteState = SITES.map(s => ({ ...s, control: 0, takenAt: null }));
   let result=null, resultWhy=null;
+  // ── 关卡进度（地图自带 scenario 时才有意义）─────────────────────────────
+  //   `phase` 是**唯一**的阶段号，不另存"是否已刷兵"这类派生量。
+  let phase = 1;
+  // 阶段 1 达成那一刻把五支敌军放上场：补满兵力、挪到落点、清掉旧路径。
+  //   兵力上限在开局就按 hpScale 算好（见 enemies 构造），这里只负责"让它们出现在场上"。
+  function spawnWave(){
+    let n = 0;
+    for(const e of enemies){
+      if(e.hp>0) continue;
+      const p = e.spawnAt || { x:e.x, y:e.y };
+      teleport(e, p.x, p.y);
+      e.hp = e.maxHp;
+      e.path = []; e.targetId = null; e.state = '推进';
+      if(e.auto) e.auto.reached = false;
+      n++;
+    }
+    if(n) logEvent(`敌军援兵 ${n} 支从三个方向压上。`);
+  }
+  // 关卡裁决的输入：只给事实，不给策略。双方存活数按"兵力>0"算——
+  //   溃退不算被歼（士气回来还会再上），这与"全歼"的口径一致。
+  function scenarioState(){
+    return {
+      phase,
+      camps: siteState.map(s => ({ id:s.id, control:s.control })),
+      blueAlive: units.filter(u => u.hp > 0).length, blueTotal: units.length,
+      redAlive: enemies.filter(u => u.hp > 0).length, redTotal: enemies.length,
+    };
+  }
+  // 关卡模式下判定"某一方是否已全灭"独立于主将——地图的敌军没有主将队。
+  function teamWiped(list){ return !list.some(u => u.hp > 0); }
+  function scenarioMarks(){
+    if(!SCN || !Array.isArray(SCN.marks)) return [];
+    if(phase < 2) return [];
+    return SCN.marks;
+  }
   // 本营状态与地图数据（BASES）分开：地图数据是常量，这里存"此刻归谁、被推到几成"
   const baseState=BASES.map(b=>({...b, owner:b.side, progress:0, takenAt:null}));
   let simTime=0;                 // 模拟时钟（秒），用来标注"最后目击"过去了多久
@@ -4003,12 +4091,22 @@
 
       // 5) 目标点：中央据点（宿营恢复）＋ 双方本营（失守重挫士气）
       if(updateSites(dt))changed=true;
-      // 5.9) 胜负：**只看主将**（㊺）。占点不再获胜，部队打光也不再单独判负——
-      //   部队打光必然带走主将，所以那两种情况被这一条包含，不需要并列写，
-      //   写并列反而会留下"占点占满了同时主将还在"这种自相矛盾的分支。
+      // 5.9) 胜负：**地图自带的胜利条件优先**（2026-12-04 上司定）。
+      //   有 scenario 就完全不看"主将阵亡"那条一般规则——本图阶段 1 没有敌军、阶段 2 的敌军
+      //   没有主将队，一般规则一进关就会判我方胜。一般规则保留给没有场景的地图，行为不变。
       if(!result){
-        if(commanderDown('blue')){result='LOSE';resultWhy=commanderCaptured('blue')?'我方主将被俘':'我方主将阵亡';}
-        else if(commanderDown('red')){result='WIN';resultWhy=commanderCaptured('red')?'敌方主将被俘':'敌方主将阵亡';}
+        if(SCN && typeof SCN.judge==='function'){
+          const j = SCN.judge(scenarioState());
+          if(j.event==='WAVE' && phase===1){
+            phase=2; spawnWave();
+            if(j.why)logEvent(`${j.why}。`);
+          }
+          if(j.result){result=j.result;resultWhy=j.why;}
+        } else if(commanderDown('blue')){
+          result='LOSE';resultWhy=commanderCaptured('blue')?'我方主将被俘':'我方主将阵亡';
+        } else if(commanderDown('red')){
+          result='WIN';resultWhy=commanderCaptured('red')?'敌方主将被俘':'敌方主将阵亡';
+        }
         if(result)logEvent(`战斗结束：${resultWhy}。`);
       }
     }
@@ -4129,6 +4227,11 @@
   function clampInt(v, a, b) { const n = Math.round(v); return n < a ? a : n > b ? b : n; }
   // 某点在哪一岸。**这是 57 之后"河左右"的唯一判据**，c′、迷雾、禁区全走它。
   function bankOfPoint(x, y) {
+    // 单岸地图（`WORLD.bank === 'one'`）：这张图的水是 Y 形河网，不分"两岸"。
+    //   按逐行最左/最右的水去分，两条水臂中间的陆地会被判成"河里"，自家营地对面的地也成"对岸"。
+    //   全部返回 'west'，于是「别过河」的禁区恒为空（这张图上它本来就没有意义），
+    //   c′ 的"目标在不在我这岸"恒为真（不再绕道集结），其余读岸别的地方行为不变。
+    if (WORLD.bank === 'one') return 'west';
     const runs = readRuns();
     const r = runs[clampInt(y, 0, ROWS - 1)];
     if (!r) return 'west';                     // 这一行没有水（不该发生）：按"全在陆地"处理
@@ -4141,6 +4244,16 @@
   //   现在改成认**桥这块地形本身**：一块连通的 bridge = 一条通道，两端各找第一块非桥格当桥头。
   function readCrossings() {
     if (_crossings) return _crossings;
+    // 地图自带通道表就走它。为什么必须留这个口：下面这段通用算法**只沿行向找桥头**
+    //   （west/east），而纵向桥（桥面沿南北铺、跨的是东西向的河）两端在南北，
+    //   按行找会落在桥面自己的侧边上。本图四座桥里有两座是纵向的。
+    if (Array.isArray(WORLD.crossings) && WORLD.crossings.length) {
+      _crossings = WORLD.crossings.map(c => ({
+        y1: c.y1, y2: c.y2, cy: c.cy, x1: c.x1, x2: c.x2,
+        west: { x: c.west.x, y: c.west.y }, east: { x: c.east.x, y: c.east.y },
+      }));
+      return _crossings;
+    }
     const seen = new Set(), out = [];
     for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
       if (tileBase(x,y) !== 'bridge' || seen.has(y * COLS + x)) continue;
@@ -4186,7 +4299,12 @@
   //   为什么按本营：换图后蓝方也可能在东岸，"红方=东岸"是 54 之前的隐含假设。
   function homeSideOf(team) {
     const b = baseOf(team);
-    if (!b) return team === 'blue' ? 'west' : 'east';   // d 层没给本营（单测 mock）：退化成阵营默认
+    // 没有本营的两种情况，退化的方向不一样：
+    //   · 单岸地图（bank:'one'，本图就是）根本没有"对岸"，两队都在 'west'。
+    //     这里若按阵营默认给 red 返回 'east'，forbidFarSide('red') 的 test 会变成
+    //     "bankOfPoint !== 'east'"，而这张图 bankOfPoint 恒为 'west' → 五支敌军一格都动不了。
+    //   · 默认地图（生成世界）保留阵营默认，那是换图前的既定行为。
+    if (!b) return (WORLD.bank === 'one' || team === 'blue') ? 'west' : 'east';
     const s = bankOfPoint((b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2);
     return s === 'river' ? (team === 'blue' ? 'west' : 'east') : s;
   }
@@ -4462,6 +4580,12 @@
     baseOf,commanderOf,commanderDown,inRect,
     get result(){return result},
     get resultWhy(){return resultWhy},
+    // 关卡：阶段号、裁决输入、小地图静态标记（不跟人走，见 map_runan 的 marks()）。
+    get phase(){return phase},
+    // 渲染口径：河到底按"每行一条带子"画，还是按格画（网状的河只能按格）。
+    get gridRiver(){return GRID_RIVER},
+    get scenario(){return SCN},
+    scenarioState,scenarioMarks,
     get simTime(){return simTime},
     // 查询
     key,inside,tileCost,occupied,findPath,targetById,distance,tileOf,sightFor,canSee,alertWord,

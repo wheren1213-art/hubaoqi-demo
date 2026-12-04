@@ -295,9 +295,65 @@
     return false;
   }
 
+  // ── 自主档（地图关卡用）：五支各自为战 ─────────────────────────────────
+  // 2026-12-04 上司定的行为，按顺序三档：
+  //   ① 看见我方部队 → 压上去打（射程内站住打，射程外走近再打）
+  //   ② 没看见 → 先压向**刷出时最近的那座营地**
+  //   ③ 到了营地还看不见 → 全图找我方部队（朝最近的一支走）
+  // 与军团档的区别：不集结、不等齐、不守区、不撤。它不读 L（军团），
+  //   也**不能**走 advancePhase——那条路的第一步就是"所有人到集结点"，
+  //   而这五支恰恰不该先集合。
+  // 触发条件是部队上的 `auto` 字段（地图的 wave 给每支挂一份），
+  //   没有这个字段的敌军仍然走军团档，军团档一行没改。
+  function tickAutonomous(dt) {
+    if (!S || !S.enemies) return;
+    for (const e of S.enemies) {
+      const A = e.auto;
+      if (!A || e.hp <= 0 || e.isRouted) continue;
+      A.t = (A.t || 0) - dt;
+      if (A.t > 0) continue;
+      A.t = 0.5;                       // 与军团档同一拍（0.55 量级）：别每帧重算路径
+      // ① 看得见就打。canSee 已含朝向与遮挡，这里不自己算距离。
+      let target = null, bd = Infinity;
+      for (const u of S.units) {
+        if (u.hp <= 0) continue;
+        if (!S.canSee(e, u)) continue;
+        const d = S.distance(e, u);
+        if (d < bd) { bd = d; target = u; }
+      }
+      if (target) {
+        A.hunting = true;
+        if (bd > e.range + 0.5) S.advanceTo(null, e, { x: target.x, y: target.y });
+        e.targetId = target.id;
+        e.stance = 'FORMED';
+        continue;
+      }
+      // ② 先去营地。camp 在刷出时定死，不随当前距离改——"先压向最近的营地"是那一刻的决定。
+      if (!A.reached) {
+        const list = S.sites || [];
+        const c = list.find(s => s.id === A.camp) || list[0];
+        if (!c) { A.reached = true; }
+        else {
+          const cx = Math.round((c.x1 + c.x2) / 2), cy = Math.round((c.y1 + c.y2) / 2);
+          if (S.distance(e, { x: cx, y: cy }) <= 2) A.reached = true;
+          else { S.advanceTo(null, e, { x: cx, y: cy }); continue; }
+        }
+      }
+      // ③ 全图找：按当前位置取最近的一支，不要求看得见。找不到就原地待着（本图不存在这种情况）。
+      let foe = null, fd = Infinity;
+      for (const u of S.units) {
+        if (u.hp <= 0) continue;
+        const d = S.distance(e, u);
+        if (d < fd) { fd = d; foe = u; }
+      }
+      if (foe) { A.hunting = true; S.advanceTo(null, e, { x: foe.x, y: foe.y }); }
+    }
+  }
+
   // ── 决策与下发（每 0.55 秒一次，与旧 enemyThink 节拍一致） ──
   function tick(dt) {
     if (!S || S.result) return;
+    tickAutonomous(dt);
     for (const L of legions) {
       // 逐帧部分：巡逻等待计时衰减 + 目视/有预期时的转向反应（与旧 enemyThink 逐帧段等价）
       for (const e of L.troops) {

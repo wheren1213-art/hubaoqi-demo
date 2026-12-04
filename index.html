@@ -92,6 +92,13 @@
     .intro-note { margin:0 0 14px; padding:10px 12px; border-left:2px solid #c9a94e; background:#2a2b24;
                   font-size:12px; line-height:1.65; color:#c3c8b6; }
     .intro-note b { color:#e8cf85; }
+    /* 本局任务：默认图（汝南）才有，内容由 main.js 从 SIM.scenario.phases 填。
+       放在开场第一屏，是因为"进游戏先告诉我要干什么"——目标写在帮助面板里等于没写。 */
+    .intro-goal { margin:0 0 16px; padding:10px 12px; border-left:2px solid #b8823e;
+                  background:#262420; font-size:12px; line-height:1.7; color:#d8cfb8; }
+    .intro-goal b { color:#f0d9a4; }
+    .intro-goal .ph { color:#9d9484; }
+    body.is-mobile .intro-card .intro-goal { grid-column:1/-1; font-size:11px; margin-bottom:9px; }
     /* 130：开屏自检区自己带话筒。以前这块只有一句"按住右下 🎤 试一句"——
        而 #mMic 是 z-index 15 的浮层，开屏卡片是 z-index 60 盖在它上面，
        手指根本按不到那个话筒，于是"按住说"这句话在开屏里等于没有入口。 */
@@ -415,6 +422,7 @@
     <div class="intro-card">
       <h2>冷兵器战术指挥 · 试玩</h2>
       <p class="intro-sub">你是主将。全军听你的话，但得先让他们听懂你说什么。</p>
+      <p class="intro-goal" id="introGoal" hidden></p>
       <ul class="intro-list only-desk">
         <li><b>点地图</b>＝主将过去；<b>点敌军</b>＝打它</li>
         <li><b>打字下令</b>，如「枪兵队和骑兵队去北桥」「全军戒备」「报告」</li>
@@ -524,11 +532,11 @@
         <span><i class="swatch" style="background:#3a443c"></i>迷雾＝未探索/薄雾（友军小视野，敌军只显残影）</span>
         <span style="opacity:.75"><b>主视图就是主将的视野</b>：一屏 20×15 格，跟着主将走，不能缩放／平移；全貌只在右下小地图上</span>
         <span style="opacity:.75"><b>短令只喊给画面里的部队</b>：「放箭」「冲锋」「往前走」「驻守」「撤退」「戒备」不点名时只对画面内生效（63 起覆盖全部口令）；画面外的部队要点名（「弓兵队放箭」）。「放箭」不用报目标——打射程内最近的那支</span>
-        <span><i class="swatch" style="background:#e8d99a"></i>营地 ×3~6（<b>每局随机生成</b>，两岸数量差 ≤1）：控住后营内缓慢回血回气（<b>不再是胜利条件</b>）</span>
-        <span><i class="swatch" style="background:#7fb2dc"></i>本营：营内同样回血；被对方占领 → 该方全军士气重挫并持续低迷</span>
-        <span><i class="swatch" style="background:#d68d7c"></i>胜负只看主将：任一方主将阵亡即结束（敌方主将＝本营赤旗那支）</span>
+        <span><i class="swatch" style="background:#e8d99a"></i>营地 ×3（北营／西营／东北营）：控住后营内缓慢回血回气；<b>本图阶段 1 的胜利目标就是三营同时占满</b>（人一撤控制度就回落）</span>
+        <span><i class="swatch" style="background:#7fb2dc"></i>本营（只有我方，图在左下）：营内同样回血；被对方占领 → 全军士气重挫并持续低迷</span>
+        <span><i class="swatch" style="background:#d68d7c"></i>胜负：<b>地图自带条件优先</b>——本图＝三营→全歼五支援军且我方无部队阵亡；没有关卡数据的地图才按一般条件（任一方主将阵亡／被捉即结束）</span>
         <span style="opacity:.75">选中部队后脚下的虚线＝视野环：缺口就是山脊或树冠挡住的方向</span>
-        <span style="opacity:.75">地图（地形/河道/桥数/营地/本营）每局按种子随机生成：点右侧<b>「再来一局」换一张图</b>（按住 Shift 点＝同一张图重开）；<code>?seed=数字</code> 可固定同一张图</span>
+        <span style="opacity:.75">本图是固定的（汝南，224×168 逐格手绘，不随种子变）：点右侧<b>「再来一局」就是这一张重开</b>；要看程序生成的随机图用 <code>?map=gen</code>（那张没有关卡，按一般胜负条件判）＋<code>&amp;seed=数字</code> 固定</span>
       </div>
       <div class="cmdlog" id="cmdLogBox">
         <div class="cmdlog-head">
@@ -568,7 +576,7 @@
         <button class="action" id="commanderButton">设为将旗</button>
         <button class="action stop" id="stopButton">停止</button>
         <button class="action" id="absorbButton" title="主将收编周围友军兵力（快捷键 G）：脱离接触、附近无敌军时可用，只抽不走、友军至少留 25%">整队</button>
-        <button class="action" id="restartBtn" title="重开一局并换一张新图；按住 Shift 点＝同一张图重开（复现刚才那局）">再来一局</button>
+        <button class="action" id="restartBtn" title="重开一局：本图固定，重开就是同一张图从头打；按住 Shift 点＝带上当前种子（?map=gen 的随机图才用得上）">再来一局</button>
         <button class="action" id="unitNamesBtn" title="改部队名字（旧名字仍认）。改完立刻生效，不用刷新">部队名</button>
       </div>
       <div class="status">
@@ -600,31 +608,44 @@
   <!-- ?v= 是缓存后缀，**每一轮发版必须全体等于 main.js 的 BUILD 号**（不是"哪个文件改了就升哪个"）。
        87–95 九轮漏升，线上 A 一度仍是 main.js?v=122，回访玩家会吃到旧 JS——所以由 docver_test [2] 把守。
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
-  <script src="worldgen.js?v=138"></script>
-  <script src="sim.js?v=138"></script>
+  <script src="worldgen.js?v=139"></script>
+  <!-- 主图：汝南（224×168 手绘逐格图 ＋ 两阶段关卡）。**139 起它是默认地图**——
+       载入即把世界交给 sim.js，不带任何参数进游戏就是这一张。
+       必须排在 sim.js 之前：sim 在载入时就把世界定下来了（`__SIM_WORLD__`）。
+       还留着生成器 `?map=gen`（worldgen 程序生成图）：它没有关卡数据、不走两阶段，
+       用途是给"换一张随机图"和 node 侧 58 套测试当基准，不是玩家入口。 -->
+  <script src="map_runan.js?v=139"></script>
+  <script>
+    // 世界来源：默认＝汝南。`?map=gen` 才退回 `WORLDGEN.build(SEED)`。
+    //   地图模块缺席（文件没加载成功）时也退回生成器，不让玩家停在报错页。
+    if (!/[?&]map=gen\b/.test(location.search) && globalThis.MAP_RUNAN) {
+      globalThis.__SIM_WORLD__ = globalThis.MAP_RUNAN.world();
+    }
+  </script>
+  <script src="sim.js?v=139"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=138"></script>
+  <script src="troop.js?v=139"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=138"></script>
-  <script src="understand.js?v=138"></script>
+  <script src="battle_ctx.js?v=139"></script>
+  <script src="understand.js?v=139"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=138"></script>
-  <script src="speech.js?v=138"></script>
-  <script src="adjutant.js?v=138"></script>
-  <script src="intent.js?v=138"></script>
-  <script src="enemy_commander.js?v=138"></script>
-  <script src="ui.js?v=138"></script>
+  <script src="recorder.js?v=139"></script>
+  <script src="speech.js?v=139"></script>
+  <script src="adjutant.js?v=139"></script>
+  <script src="intent.js?v=139"></script>
+  <script src="enemy_commander.js?v=139"></script>
+  <script src="ui.js?v=139"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=138"></script>
+  <script src="voice.js?v=139"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=138"></script>
-  <script src="main.js?v=138"></script>
+  <script src="mobile.js?v=139"></script>
+  <script src="main.js?v=139"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=138"></script>
+  <script type="module" src="semantic.js?v=139"></script>
 </body>
 </html>

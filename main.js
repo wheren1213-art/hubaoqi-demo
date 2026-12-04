@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-04 138';
+  const BUILD = '2026-12-04 139';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -589,7 +589,26 @@
       },
     };
   }
+  // ── 本局任务（139）───────────────────────────────────────────────
+  // 默认图带关卡数据，开场第一屏就要把"这一局要干什么"写出来：目标只从
+  //   `SIM.scenario.phases` 取，界面里不另抄一份文案（抄一份就会和裁决分叉）。
+  // 没有关卡数据（`?map=gen` 的程序生成图）时这块保持 hidden，页面上的说明文字
+  //   本来也只在有场景时才提"三营→援军"。
+  function wireIntroGoal() {
+    const el = document.getElementById('introGoal');
+    if (!el) return;
+    let scn = null;
+    try { scn = SIM.scenario || null; } catch (_) { return; }
+    const phases = scn && Array.isArray(scn.phases) ? scn.phases : null;
+    if (!phases || !phases.length) return;
+    const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    el.innerHTML = `<b>本局任务 · ${esc(scn.name || '')}</b><br>` + phases.map((p, i) =>
+      `<span class="ph">第 ${i + 1} 步</span> ${esc(p.title)}：${esc(p.goal)}`).join('<br>');
+    el.hidden = false;
+  }
+
   const INTRO = wireIntro();
+  try { wireIntroGoal(); } catch (_) {}
   // 130：开屏从"一段说明"变成"进局的闸门"（模型没就绪不放行），它是不是还开着、
   //   现在卡在哪一步，外面必须看得到——否则测试只能靠 style.display 猜。
   //   和 PTT 一样是装配层故意露出来的一个口子，不给业务代码用。
