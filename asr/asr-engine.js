@@ -119,7 +119,14 @@
           createFile('/models', f, bytes, true, true, true);
         }
 
-        // ③ 建流式识别器（全中文小模型，贪婪解码）
+        // ③ 建流式识别器（全中文小模型）
+        //    135（2026-12-04）：解码从 greedy_search 换成 modified_beam_search。
+        //    实测依据（10 句指令、同一 wasm、同一模型、原生对照）：greedy 整句全对 6/10、字错率 9.4%、
+        //    平均 85ms；beam 8/10、4.7%、110ms。greedy 会**吞末尾字**——「全军去北桥」出来是「全军去北」，
+        //    「枪兵队驻守东边桥头」出来是「冰队…」，beam 两处都回来了。多 25ms 换一个字错率减半，值。
+        //    别再改回 greedy：这不是"精度换速度"，是"末字丢失"，属于错。
+        //    也别指望换大模型修——旧 161MB 大模型在 wasm 里能出「桥」，14M 在原生也能出，
+        //    只有「14M + wasm + greedy」这个组合会丢；下 161MB 与"开屏下完才放行"直接冲突。
         recognizer = window.createOnlineRecognizer(Module, {
           featConfig: { sampleRate: opt.sampleRate, featureDim: 80 },
           modelConfig: {
@@ -131,7 +138,7 @@
             tokens: '/models/tokens.txt',
             numThreads: 1, debug: 0, provider: 'cpu',
           },
-          decodingMethod: 'greedy_search',
+          decodingMethod: 'modified_beam_search',
           maxActivePaths: 4,
           enableEndpoint: 1, rule1: 2.4, rule2: 1.2, rule3: 20,
           hotwordsFile: '', hotwordsScore: 1.5,
