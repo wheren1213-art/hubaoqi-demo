@@ -469,6 +469,24 @@
     // 95① 筛空要直说"看不到桥头"，不能笼统说"图上没有高地"（图上有，是条件没命中）。
     if(cmd.placeSight)return '这几处高地都看不到桥头，没有视野更好的一处。';
     if(!cmd.placeMissing)return '';    const k=PLACE_KIND_CN[cmd.placeMissing]||'那类地方';
+    // ── 137：河是**地形带**，不是一处地标 ────────────────────────────────
+    // 原来这里落到兜底，回"这张图上没有河"——图上明明有河（`WORLD.river`），
+    //   这句话是假的，玩家会以为地图坏了（上司 2026-12-04 当场指出）。
+    // 河确实没有"中心格"可当落点，能落脚的是**桥头**：说清这一点，并给出能照说的话。
+    // **138 起只要图上有桥就走不到这里**：b 层把「到河边」解成了本岸桥头（不过河），
+    //   这里只剩"连桥都没有"这一种，说清图上有什么、给一句能照说的话。
+    if(cmd.placeMissing==='river'){
+      const sim0=api&&api.sim;
+      const bs=(sim0&&sim0.read&&typeof sim0.read.places==='function')
+        ?sim0.read.places().filter(p=>p.kind==='bridge'):[];
+      if(bs.length){
+        const names=bs.map(p=>p.name).join('、');
+        // 桥名本身带"桥"字，不再拼"桥头"（"北桥桥头"念着别扭）——直接给一句能照说的话。
+        return `河是图上的一条地形带，没有中心格可当落点——能落脚的是桥头（${names}）。`
+          +`要守河边就说「守${bs[0].name}」，要过到对岸就说「过河」。`;
+      }
+      return '这张图上没有河，也没有桥头。';
+    }
     if(cmd.placeOwner==='red')return `这张图上目前没有敌人占领的${k}。`;
     if(cmd.placeOwner==='blue')return `这张图上目前没有我方占领的${k}。`;
     if(cmd.placeOwner==='neutral')return `这张图上目前没有中立的${k}。`;
@@ -593,7 +611,10 @@
       if(engaged){t.phase='engaged';continue;}
       if(t.kind==='DEFEND'&&live.some(u=>u.hold)){t.phase='holding';continue;}
       if(t.dest&&t.dest.type==='place'){
-        const l=LM.find(x=>x.id===t.dest.id);
+        // 137：目的地存了坐标就用存的那个（过河的目标是对岸桥头，不是地标的中心）。
+        //   用中心判"到位"会让一队真过了河的兵永远停在 paused——它会站在对岸
+        //   却报告"还没到北桥"，然后「继续」被反复触发。
+        const l=(typeof t.dest.x==='number')?t.dest:LM.find(x=>x.id===t.dest.id);
         if(l&&live.every(u=>Math.abs(u.x-l.x)<=1.5&&Math.abs(u.y-l.y)<=1.5)){t.phase='done';continue;}
         // 113+：**有目的地、没到位、也不动了**——这不是"办完"，是"被停住/被挡住"。
         //   原来走到下面的兜底一律记 done，于是「全军去北桥」「全军停止」「继续」这一串里
@@ -614,7 +635,7 @@
     if(!ids.length)return;
     for(const t of CTX.taskings)
       if(TASK_FINAL.indexOf(t.phase)<0&&t.units.some(id=>ids.indexOf(id)>=0))t.phase='superseded';
-    const dest=lm?{type:'place',id:lm.id}:(cmd.locId?{type:'place',id:cmd.locId}:null);
+    const dest=lm?{type:'place',id:lm.id,x:lm.x,y:lm.y}:(cmd.locId?{type:'place',id:cmd.locId}:null);
     const t={id:'T'+(++taskSeq),seq:taskSeq,kind:cmd.action,units:ids,
       dest:dest,foe:cmd.foeId||null,phase:'issued',
       src:{text:src||'',logN:CMD_LOG.length},
@@ -1672,7 +1693,23 @@
       lastSubjects=live;   // 这条命令点名/回退到的部队，就是下一次"未点名"的上下文
     }
     const names=list.filter(u=>u.hp>0).map(u=>u.name).join('、');
-    const lm=cmd.locId?U.landmarkById(cmd.locId):null;
+    const lmBase=cmd.locId?U.landmarkById(cmd.locId):null;
+    // ── 137：过河的落点是**对岸桥头** ──────────────────────────────────
+    // 「过河」办成了才是过河。b 层按"我方在哪一岸"从桥地标的两头里挑了对岸那一头
+    //   （桥跨两岸，坐标在 `worldgen` 就生成了，不是这里算地形）。
+    // 只替换坐标、**不动 id**：任务、回执、点名都还认那座桥，
+    //   只有"走到哪儿"变成对岸——所以 `lastIntent.at` 记的是部队真会到的坐标，
+    //   判分看位移方向时不会把一次过河读成"原地没动"。
+    // ── 138：「到河边」的落点是**本岸桥头**（不过河）────────────────────
+    // 同一个"河边"落到哪一岸差一整条河。b 层把"哪一头"算好了（`bankTo`），
+    //   这里只负责换坐标——桥的 id 不变，"去北桥的河边"说的还是北桥。
+    // 过河的坐标只认 MOVE/RETREAT（守桥要的是桥本身）；河边的落点谁能用：
+    //   MOVE/RETREAT/DEFEND/RALLY 都是"人站到哪儿"，一律认；CAPTURE 是据点、STANCE 不动人，不掺。
+    const atPt=cmd.crossTo&&(cmd.action==='MOVE'||cmd.action==='RETREAT')?cmd.crossTo
+      :cmd.bankTo&&(cmd.action==='MOVE'||cmd.action==='RETREAT'||cmd.action==='DEFEND'||cmd.action==='RALLY')?cmd.bankTo
+      :null;
+    const lm=lmBase&&atPt
+      ?Object.assign({},lmBase,{x:atPt.x,y:atPt.y}):lmBase;
     // 68：把"谁、做什么、去哪"记成**结构化意图**——判分器只认这四样，不认回显文字。
     //   主语取"活着且没溃退的"，与执行器实际受令的集合同源（上一段刚算过）；
     //   目的地取地标的**真坐标**，不是名字——判分要看位移方向，名字没法算。
@@ -1774,8 +1811,21 @@
         if(cmd.multiLocs&&cmd.multiLocs.length>=2&&!lm){
           const locs=cmd.multiLocs;
           const slices=splitUnits(list,locs.length);
+          // ── 137：分兵过河（「兵分三路过河」）─────────────────────────────
+          // 每一路过自己的那座桥，落点都是**对岸桥头**——否则分出去的兵全停在桥面上，
+          //   既没守住桥头也没过河，两头不着。
+          // 岸别从 d 层读（本营在哪一岸），读不到就退回桥心；桥跨两岸时"这一岸"没有意义，
+          //   所以只对 kind==='bridge' 的落点换坐标，营地/树林一律不动。
+          // 换在 plan 之前做：plan 与执行必须是同一组落点，否则断言查的是一套、兵走的是另一套。
+          const crossHome=(cmd.cross&&cmd.action==='MOVE'&&sim.read&&typeof sim.read.homeSide==='function')
+            ?sim.read.homeSide('blue'):null;
+          const crossXY=p=>{
+            if(!p||!crossHome||p.kind!=='bridge')return p;
+            const to=crossHome==='east'?p.west:p.east;
+            return to&&typeof to.x==='number'?Object.assign({},p,{x:to.x,y:to.y}):p;
+          };
           const plan=planOfParallel(cmd.action,slices.map((us,i)=>{
-            const place=U.landmarkById(locs[i]);
+            const place=crossXY(U.landmarkById(locs[i]));
             // 悬空 id 不在这里报（cmdValidate 已经拦过一道），但 obj 得如实说"没坐标"，
             //   不能编一个 (0,0) 出来——那会让部队真的往地图角上走。
             return {ids:us.map(u=>u.id),
@@ -1783,6 +1833,7 @@
                        :{kind:'loc',id:locs[i],name:locs[i],x:null,y:null}};
           }));
           assertPlan(plan);   // 真实产出的形状也要过一遍，不是只在测试里过
+
           const kind=cmd.action==='RALLY'?'RALLY':cmd.action==='DEFEND'?'DEFEND':'MOVE';
           let total=0,failed=0,detail=[];
           for(const a of plan.steps[0].assigns){
@@ -1791,7 +1842,8 @@
             if(!us.length)continue;
             const place=U.landmarkById(locId);
             if(!place){failed+=us.length;detail.push(`${us.map(u=>u.name).join('、')}去${locId}（没这个地方）`);continue;}
-            const r=sim.groupAssign(us,place.x,place.y,kind,{strictSingle:false});
+            const spot=crossXY(place);
+            const r=sim.groupAssign(us,spot.x,spot.y,kind,{strictSingle:false});
             total+=r.n;failed+=r.failed;
             detail.push(`${us.map(u=>u.name).join('、')}去${place.name}`);
           }
@@ -1851,8 +1903,11 @@
           //   先问再自己回答，玩家读到的是"你到底要我说什么"。原因本身就是这一轮的答复：
           //   玩家说的是"去我方的营地"，该告诉他的是"这一处不存在、图上都有哪些"，不是再问一遍地点。
           const why=placeHint(cmd);
+          // 137：河这条**不是**"你没说清是哪儿"，列 30 处树林只会把人带偏——
+          //   能落脚的地方已经在 why 里点了名（桥头），这里不再堆一张无关的地名表。
+          const choices=cmd.placeMissing==='river'?'':placeChoices();
           const q=why
-            ? `${why}${placeChoices()}`
+            ? `${why}${choices}`
             : `要${U.CMD_VERBS[cmd.action]}哪里？${placeChoices()}（也可答"北边的树林""敌人占的营地"这类说法）。`;
           cmdClarify(cmd,q,src,null);
           return {status:'CLARIFY',interp:'',feedback:q};
@@ -1869,6 +1924,12 @@
         //   ★ 这句必须在 orderOf 之前 push：orderOf 会复制 notes，
         //   复制完再 push 等于白写（79 改模板时踩过一次，防区说明整句消失）。
         if(cmd.action==='DEFEND')ns.push(`防区 ${sim.HOLD.R} 格：敌人进圈就迎上去，赶走或出圈就回守位`);
+        // 137：过河要说清"去哪一头"。只报"前往北桥"时，玩家看不出部队是停在桥上
+        //   还是过了河——而这两种结果在战术上完全不同（桥上是活靶子，对岸才叫过河）。
+        if(cmd.crossTo&&cmd.action==='MOVE')ns.push(`过河目标在对岸桥头（${target.name}另一头），桥面不停留`);
+        // 138：河边的落点也要说清在哪一头——"去北桥"和"去北桥的河边"落点差半条桥，
+        //   玩家看回执要能分辨自己有没有过河。
+        if(cmd.bankTo&&cmd.action==='MOVE')ns.push(`落点是我方这一侧的 ${target.name}桥头，不过河`);
         const ord=orderOf({who:list,act:U.CMD_VERBS[cmd.action],tgt:target.name,notes:ns});
         const st=r.n>0?(r.failed>0?'PARTIAL':'EXECUTED'):'FAILED';
         emit(src, ord, st, lastToast());
@@ -2041,11 +2102,19 @@
       }
       case 'RETREAT':{
         if(cmd.retreatTo){
-          const place=U.landmarkById(cmd.retreatTo);
+          const place0=U.landmarkById(cmd.retreatTo);
+          // 137：撤到桥的另一头（「全军撤过河」）——与 MOVE 同口径，坐标换、id 不换。
+          // 138：撤到河边只换到本岸桥头（`bankTo`），同样不动 id。
+          const at=cmd.crossTo||cmd.bankTo;
+          const place=place0&&at
+            ?Object.assign({},place0,{x:at.x,y:at.y}):place0;
           if(place){
             const r=sim.retreatTo(list,place.x,place.y,place.name);
+            // 137：撤退也过河时说清去哪一头——"撤到北桥"和"撤到北桥对岸"是两件事。
+            const rn=cmd.crossTo?[`过河目标在对岸桥头（${place.name}另一头），桥面不停留`]
+              :cmd.bankTo?[`落点是我方这一侧的 ${place.name}桥头，不过河`]:[];
             const ord=orderOf({who:list,act:'撤到',tgt:place.name,
-              notes:['到了就驻守'].concat(notes())});
+              notes:rn.concat(['到了就驻守']).concat(notes())});
             const st=r.n>0?'EXECUTED':'FAILED';
             emit(src, ord, st, lastToast());
             return {status:st,interp:orderText(ord),feedback:lastToast()};
