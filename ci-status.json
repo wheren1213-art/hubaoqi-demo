@@ -1,0 +1,19 @@
+{
+  "state": "reverted",
+  "checked_at": "2026-12-05T16:56:19Z",
+  "trigger": {
+    "build": "2026-12-06 143",
+    "source_commit": "a5b48e0782fc9f93e9d9fb71c8e00ecc730f0a8f"
+  },
+  "online": {
+    "build": "2026-12-05 142",
+    "source_commit": "de631cc8586184850802456247f2c54816b785bc",
+    "files": 30
+  },
+  "failed_suites": [
+    "textcmd_test"
+  ],
+  "rollback_target": "de631cc8586184850802456247f2c54816b785bc",
+  "run": "https://github.com/wheren1213-art/hubaoqi/actions/runs/47543433199",
+  "note": ""
+}
