@@ -9,7 +9,7 @@
   // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
   // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
   // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-05 140';
+  const BUILD = '2026-12-05 142';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -177,6 +177,9 @@
       //   一句"报告"不该变成一条已执行的军令。
       if (INTRO && INTRO.isOpen()) { INTRO.speech(text, empty || !text); return; }
       if (empty || !text) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
+      // 144：兵种词同音收紧（工兵→弓兵、枪柄堆→枪兵队）。放在显示和执行**之前**，
+      //   玩家看到的原话和他要说的那一队一致；b 层的 cmdNorm 里同一套还会再走一遍（幂等）。
+      try { if (typeof UNDERSTAND !== 'undefined' && UNDERSTAND.fixHeard) text = UNDERSTAND.fixHeard(text); } catch (_) {}
       UI.voiceSaid(text);            // 129：手机上右栏是隐藏的，识别到的原文只能走语音窗
       UI.echo(`🎤 ${text}`);
       CMD.submit(text, { source: 'voice' });   // 与手动输入同一入口，但来源带下去：134 起主将队不听语音
@@ -297,6 +300,30 @@
     //   只会把 🎤 说成"服务未连接：另开终端跑 python voice_backend.py"——对访客是纯误导。
     //   现在只报正常状态；引擎到底能不能用，等第一次按下去（或预热）时自己说话。
     UI.setVoiceState(VOICE.status(), { hint: '按住 Ctrl 或按住 🎤 说话，松开即下令（识别在页面内跑，不联网）' });
+
+    // 141：把热词灌给识别层。三部分拼成一段：**这张图的地名**（桥、营是本局才有的）、
+    //   **本局部队名**（玩家可以在起名屏改，所以改名之后要重取一次）、
+    //   b 层那份命令域词表（`UNDERSTAND.ASR_HOTWORDS`，跟纠错表放在一起，只有一份）。
+    //   必须赶在引擎建之前：热词只在建识别器时读一次（见 voice.js setHotwords 的注释）。
+    //   失败不影响语音，只是没热词——所以整段包在 try 里。
+    try {
+      const collect = () => {
+        const words = [];
+        const add = w => {
+          const s = String(w || '').trim();
+          // 1 个字不收：单字热词会把正常话拉歪（"桥""走"这种）；超 6 字也不收，模型本来就能连读
+          if (s.length >= 2 && s.length <= 6 && words.indexOf(s) < 0) words.push(s);
+        };
+        try { (SIM.LANDMARKS || []).forEach(l => add(l.name)); } catch (_) { }
+        try { SIM.units.forEach(u => add(u.name)); } catch (_) { }
+        try { if (typeof UNDERSTAND !== 'undefined' && UNDERSTAND) (UNDERSTAND.ASR_HOTWORDS || []).forEach(add); } catch (_) { }
+        // 「枪兵队」拆成「枪 兵 队」：模型是按字建词表的（tokens.txt 一行一个字）
+        return words.map(w => w.split('').join(' ')).join('\n');
+      };
+      VOICE.setHotwords(collect());
+      // 起名屏在 boot 之后确认改名，那一刻要重取部队名——否则玩家改完名，说的新名字没热词
+      globalThis.refreshVoiceHotwords = () => VOICE.setHotwords(collect());
+    } catch (_) { }
   }
   // ── 部队设置弹窗（121）────────────────────────────────────────────
   // 开局先给部队起名。它不是"设置菜单"：名字是玩家接下来要**开口说**的词，
@@ -380,6 +407,8 @@
       const map={};
       for(const r of inputs)map[r.u.id]=valOf(r)||r.u.baseName||r.u.name;
       const n=applyUnitNames(map);
+      // 141：改名之后把新名字补进语音热词（引擎多半还没建——玩家还没开过麦）
+      try { if (typeof globalThis.refreshVoiceHotwords === 'function') globalThis.refreshVoiceHotwords(); } catch (_) { }
       hide();
       if(n)UI.echo(`部队名已改：${SIM.units.map(u=>u.name).join('、')}。旧名字照样认得。`);
     }

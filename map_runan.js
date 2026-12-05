@@ -316,10 +316,25 @@
     return { a: { x: cx, y: ny }, b: { x: cx, y: sy } };
   }
   function bridges() {
-    return BRIDGE_DEF.map(b => {
+    // 142：口语别名。图上的桥叫「西北桥/东北桥/中桥/西南桥/东南桥」，玩家嘴里是「北桥/南桥/西桥/东桥」。
+    //   只按 name 匹配，玩家说的那五种说法一个都落不了地（实测：MOVE 认出来了、地点槽空）。
+    //   一个方位词命中两座桥是**故意**的：b 层的 narrowByView 会按主将画面收窄，
+    //   玩家眼前通常只有一座，"北桥"自然就落到他看到的那座。
+    const ALIAS = {
+      西北桥: ['北桥', '西桥', '北边的桥', '西边的桥'],
+      东北桥: ['北桥', '东桥', '北边的桥', '东边的桥'],
+      中桥: ['中间桥', '中间的桥', '中央桥'],
+      西南桥: ['南桥', '西桥', '南边的桥', '西边的桥'],
+      东南桥: ['南桥', '东桥', '南边的桥', '东边的桥'],
+    };
+    return BRIDGE_DEF.map((b, i) => {
       const h = headsOf(b);
       return {
-        name: b.name, axis: b.axis,
+        // 142：桥必须带 id。139 转正时漏了这行，`places()` 里五座桥的 id 全是 undefined，
+        //   b 层把「去西北桥」解析成 MOVE 后拿不到地点槽（locId=null），c 层只能追问、
+        //   甚至整条丢掉——玩家说「北桥」「中桥」一律没反应，被当成"语音识别不准"。
+        id: 'BRIDGE_' + (i + 1), kind: 'bridge',
+        name: b.name, aliases: ALIAS[b.name] || [], axis: b.axis,
         x1: b.x0 * K, y1: b.y0 * K, x2: (b.x1 + 1) * K - 1, y2: (b.y1 + 1) * K - 1,
         cx: (b.x0 + b.x1 + 1) / 2 * K, cy: (b.y0 + b.y1 + 1) / 2 * K,
         headA: { x: h.a.x * K + (K >> 1), y: h.a.y * K + (K >> 1) },
@@ -566,7 +581,7 @@
       if (x > rx2) rx2 = x;
     }
     const landmarks = cs.concat(
-      bridges().map(b => ({ kind: 'bridge', name: b.name, x: Math.round(b.cx), y: Math.round(b.cy) })),
+      bridges().map(b => Object.assign({}, b, { kind: 'bridge', x: Math.round(b.cx), y: Math.round(b.cy) })),
       Object.keys(bs).map(k => bs[k])
     );
     return {

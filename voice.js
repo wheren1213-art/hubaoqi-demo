@@ -29,6 +29,10 @@
     maxUtteranceMs: 15000,  // 单句上限，防止一直说导致缓冲区无限增长
     trimMarginMs: 120,      // 前后各留一点余量，避免切掉字头字尾
     requestTimeoutMs: 20000,
+    // 热词（141）：由接线层（main.js）从地图与部队名拼好后 setHotwords 灌进来。
+    //   **本层不认识内容**——它就是一段「每行一条、字之间空格」的文本，引擎照用。
+    hotwords: '',
+    hotwordsScore: 3.0,     // 实测甜点：同批 92 条语音，1.5→CER 8.7 / 3.0→8.0 / 6.0→9.8（过热会反噬）
   };
 
   // ── WAV 编码：Float32[-1,1] → 16bit PCM 单声道 ──────────────────────────
@@ -218,11 +222,22 @@
       localTried = true;
       if (!env.document || typeof env.document.createElement !== 'function') return Promise.resolve(null);
       return new Promise((resolve) => {
-        if (globalThis.ASR_LOCAL) { localEngine = globalThis.ASR_LOCAL; hookProgress(localEngine); return resolve(localEngine); }
+        // 141：自己建实例，而不是用 asr-engine.js 末尾那个 ASR_LOCAL 单例——
+        //   那个实例的热词是空的，而热词只在**建识别器的时候**读一次，事后再给就等于没有。
+        //   首次点麦克风（或开屏预热）时才走到这里，那时热词已经由 setHotwords 灌好了。
+        const build = () => {
+          const api = globalThis.createLocalAsr;
+          localEngine = (typeof api === 'function')
+            ? api({ hotwords: opt.hotwords, hotwordsScore: opt.hotwordsScore })
+            : (globalThis.ASR_LOCAL || null);
+          hookProgress(localEngine);
+          resolve(localEngine);
+        };
+        if (globalThis.ASR_LOCAL) return build();
         const s = env.document.createElement('script');
         s.src = opt.localEngine;
         s.async = true;
-        s.onload = () => { localEngine = globalThis.ASR_LOCAL || null; hookProgress(localEngine); resolve(localEngine); };
+        s.onload = build;
         s.onerror = () => resolve(null);     // 缺文件不算错误，回退即可
         env.document.head.appendChild(s);
       });
@@ -279,6 +294,17 @@
     const api = {
       configure(patch) { Object.assign(opt, patch || {}); return { ...opt }; },
       options() { return { ...opt }; },
+      // 141：灌热词（一段「每行一条、字之间空格」的文本）。接线层在 boot 后立刻调。
+      //   **只在引擎还没建的时候能生效**：wasm 的 Module 是全局单例，建过的识别器换不了
+      //   context graph，重建实例会卡在 onRuntimeInitialized 不再触发（麦克风就死了）。
+      //   正常路径都赶得上——引擎是玩家第一次按住麦克风（或开屏后的空闲预热）才建的。
+      setHotwords(text) {
+        const t = String(text || '').trim();
+        if (!t) return false;
+        if (localEngine) return false;
+        opt.hotwords = t;
+        return true;
+      },
       isSupported() {
         return typeof env.getUserMedia === 'function' && typeof env.AudioContext === 'function';
       },
@@ -334,7 +360,9 @@
         gen++;
         setState('arming');
         try {
-          micStream = await env.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+          // 141：加 autoGainControl —— 手机上离嘴远、说话轻是常态，识别层吃的是**音量**，
+          //   音量低一半就等于少一半上下文。回声消除留着：游戏自己在放音效，不消会把自己录进去。
+          micStream = await env.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
           ctx = new env.AudioContext({ sampleRate: opt.targetRate });
           rate = ctx.sampleRate || opt.targetRate;   // 浏览器有权忽略 sampleRate，以后者为准
           source = ctx.createMediaStreamSource(micStream);

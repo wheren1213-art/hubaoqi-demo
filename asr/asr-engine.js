@@ -21,17 +21,28 @@
     wasmJs: 'sherpa-onnx-main-asr-nodata.js',
     apiJs: 'sherpa-onnx-asr.js',
     wasmFile: 'sherpa-onnx-wasm-main-asr.wasm',
-    files: [
-      'encoder-epoch-99-avg-1.int8.onnx',
-      'decoder-epoch-99-avg-1.int8.onnx',
-      'joiner-epoch-99-avg-1.int8.onnx',
-      'tokens.txt',
-    ],
+    model: {
+      encoder: 'encoder-epoch-99-avg-1.int8.onnx',
+      decoder: 'decoder-epoch-99-avg-1.int8.onnx',
+      joiner: 'joiner-epoch-99-avg-1.int8.onnx',
+      tokens: 'tokens.txt',
+    },
+    files: null,   // 探针用：显式给数组则按数组下载，否则取 model 那四项
     sampleRate: 16000,
+    // 热词（141）：每行一条，字之间用空格分开（这个模型是**按字建词表**的，tokens.txt 里
+    //   枪/兵/队 各占一行，所以「枪兵队」必须写「枪 兵 队」）。空串＝不加，行为与本轮之前完全一致。
+    //   为什么需要它：5539 字的流式小模型没有「枪兵队」这种专名先验，实测把「枪兵队」稳定听成
+    //   「枪柄堆／枪枪柄堆」、「弓兵队」听成「光饼堆／拱测」——同音字错一半落在专名上。
+    hotwords: '',
+    hotwordsScore: 1.5,
   };
 
   function createLocalAsr(options) {
     const opt = Object.assign({}, DEFAULTS, options || {});
+    const model = Object.assign({}, DEFAULTS.model, opt.model || {});
+    const files = (Array.isArray(opt.files) && opt.files.length)
+      ? opt.files
+      : [model.encoder, model.decoder, model.joiner, model.tokens];
     let loadPromise = null;
     let recognizer = null;
     let progress = { state: 'idle', loaded: 0, total: 0 };
@@ -110,7 +121,7 @@
         // 进度必须**跨文件累加**：以前这里写的是 progress.loaded + 0，永远报 0，
         // 界面上"下载中"却没有数字，看起来像卡住。loaded 是已落盘字节，跨文件累加。
         let doneBytes = 0;
-        for (const f of opt.files) {
+        for (const f of files) {
           const bytes = await fetchToFs(f, '/models/' + f, (got) => {
             setProgress({ state: 'downloading', file: f, loaded: doneBytes + got });
           });
@@ -127,21 +138,32 @@
         //    别再改回 greedy：这不是"精度换速度"，是"末字丢失"，属于错。
         //    也别指望换大模型修——旧 161MB 大模型在 wasm 里能出「桥」，14M 在原生也能出，
         //    只有「14M + wasm + greedy」这个组合会丢；下 161MB 与"开屏下完才放行"直接冲突。
+
+        // 热词文件写进虚拟 FS：sherpa 只认路径，不认字符串（hotwordsBuf 那条路的 size 字段
+        //   得自己算字节数，绑定里默认 0，算错就静默不生效——所以走文件）。
+        const hotwordsText = String(opt.hotwords || '').trim();
+        let hotwordsFile = '';
+        if (hotwordsText) {
+          const enc = new TextEncoder();
+          createFile('/models', 'hotwords.txt', enc.encode(hotwordsText + '\n'), true, true, true);
+          hotwordsFile = '/models/hotwords.txt';
+        }
+
         recognizer = window.createOnlineRecognizer(Module, {
           featConfig: { sampleRate: opt.sampleRate, featureDim: 80 },
           modelConfig: {
             transducer: {
-              encoder: '/models/encoder-epoch-99-avg-1.int8.onnx',
-              decoder: '/models/decoder-epoch-99-avg-1.int8.onnx',
-              joiner: '/models/joiner-epoch-99-avg-1.int8.onnx',
+              encoder: '/models/' + model.encoder,
+              decoder: '/models/' + model.decoder,
+              joiner: '/models/' + model.joiner,
             },
-            tokens: '/models/tokens.txt',
+            tokens: '/models/' + model.tokens,
             numThreads: 1, debug: 0, provider: 'cpu',
           },
           decodingMethod: 'modified_beam_search',
           maxActivePaths: 4,
           enableEndpoint: 1, rule1: 2.4, rule2: 1.2, rule3: 20,
-          hotwordsFile: '', hotwordsScore: 1.5,
+          hotwordsFile: hotwordsFile, hotwordsScore: opt.hotwordsScore || 1.5,
         });
         setProgress({ state: 'ready' });
         return true;

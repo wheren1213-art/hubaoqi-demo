@@ -176,7 +176,44 @@
     // 弓→攻/宫：和「工兵」同一类音近（"弓"读 gōng）。三条都得收，缺一条就漏一条。
     攻兵:'弓兵',宫兵:'弓兵',
     // 跟在"队"后面的编号（「枪兵队乙」比「乙队」更常说，两种都要收）
-    队以:'队乙',队已:'队乙',队秉:'队丙'};
+    队以:'队乙',队已:'队乙',队秉:'队丙',
+    // ↓ 141：加了热词之后**仍然复现**的三条（见 .workbuddy/_hotword_ab.js 的剩余错句）。
+    //   只收"本来不是词"的组合，收单字一定出事：这四条都不是常用词，改错了也只是把一句
+    //   本来就不通的话变得更不通。
+    手桥:'守桥',息边:'西边',底颖:'敌营'};
+
+  // ── 141：语音热词表（只给识别层用，不参与任何判定）────────────────────
+  // 为什么在 b 层：识别层（a 层）不许认识部队与地名，而**这张表刚好是命令域的词汇**，
+  //   它的家就在这里。main.js 把本表 + 地图地名 + 部队名拼成一段文本交给 voice.js。
+  //
+  // 为什么需要：页面内是 14M 参数、5539 字的老流式模型（wenetspeech，2023-02），
+  //   没有「枪兵队／佯攻／渡口」这类先验，同音字一律按通用中文的常见搭配走：
+  //   实测把「弓兵队」听成「工兵队／光饼堆」、「佯攻」听成「仙阳宫」、「敌营」听成「底颖」。
+  //   b 层的 CORRECTIONS 只能纠**已经错了的整词**，且只敢收确定性映射——救不了这种。
+  //
+  // 收词口径（有实测，不是拍脑袋）：.workbuddy/_hotword_ab.js，同一批 92 条语音
+  //   （xiaoxiao 标准普通话 + dongbei 东北，见 .workbuddy/_tts46）：
+  //     无热词            整句全对 41.3%   CER 12.00%
+  //     只收专名 18 条     47.8%           10.90%
+  //     本表（专名+领域词）52.2%            8.04%   ← score 3.0
+  //     本表 + score 6.0   48.9%            9.80%   ← 过热反噬，别往上调
+  //   所以**动词也要收**（「佯攻」「活捉」「守桥」错的次数不比专名少），
+  //   与"热词只收专名"的直觉相反——那是一条被数据否掉的假设。
+  //
+  // 不收的：单字（"桥"「走」这类，一偏置就会把正常话拉歪）、超过 6 字的短语、
+  //   「全军」这种泛词（模型本来就认得，收了只增加误触发）。
+  const ASR_HOTWORDS = [
+    // 兵种与编成（别名也收：「弓箭手」是玩家最常说的叫法）
+    '弓箭手', '枪兵', '弓兵', '骑兵', '主将', '乙队', '丙队',
+    // 行动与战术（实测错得最多的一批）
+    '急行军', '佯攻', '活捉', '守桥', '鱼鳞阵', '渡口', '扎营', '待命', '恋战',
+    '休整', '包抄', '压制', '冲锋', '戒备', '驻守', '侧翼', '主力', '援军', '围住',
+    // 地形与方位（「西边高地」曾被听成「息编辑高地」）
+    '东边', '西边', '南边', '北边', '东侧', '西侧', '西岸', '东岸',
+    '桥头', '河边', '树林', '高地', '山脊', '老家', '阵型',
+    // 敌我后方
+    '敌营', '本营',
+  ];
 
   // 实体别名：语言知识留在 b 层；id 与坐标等地图知识由模拟层经 initRegistry 注入。
   const UNIT_ALIASES={
@@ -535,17 +572,31 @@
     //   说"西北树林"只算点了**一处**，否则每次都会莫名其妙地追问。
     const hitsN = [];
     for (const p of placeList()) {
-      if (!p.name || p.name.length < 2) continue;
-      const at = text.indexOf(p.name);
-      if (at < 0) continue;
-      hitsN.push({ p, at, end: at + p.name.length });
+      // 142：别名一起扫。固定图的桥叫「西北桥/东北桥/…」，玩家说的是「北桥/南桥/西桥/东桥」，
+      //   只认 name 时这些说法一律落不了地（地点槽空、c 层追问或丢令）。
+      const words = [p.name].concat(Array.isArray(p.aliases) ? p.aliases : []).filter(w => w && w.length >= 2);
+      for (const w of words) {
+        const at = text.indexOf(w);
+        if (at < 0) continue;
+        hitsN.push({ p, at, end: at + w.length, len: w.length });
+      }
     }
-    hitsN.sort((a, b) => (b.p.name.length - a.p.name.length) || (a.at - b.at));
+    hitsN.sort((a, b) => (b.len - a.len) || (a.at - b.at));
     const named = [];
     for (const h of hitsN) {
       if (named.some(k => h.at >= k.at && h.end <= k.end)) continue;   // 被更长的名字覆盖
       if (named.some(k => k.p.id === h.p.id)) continue;                // 同一个名字说了两遍
       named.push(h);
+    }
+    // 142：同是桥、又都命中时，取离主将最近的一座。
+    //   玩家说「北桥」指的是眼前那座；把两座北桥摆出来问"哪一座"是刁难（83 的追问留给跨类别、
+    //   真正分不开的情况）。距离 `d` 是 d 层随事实表给的，这里不自己算。
+    //   **只对"同一个词指多处"生效**（at 相同＝「北桥」这一个词同时命中西北桥和东北桥）；
+    //   一句话说了两个地方（「北桥和南桥」，at 不同）仍然追问——那是分兵/没说清，不替玩家猜。
+    if (named.length > 1 && named.every(h => h.at === named[0].at)
+      && named.every(h => h.p.kind === 'bridge') && named.every(h => typeof h.p.d === 'number')) {
+      named.sort((a, b) => a.p.d - b.p.d);
+      named.splice(1);
     }
     if (named.length) {
       q.nameHits = named.map(h => h.p.id);
@@ -1084,6 +1135,69 @@
     return t;
   }
 
+  // ── 144：兵种词近音兜底 ──────────────────────────────────────────────────
+  // 上司原话：「伤柄堆这种词就应该直接能够识别而不是要追问」。
+  //
+  // 134 只做了地名，兵种词一直没做。实测（.workbuddy/_probe143_*，同一批 184 条普通话语音）：
+  //   「弓兵」出现的 24 条里 **24 条**被听成「工兵／攻兵／宫兵」——gōng 同音同调，
+  //   纯声学上不可分。热词压不住：14M 与官方大模型各试过 score 3.0/4.5/5.0/6.0/8.0，
+  //   两个模型都是 0/24。兵种词全对率因此卡在 46%，其余词类都在 87% 以上。
+  //
+  // 判据沿用 92 定的边界（**不做拼音模糊匹配**，不猜玩家想说什么），三条：
+  //   ① 只换**整个兵种词**，不做单字替换——`兵→病` 一条就会把「伤兵」改成「伤病」；
+  //   ② 变体只允许**同音字**替换（忽略声调），「枪柄堆→枪兵队」正是这一类；
+  //      同音字取自识别器自己的字表（14M 的 5507 字 ∪ 官方包的词表，逐字取同拼音字）；
+  //   ③ 两字同时替换只对 3 字及以上的名字开放（`枪兵队`）；2 字名字两字都换就是另一个词了。
+  //
+  // 为什么不做成 CORRECTIONS：那张表是逐字替换，见 ①。
+  const UNIT_NEAR={
+    '主':'丶伫住侏助嘱拄朱杼柱株注洙渚潴炷烛煮猪珠瞩祝竹竺筑箸苎茱著蛀蛛诛诸贮逐铢铸驻',
+    '兵':'丙冰并摒柄炳病禀秉饼',
+    '将':'僵匠奖姜桨江浆犟疆绛缰蒋讲豇酱降',
+    '弓':'供公共功宫工巩恭拱攻汞珙肱蚣觥贡躬龚',
+    '手':'兽受售守寿授收狩瘦绶首',
+    '枪':'呛墙强戕戗抢樯炝羌羟腔蔷襁跄锵',
+    '箭':'件俭健僭兼减剑剪坚奸尖建戬拣捡柬检歼毽涧渐溅煎犍监睑碱笕笺简缄翦肩腱舰艰茧荐菅蒹见謇谏贱践蹇鉴锏键间饯',
+    '铁':'帖贴餮',
+    '长':'丈仗嶂帐张彰掌杖樟涨漳獐璋瘴章胀蟑账障',
+    '队':'兑堆对怼',
+    '骑':'七乞亓企俟其凄启嘁器奇契妻岂岐崎弃憩戚旗期杞柒栖棋欺歧气汽沏泣淇漆琦琪畦砌祁祇祈祺綦绮耆脐芪萁萋葺蕲讫起蹊迄颀骐鳍麒齐',
+  };
+  const UNIT_NAMES=['枪兵队','枪兵','长枪兵','弓兵队','弓兵','弓箭手','骑兵队','骑兵','铁骑','主将队','主将'];
+  let UNIT_NEAR_CACHE=null;
+  function unitNearPairs(){
+    if(UNIT_NEAR_CACHE)return UNIT_NEAR_CACHE;
+    const pairs=[];
+    const push=(v,right)=>{ if(v!==right&&UNIT_NAMES.indexOf(v)<0)pairs.push([v,right]); };
+    for(const name of UNIT_NAMES){
+      const n=name.length;
+      for(let i=0;i<n;i++){
+        const alts=UNIT_NEAR[name[i]]||'';
+        for(const a of alts)push(name.slice(0,i)+a+name.slice(i+1),name);
+      }
+      if(n>=3){
+        for(let i=0;i<n;i++)for(let j=i+1;j<n;j++){
+          const ai=UNIT_NEAR[name[i]]||'',aj=UNIT_NEAR[name[j]]||'';
+          for(const a of ai)for(const b of aj){
+            const s=name.split('');s[i]=a;s[j]=b;push(s.join(''),name);
+          }
+        }
+      }
+    }
+    // 长的先换：短串先换会把自己嵌进更长的名字里，换出一串补丁
+    pairs.sort((a,b)=>b[0].length-a[0].length);
+    UNIT_NEAR_CACHE=pairs;
+    return pairs;
+  }
+  function unitSoundFix(t){
+    if(!t)return t;
+    for(const [wrong,right] of unitNearPairs())if(t.indexOf(wrong)>=0)t=t.split(wrong).join(right);
+    return t;
+  }
+  // 识别到的原话显示给玩家时也走同一套纠错：听成「工兵队」，显示和执行都该是「弓兵队」。
+  //   只在接线层（main.js 的 VOICE.onText）用；解析里 cmdNorm 仍会再走一遍，幂等。
+  function fixHeard(t){ return unitSoundFix(placeSoundFix(t)); }
+
   function cmdNorm(s){
     let t=stripSpoken((s||'').toLowerCase().replace(/[，,。！？!？;；:：、\s]+/g,''));
     for(const wrong in CORRECTIONS)t=t.split(wrong).join(CORRECTIONS[wrong]);
@@ -1094,7 +1208,8 @@
     //   用否定预查把它们排除（`跟着他走` 本来就是对的说法，不许再叠一层变成"跟着着他"）。
     //   注意 cmdNorm 已经把标点删掉了，所以这里不能靠标点划界，只能限制 1~4 字。
     t=t.replace(/跟(?!着|紧|上|住|来|进|入|前|随|同)([^]{1,4}?)走/g,'跟着$1');
-    return placeSoundFix(t);
+    // 144：地名先收，再收兵种词（两者不重叠，顺序只为可读）
+    return unitSoundFix(placeSoundFix(t));
   }
   // 是否发生了错字纠正（用于回显提示"已把 X 理解为 Y"）
   function cmdCorrected(raw){
@@ -3160,6 +3275,11 @@
     mapFacts:mapCtx,mapReset:mapReset,
     // 词表与注册表访问（c 层回显/测试用；registry 供同层 semantic.js 建语料）
     TXT_ACTIONS:TXT_ACTIONS,CMD_VERBS:CMD_VERBS,CORRECTIONS:CORRECTIONS,HERE:HERE,registry:registry,
+    // 141：语音热词（识别层用；接线层拿它拼进 a 层，本层不消费）
+    ASR_HOTWORDS:ASR_HOTWORDS,
+    // 144：同音收词。fixHeard 给接线层用（识别原文显示给玩家之前先收一遍兵种词/地名）；
+    //   unitNearPairs 只给探针看——量"变体表多大、改到了哪几句"。
+    fixHeard:fixHeard,unitNearPairs:unitNearPairs,
     ANCHOR_ALIASES:ANCHOR_ALIASES,
     numbered:numbered,unitName:unitName,foeName:foeName,landmarkById:landmarkById,landmarkNames:landmarkNames
   };
