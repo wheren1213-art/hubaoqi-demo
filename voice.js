@@ -28,6 +28,12 @@
     minSpeechMs: 280,       // 少于此长度当误触，不送识别
     maxUtteranceMs: 15000,  // 单句上限，防止一直说导致缓冲区无限增长
     trimMarginMs: 120,      // 前后各留一点余量，避免切掉字头字尾
+    // 146：「北营」只认成「北」的真凶在这条。按住说话是**松手当场收尾**，
+    //   而麦克风→ScriptProcessor 管线里还压着最后一块（4096 样本 ≈ 85ms @48k，
+    //   手机再加上设备输入延迟，合计 100~200ms）。这段是真字的尾音，不是静音。
+    //   184 条语料实测：从字尾往里裁 40ms 末字命中 89.7%→78.3%，80ms→64.7%，120ms→42.4%。
+    //   所以松手后要再收一段，把管线排空；收的是真音频，补静音完全救不回来（补 700ms 净值 0）。
+    releaseTailMs: 260,
     requestTimeoutMs: 20000,
     // 热词（141）：由接线层（main.js）从地图与部队名拼好后 setHotwords 灌进来。
     //   **本层不认识内容**——它就是一段「每行一条、字之间空格」的文本，引擎照用。
@@ -74,6 +80,8 @@
     //   （85~170ms）正好是句子的**第一个字**——这里先攒着，流建好立刻补喂，
     //   否则每句话都会丢掉开头半拍（"全军"被听成"军"）。
     let pendingFrames = null;
+    // 146：松手拖尾的定时器（见 hold()）
+    let releaseTimer = null;
 
     const emit = (kind, payload) => {
       for (const fn of listeners[kind].slice()) {
@@ -398,13 +406,33 @@
       stop() { gen++; cleanup(); setState('idle'); },
 
       // 按住说话：按下开始收，松开结束并送识别
+      //   146：松手**不立刻**收尾。麦克风到 ScriptProcessor 之间还压着 100~200ms 真音频，
+      //   当场 finalize 等于把最后一个字的尾音切在门外——「北营」就只剩「北」。
+      //   这里让 held 再保持 releaseTailMs，期间的帧照常进 chunks 与流式；
+      //   定时器到点才真正收尾。代价只是出字晚 260ms，识别内容不变。
       hold(on) {
-        held = !!on;
-        if (!held && collecting) finalize();
+        if (on) {                         // 拖尾还没到点又按下了：同一句接着录，别收尾
+          held = true;
+          if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
+          return;
+        }
+        // 没在收（点了一下就松、或已经收尾完）：直接放掉，不排定时器
+        if (!collecting || releaseTimer) { held = false; return; }
+        const wait = Math.max(0, opt.releaseTailMs || 0);
+        if (!wait) { held = false; finalize(); return; }
+        // **held 必须留到定时器到点**：拖尾窗口里到的帧要照常进 chunks，
+        //   提前置 false 会让 onSamples 第一行就 return，还会把 collecting 清掉——
+        //   那样拖尾等于没用（实测过：calls 0 次，整句不送识别）。
+        releaseTimer = setTimeout(() => {
+          releaseTimer = null;
+          held = false;                   // 从这一刻起新到的帧不再收
+          if (collecting) finalize();
+        }, wait);
       },
     };
 
     function cleanup() {
+      if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }   // 146：强停时别让拖尾再触发一次收尾
       collecting = false; held = false; chunks = []; speechMs = 0; quietMs = 0;
       pendingFrames = null;
       closeLive();
