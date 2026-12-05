@@ -457,7 +457,8 @@
         ? '首次使用要下载语音模型（约 37MB），下载一次以后走缓存…'
         : '识别中…';
       else if(state==='error')h=(detail&&detail.message)||'语音不可用';
-      else if((state==='idle'||state==='listening')&&detail&&detail.hint)h=detail.hint;
+      // idle/listening 的常驻操作提示不在屏幕上显示（与手机端口径一致，🎤 按钮自带说明）；
+      // 录音中、识别中、下载模型、不可用这类实时状态照常写入。
       voiceHintEl.textContent=h;
     }
   }
@@ -2345,6 +2346,11 @@
       if(key==='r'||key==='R'){ camFollow=true; zoomOverride=0; resetCamera(); draw(); return; }
       // 81：G ＝ 整队（主将收编周围友军兵力）。跟 R 一样是**即时操作**，不进命令日志、不播报。
       if(key==='g'||key==='G'){ doAbsorb(); return; }
+      // 技能键快捷键：Q 戒备 / W 出击 / E 领军 / F 冲锋（与键上标的字母一致）。
+      // 复用按钮自己的 click 处理，不另写一套逻辑；方向键与 WASD 已在上面冲锋微调处优先消费。
+      const skillMap={q:'stanceButton',w:'postureButton',e:'followButton',f:'chargeButton'};
+      const skillBtn=skillMap[key.length===1?key.toLowerCase():key];
+      if(skillBtn){ const b=document.getElementById(skillBtn); if(b&&!b.disabled){b.click();} return; }
     });
   }
 
@@ -2621,7 +2627,8 @@
   cmdInput.addEventListener('keydown',e=>{
     if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229)cmdSubmitFromInput();
   });
-  echo('鼠标只直接指挥主将（带将旗那支）：点地图即移动，点别的部队只是看。其它部队用命令调，试「枪兵队和骑兵队去北桥」或「报告」。');
+  // 开机引导句已移除：回执卡只显示玩家真正下过的命令和系统的真实反馈，
+  // 静态操作说明统一收进「说明」弹窗（与手机端口径一致，屏幕上不留说明文字）。
 
   const CMD_LOG_ROW_CLASS={EXECUTED:'ok',PARTIAL:'partial',FAILED:'fail',CLARIFY:'clarify',CANCELLED:'cancel',UNSUPPORTED:'unsupported',OFFTOPIC:'offtopic',QUEUED:'clarify'};
   function renderLog(){
