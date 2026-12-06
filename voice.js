@@ -28,18 +28,24 @@
     minSpeechMs: 280,       // 少于此长度当误触，不送识别
     maxUtteranceMs: 15000,  // 单句上限，防止一直说导致缓冲区无限增长
     trimMarginMs: 120,      // 前后各留一点余量，避免切掉字头字尾
+    trim: true,             // 150：可关。默认只裁**首部**静音（见 trim() 注释）
     // 146：「北营」只认成「北」的真凶在这条。按住说话是**松手当场收尾**，
     //   而麦克风→ScriptProcessor 管线里还压着最后一块（4096 样本 ≈ 85ms @48k，
     //   手机再加上设备输入延迟，合计 100~200ms）。这段是真字的尾音，不是静音。
     //   184 条语料实测：从字尾往里裁 40ms 末字命中 89.7%→78.3%，80ms→64.7%，120ms→42.4%。
     //   所以松手后要再收一段，把管线排空；收的是真音频，补静音完全救不回来（补 700ms 净值 0）。
-    // 147：固定 260ms 不够。真机 AudioContext 采集压 2~3 个缓冲（85ms 一块 → 170~256ms），
-    //   260 只能再收 3 块，正好卡在边界——桌面有时有效、手机上多数无效，这就是「试玩版没提升」。
-    //   改成**按静音判断排空**：松手后一直收，直到连续 releaseQuietBlocks 块低于阈值（管线已空，实测 3 块）
-    //   或到 releaseHardMs 硬上限。理想情况 255ms 就收尾，不比原来慢；延迟大的设备自己等到位。
-    releaseTailMs: 260,      // 松手后至少再收这么久（低于此不判静音，防误切）；146 的固定窗口语义见上
-    releaseQuietBlocks: 3,   // 连续安静块数达标即认为管线排空（3 块 ≈ 255ms）
-    releaseHardMs: 1200,     // 松手后硬上限：一直有噪声也不能无限收（实测 900 在输入延迟 260ms 时仍会截断）
+    // 147/150：固定 260ms 与「按块数判排空」都不够——
+    //   · 真机 AudioContext 采集压 2~3 个缓冲（85ms 一块 → 170~256ms），260 只能再收 3 块，卡在边界；
+    //   · 块大小由设备决定（4096@48k ≈ 85ms，1024@48k 只有 21ms），按「3 块」判排空在块小的设备上
+    //     等于只等 64ms，比 146 还早——这就是「改了还是没提升」的另一半原因。
+    //   所以判据一律用**毫秒**，与块大小无关。
+    releaseTailMs: 400,      // 松手后最短再收这么久（低于此不判静音，防误切）
+    releaseQuietMs: 450,     // 连续累计安静这么久，才认为管线已经排空（≈ 在途音频 + 句尾静音）
+    // 判「安静」的阈值必须比录制的 rmsThreshold 更低：末字（河/营/桥/着）的收尾音能量
+    //   常常落在 0.006~0.012 之间，用 0.012 判会把**真有声音的尾音**当静音，3 块就收尾、字被切掉。
+    releaseQuietRms: 0.010,
+    releaseHardMs: 1400,     // 松手后硬上限：一直有噪声也不能无限收
+                             //   （D=600 的设备上安静判据要 ~1010ms 才走完，900 会提前切）
     requestTimeoutMs: 20000,
     // 热词（141）：由接线层（main.js）从地图与部队名拼好后 setHotwords 灌进来。
     //   **本层不认识内容**——它就是一段「每行一条、字之间空格」的文本，引擎照用。
@@ -86,8 +92,8 @@
     //   （85~170ms）正好是句子的**第一个字**——这里先攒着，流建好立刻补喂，
     //   否则每句话都会丢掉开头半拍（"全军"被听成"军"）。
     let pendingFrames = null;
-    // 146：松手拖尾的定时器（硬上限）；147：拖尾期间按静音判断管线是否排空
-    let releaseTimer = null, releasing = false, releaseElapsedMs = 0, quietBlocks = 0, speechAtRelease = -1;
+    // 146：松手拖尾的定时器（硬上限）；147/150：拖尾期间按「累计安静毫秒」判断管线是否排空
+    let releaseTimer = null, releasing = false, releaseElapsedMs = 0, quietMsInRelease = 0, speechAtRelease = -1;
 
     const emit = (kind, payload) => {
       for (const fn of listeners[kind].slice()) {
@@ -109,16 +115,19 @@
         chunks.push(f32.slice());
         speechMs += frameMs;
         feedLive(f32);
-        // 147：松手后不是"再收固定 260ms"，而是收到管线排空为止——
+        // 147/150：松手后不是"再收固定时长"，而是收到管线排空为止——
         //   采完到回调的延迟在真机上是 2~3 个缓冲（170~256ms），固定窗口要么不够、要么白等。
         //   收到的帧变安静，说明在途的尾音已经到齐、且句尾本来就是静音，这时才收尾。
+        //   **两个判据都按毫秒**：块大小随设备变（4096@48k≈85ms / 1024@48k≈21ms），
+        //   按块数算在小块设备上会只等 64ms，比不拖尾还糟。
         if (releasing) {
           let sum = 0;
           for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
           const rms = Math.sqrt(sum / Math.max(1, f32.length));
-          if (rms < opt.rmsThreshold) quietBlocks++; else quietBlocks = 0;
+          // 阈值用 releaseQuietRms（低于录制阈值）：末字的弱尾音不能算静音，否则字被切
+          if (rms < opt.releaseQuietRms) quietMsInRelease += frameMs; else quietMsInRelease = 0;
           releaseElapsedMs += frameMs;                 // 用帧时长累计，不依赖墙钟（测试可精确断言）
-          if ((releaseElapsedMs >= opt.releaseTailMs && quietBlocks >= opt.releaseQuietBlocks)
+          if ((releaseElapsedMs >= opt.releaseTailMs && quietMsInRelease >= opt.releaseQuietMs)
             || releaseElapsedMs >= opt.releaseHardMs) finalize();
           return;
         }
@@ -162,7 +171,18 @@
       }
     }
 
-    // 按能量裁掉首尾静音（前后各留 trimMarginMs），缩短上行体积也少让模型偷懒
+    // 按能量裁掉**首部**静音（留 trimMarginMs 余量），缩短上行体积，也少让模型偷懒。
+    //
+    // 150：**尾部一律不裁。** 这一条是「最后一个字被吞」的最终真凶，别再改回来：
+    //   完整音频（184 条里 32 条实测）识别器本身不吞末字——末字 84.4%，缺的 2 条是同音
+    //   错字（桥→瞧、敌营→底颖），不是丢字。但同一段音频经过这里按能量裁尾后，
+    //   8 条对照末字只剩 **37.5%**，关掉尾部裁剪回到 **87.5%**。
+    //   原因：末字的收尾音能量会衰减到 thr（rmsThreshold×0.8 ≈ 0.0096）以下，
+    //   这段**有声的弱尾音**被当成静音从后往前按 20ms 退格剪掉，留下的 120ms 余量补的是静音、
+    //   补不回被剪的字音（145 试过补 400~1500ms，净值 0）。
+    //   146/147 两轮「松手后多收一段」收进来的拖尾，也是在这里被剪回去的——所以那两轮没效果。
+    //   尾部残留的静音对识别没有影响（同一条音频补 0/300/600ms 静音，五条腿结果完全一致），
+    //   代价只是多几百毫秒上行；本地 wasm 不联网，这点体积可以忽略。
     function trim(samples) {
       const win = Math.max(64, Math.floor(rate * 0.02));
       const thr = opt.rmsThreshold * 0.8;
@@ -171,12 +191,11 @@
         for (let k = i; k < Math.min(i + win, samples.length); k++) s += samples[k] * samples[k];
         return Math.sqrt(s / Math.max(1, Math.min(win, samples.length - i)));
       };
-      let a = 0, b = samples.length;
-      while (a < b && loud(a) < thr) a += win;
-      while (b > a && loud(b - win) < thr) b -= win;
-      if (b <= a) return samples;
+      let a = 0;
+      while (a + win < samples.length && loud(a) < thr) a += win;
+      if (a <= 0) return samples;                    // 一开头就有声（或整段都安静）：不动
       const margin = Math.floor(rate * opt.trimMarginMs / 1000);
-      return samples.slice(Math.max(0, a - margin), Math.min(samples.length, b + margin));
+      return samples.slice(Math.max(0, a - margin));  // 只从前面切，尾部原样保留
     }
 
     function concat(list) {
@@ -192,7 +211,7 @@
       if (!collecting) return;
       collecting = false;
       releasing = false;
-      quietBlocks = 0;
+      quietMsInRelease = 0;
       if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
       held = false;
       const voicedMs = (speechAtRelease >= 0 ? speechAtRelease : speechMs);   // 误触判据只算松手前的话
@@ -211,7 +230,7 @@
         deliver(liveText, { ms: 0, audio_ms: Math.round(durationMs), streamed: true }, gen);
         return;
       }
-      await transcribe(trim(raw));
+      await transcribe(opt.trim ? trim(raw) : raw);
     }
 
     function closeLive() {
@@ -439,7 +458,7 @@
         if (on) {                         // 拖尾还没到点又按下了：同一句接着录，别收尾
           held = true;
           releasing = false;
-          quietBlocks = 0;
+          quietMsInRelease = 0;
           if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
           return;
         }
@@ -448,20 +467,24 @@
         // 147：进入拖尾——hold 住 `held`，继续收，由 onSamples 每帧判「是否已排空」。
         releasing = true;
         releaseElapsedMs = 0;
-        quietBlocks = 0;
+        quietMsInRelease = 0;
         speechAtRelease = speechMs;
-        // 硬上限兜底：一直有噪声（风、车、旁边人说话）也不能无限收下去
+        // 兜底定时器：松手后再也**没有帧**到达（页面切后台/音频线程停了）时兜住，
+        //   不能一直挂在 recording 上等 15 秒上限。
+        //   为什么是 2 倍而不是等于硬上限：主判据用的是**帧累计**的 releaseElapsedMs，
+        //   帧率一旦抖动（高负载、后台节流），墙钟会跑在帧累计前面——
+        //   两者取同时刻就会在音频还没收齐时切（测试里 320ms 一帧就露出来了）。
         releaseTimer = setTimeout(() => {
           releaseTimer = null;
           if (collecting) { releasing = false; held = false; finalize(); }
-        }, Math.max(opt.releaseHardMs || 0, opt.releaseTailMs || 0));
+        }, Math.max(opt.releaseHardMs || 0, opt.releaseTailMs || 0) * 2);
       },
     };
 
     function cleanup() {
       if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }   // 146：强停时别让拖尾再触发一次收尾
       collecting = false; held = false; chunks = []; speechMs = 0; quietMs = 0;
-      releasing = false; quietBlocks = 0; speechAtRelease = -1;
+      releasing = false; quietMsInRelease = 0; speechAtRelease = -1;
       pendingFrames = null;
       closeLive();
       try { if (node) { node.onaudioprocess = null; node.disconnect(); } } catch (e) {}
