@@ -6,10 +6,12 @@
 //   a 层（voice.js）只吐文本，b/c/d 三层不知道有语音这回事；
 //   谁把文本送进命令层，由装配层决定（此处与手动打字走同一个入口 CMD.submit）。
 (() => {
-  // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认这一个值 ──────────────
-  // 页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
-  // 改版本时改这里，并在 HANDOFF §5 记一行、同步根目录 CURRENT.md。
-  const BUILD = '2026-12-06 144';
+  // ── 版本指纹：判断「这是哪一版 / 线上跑的是哪一版」只认 build.js ──────────────
+  // 143：**值已搬到 build.js**，本文件不再持有版本字面量——升版不再碰装配层。
+  //   页头右上角显示的就是它，浏览器控制台敲 `BUILD` 也能读到。
+  //   回落值是 'dev' 而不是一个真实版本号：build.js 漏引时页头会明说 dev，
+  //   不会静默显示一个过期版本把人骗过去（_bump 的正则也匹配不到 'dev'）。
+  const BUILD = (typeof globalThis.BUILD === 'string' && globalThis.BUILD) ? globalThis.BUILD : 'dev';
   try { if (typeof window !== 'undefined') window.BUILD = BUILD; } catch (_) {}
   try {
     const el = document.getElementById('buildTag');
@@ -142,189 +144,12 @@
   // 它加载失败时也要走这条路把原因说出来，所以不能等它先来注册。
   try { globalThis.SEMANTIC_NOTE = (msg) => UI.echo(msg); } catch (_) {}
 
-  // ── a 层接线：VOICE --文本--> CMD.submit   VOICE --状态--> UI ──────────
-  // 任何一步失败都只影响语音，不影响打字下令与游戏循环。
-  function wireVoice(){
-    if (typeof VOICE === 'undefined' || !VOICE) return;
-    if (!VOICE.isSupported()) { UI.setVoiceState('unsupported'); return; }
-
-    // 120b：这里原来有一段早退——"从非回环地址打开就把 🎤 置灰"。那是 120 之前
-    // 「识别只能跑在本机 Python 服务」时代写的；120 把识别搬进页面之后它变成反的了：
-    // 线上是 https、hostname 不是回环地址，于是**每个访客的 🎤 都被判成「不可用」并置灰**，
-    // 而页内 wasm 明明是好的（`_probe120_live_asr` 直接调引擎能识别，走的不是这条 UI 路径，
-    // 所以 120 发布时没测出来）。现在页内引擎优先、本机 HTTP 只作兜底，远端页面照样能识别；
-    // 两条都不通时，错误文案会自己把原因说出来。LOCAL_HOSTS 仍用于校验 `?voice=`。
-    const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]'];
-
-    // 后端地址默认 127.0.0.1:8415；换端口时用 ?voice=http://127.0.0.1:8416 打开即可
-    // 102：**只认回环地址**。以前把参数原样塞进 endpoint，一条构造好的链接就能让
-    //   页面把麦克风录音 POST 到别人的服务器（页面来源校验只管了"从哪打开"，没管"发给谁"）。
-    try {
-      const ep = new URLSearchParams(location.search).get('voice');
-      if (ep) {
-        let epHost = '';
-        try { epHost = new URL(ep, location.href).hostname.replace(/^\[|\]$/g, ''); } catch (_) {}
-        if (LOCAL_HOSTS.some(h => h.replace(/^\[|\]$/g, '') === epHost)) VOICE.configure({ endpoint: ep });
-        else UI.echo('已忽略 ?voice= 里的外部地址：识别服务只允许本机回环地址（127.0.0.1 / localhost）。');
-      }
-    } catch (_) {}
-
-    VOICE.onText(({text,empty}) => {
-      // 识别回来 = 麦克风这一趟用完了 → 放开语音层（内部再留 250ms 回声尾巴）。
-      //   放在这里而不是松手时：松手到识别返回之间，声音仍会被录进去。
-      try { if (typeof SPEECH !== 'undefined' && SPEECH) SPEECH.setMic(false); } catch (_) {}
-      // 开屏里的语音自检：结果只显示在开屏上，**不进命令层**——玩家还没开始玩，
-      //   一句"报告"不该变成一条已执行的军令。
-      if (INTRO && INTRO.isOpen()) { INTRO.speech(text, empty || !text); return; }
-      if (empty || !text) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
-      // 144：兵种词同音收紧（工兵→弓兵、枪柄堆→枪兵队）。放在显示和执行**之前**，
-      //   玩家看到的原话和他要说的那一队一致；b 层的 cmdNorm 里同一套还会再走一遍（幂等）。
-      try { if (typeof UNDERSTAND !== 'undefined' && UNDERSTAND.fixHeard) text = UNDERSTAND.fixHeard(text); } catch (_) {}
-      UI.voiceSaid(text);            // 129：手机上右栏是隐藏的，识别到的原文只能走语音窗
-      UI.echo(`🎤 ${text}`);
-      CMD.submit(text, { source: 'voice' });   // 与手动输入同一入口，但来源带下去：134 起主将队不听语音
-    });
-    // 134：边说边显示。这一路**只给界面看**，不进命令层——半句话拿去下令等于替玩家改口。
-    VOICE.onPartial(({ text }) => {
-      if (INTRO && INTRO.isOpen()) { INTRO.hearing(text); return; }
-      UI.voiceHearing(text);
-    });
-    VOICE.onStatus(({state,detail}) => {
-      UI.setVoiceState(state, detail);
-      if (INTRO && INTRO.isOpen()) INTRO.status(state, detail);
-    });
-    VOICE.onProgress(p => {
-      // 130：开屏开着的时候进度只写开屏那一行。页头那条提示条在手机上会压在地图上方，
-      //   两处同时跳数字既吵又容易看成两个不同的下载。
-      if (INTRO && INTRO.isOpen()) { INTRO.download(p); return; }
-      UI.setVoiceProgress(p);
-    });
-
-    const btn = document.getElementById('voiceBtn');
-    if (!btn || !btn.addEventListener) return;
-
-    // 按住说话。注意首次按下要先申请麦克风权限，start() 可能比"松开"慢；
-    // 若不等它就去置 hold，会出现"已经松手却还在录"——所以用 pressed 记录按键真实状态，
-    // start() 回来后再检查一次：手已经松了就提示重按，不偷偷录下去。
-    let pressed = false, starting = false;
-    const press = async ev => {
-      if (ev && ev.preventDefault) ev.preventDefault();
-      pressed = true;
-      // PTT 与语音播报互斥（ADJUTANT.md §7，硬约束不是优化）：
-      //   不掐断的话，麦克风会把副将自己的话录进去，识别成一条新命令，再念再录 → 死循环。
-      //   掐断的内容由语音层记进 cut 日志并转屏（半句话不许只活在扬声器里）。
-      try { if (typeof SPEECH !== 'undefined' && SPEECH) SPEECH.setMic(true); } catch (_) {}
-      if (starting) return;
-      starting = true;
-      try {
-        if (VOICE.status() !== 'listening') {
-          const ok = await VOICE.start();
-          // 130：按下去没反应是这一轮被投诉的第一条。start() 失败时这里是**静默 return**，
-          //   只有 setVoiceState 改了右下角按钮的颜色——手机上那个按钮还被开屏盖着，
-          //   等于什么都没发生。所以每一处早退都要回一句人话。
-          if (!ok) {
-            const why = VOICE.lastError && VOICE.lastError();
-            if (INTRO && INTRO.isOpen()) INTRO.note(why && why.message ? why.message : '麦克风没打开（上一句还在识别，或权限被拒），再试一次。');
-            return;
-          }
-        }
-        if (!pressed) {
-          UI.setVoiceState(VOICE.status(), { hint: '麦克风刚就绪，再按住说一次' });
-          if (INTRO && INTRO.isOpen()) INTRO.note('麦克风已经打开了（第一次要等权限弹框）。再按住 🎤 说一次。');
-          return;
-        }
-        VOICE.hold(true);
-      } finally { starting = false; }
-    };
-    const release = () => {
-      pressed = false;
-      // 102：**无条件松手**。以前判 `VOICE.isRecording()`，而它在首个音频块到达前是 false
-      //   （4096 样本 ≈ 256ms 一块）——任何短于 256ms 的点按都会把 held=true 留在语音层，
-      //   随后一直录到 15 秒上限，松手以后说的话照样被当成军令执行（审查实测）。
-      //   hold(false) 在没在收的时候只是把 held 放掉，不会误发识别。
-      VOICE.hold(false);
-      // 释放麦克风要等**识别返回**之后（见 onText），不是松手就解——上传那 1 秒里
-      //   副将若开口，声音仍在录音尾巴里。这里只挂一个兜底：识别始终没回来也得解开，
-      //   否则这一局副将永远哑掉。
-      setTimeout(() => {
-        try {
-          if (typeof SPEECH !== 'undefined' && SPEECH && SPEECH.__micOn && SPEECH.__micOn()) SPEECH.setMic(false);
-        } catch (_) {}
-      }, 3000);
-    };
-
-    // 123：手机端右下那个话筒接到**同一个** press/release。
-    //   不能各录各的：麦克风权限、PTT 与副将播报互斥、"权限回来时手已松"的兜底、
-    //   松手 3 秒放开麦克风，全在这两个函数里，抄一份出去就是两套行为。
-    //   装配层负责这件事，mobile.js 只管把手指映射成 press/release。
-    try { globalThis.PTT = { press, release }; } catch (_) {}
-
-    btn.addEventListener('pointerdown', press);
-    btn.addEventListener('pointerup', release);
-    btn.addEventListener('pointerleave', release);
-    btn.addEventListener('pointercancel', release);
-    // 键盘/读屏可达：空格按下即开始、松开即结束
-    btn.addEventListener('keydown', ev => { if (ev.key === ' ' || ev.key === 'Enter') press(ev); });
-    btn.addEventListener('keyup', ev => { if (ev.key === ' ' || ev.key === 'Enter') release(); });
-
-    // 120b：**Ctrl 键也是按住说话**（开屏上就是这么教玩家的，所以必须真的能按）。
-    //   三个坑：
-    //     ① 长按会连发 keydown（e.repeat），不挡就会反复 press；
-    //     ② 在输入框里按 Ctrl 是复制粘贴，不算说话——判 activeElement，不跟命令框抢；
-    //     ③ 按住 Ctrl 又按了别的键＝组合键（Ctrl+C / Ctrl+A），这次当没说，立刻收手，
-    //        免得把一段静音当军令送出去。
-    const typingInField = () => {
-      const t = document.activeElement;
-      return !!(t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ''));
-    };
-    let ctrlHeld = false;
-    document.addEventListener('keydown', ev => {
-      if (ev.key !== 'Control') {
-        if (ctrlHeld) { ctrlHeld = false; release(); }    // ③ 有别的键按下，这次不算
-        return;
-      }
-      if (ev.repeat || typingInField()) return;
-      if (ctrlHeld) return;
-      ctrlHeld = true;
-      press(ev);
-    });
-    document.addEventListener('keyup', ev => {
-      if (ev.key !== 'Control' || !ctrlHeld) return;
-      ctrlHeld = false;
-      release();
-    });
-    // 切走窗口时手还按着 Ctrl 的话，keyup 收不到，会一直录到 15 秒上限
-    window.addEventListener('blur', () => { if (ctrlHeld) { ctrlHeld = false; release(); } });
-
-    // 120b：启动时不再探本机 HTTP 服务。页内引擎优先，探 127.0.0.1 在线上必然失败，
-    //   只会把 🎤 说成"服务未连接：另开终端跑 python voice_backend.py"——对访客是纯误导。
-    //   现在只报正常状态；引擎到底能不能用，等第一次按下去（或预热）时自己说话。
-    UI.setVoiceState(VOICE.status(), { hint: '按住 Ctrl 或按住 🎤 说话，松开即下令（识别在页面内跑，不联网）' });
-
-    // 141：把热词灌给识别层。三部分拼成一段：**这张图的地名**（桥、营是本局才有的）、
-    //   **本局部队名**（玩家可以在起名屏改，所以改名之后要重取一次）、
-    //   b 层那份命令域词表（`UNDERSTAND.ASR_HOTWORDS`，跟纠错表放在一起，只有一份）。
-    //   必须赶在引擎建之前：热词只在建识别器时读一次（见 voice.js setHotwords 的注释）。
-    //   失败不影响语音，只是没热词——所以整段包在 try 里。
-    try {
-      const collect = () => {
-        const words = [];
-        const add = w => {
-          const s = String(w || '').trim();
-          // 1 个字不收：单字热词会把正常话拉歪（"桥""走"这种）；超 6 字也不收，模型本来就能连读
-          if (s.length >= 2 && s.length <= 6 && words.indexOf(s) < 0) words.push(s);
-        };
-        try { (SIM.LANDMARKS || []).forEach(l => add(l.name)); } catch (_) { }
-        try { SIM.units.forEach(u => add(u.name)); } catch (_) { }
-        try { if (typeof UNDERSTAND !== 'undefined' && UNDERSTAND) (UNDERSTAND.ASR_HOTWORDS || []).forEach(add); } catch (_) { }
-        // 「枪兵队」拆成「枪 兵 队」：模型是按字建词表的（tokens.txt 一行一个字）
-        return words.map(w => w.split('').join(' ')).join('\n');
-      };
-      VOICE.setHotwords(collect());
-      // 起名屏在 boot 之后确认改名，那一刻要重取部队名——否则玩家改完名，说的新名字没热词
-      globalThis.refreshVoiceHotwords = () => VOICE.setHotwords(collect());
-    } catch (_) { }
-  }
+  // ── a 层接线：实现已搬到 voice_wire.js（2026-12-06，BUILD 144 之后）──────────
+  // 装配层在这一段只做两件事：把依赖递进去、把 PTT 与热词刷新露出来。
+  // 接线本身（按下去录音、松手识别、热词、Ctrl、开屏话筒互斥）在 voice_wire.js 里。
+  // 它不认识战场与命令——文本从 CMD.submit 进去，与手动打字同一个入口。
+  // 为什么搬：main.js 属于 CORE，碰它就得按 L3 跑全量；语音线每轮改的都是这 181 行，
+  //   等于每轮白付一遍全量。搬出去之后语音轮只跑 voice/ui 那几套。
   // ── 部队设置弹窗（121）────────────────────────────────────────────
   // 开局先给部队起名。它不是"设置菜单"：名字是玩家接下来要**开口说**的词，
   //   所以放在开局、语音自检之后——玩家刚试过说话，知道名字是要喊出来的。
@@ -643,7 +468,19 @@
   //   和 PTT 一样是装配层故意露出来的一个口子，不给业务代码用。
   try { globalThis.INTRO = INTRO; } catch (_) {}
 
-  try { wireVoice(); } catch (e) { try { UI.setVoiceState('error', { message: String(e && e.message || e) }); } catch (_) {} }
+  // a 层接线（实现在 voice_wire.js）：递依赖，露 PTT 与热词刷新。
+  //   PTT 给手机话筒与开屏话筒共用一套 press/release；refreshVoiceHotwords 给起名屏在改名后重取。
+  try {
+    const vw = (typeof VOICEWIRE !== 'undefined' && VOICEWIRE)
+      ? VOICEWIRE.attach({
+        VOICE: globalThis.VOICE, UI: globalThis.UI, SPEECH: globalThis.SPEECH,
+        CMD: globalThis.CMD, UNDERSTAND: globalThis.UNDERSTAND, SIM: globalThis.SIM, INTRO
+      }) : null;
+    if (vw) {
+      try { globalThis.PTT = { press: vw.press, release: vw.release }; } catch (_) {}
+      if (vw.refreshHotwords) { try { globalThis.refreshVoiceHotwords = vw.refreshHotwords; } catch (_) {} }
+    }
+  } catch (e) { try { UI.setVoiceState('error', { message: String(e && e.message || e) }); } catch (_) {} }
 
   // ── 再来一局（119）────────────────────────────────────────────────
   // 以前打完一局只有一句"刷新页面可再来一局"，试玩的人得自己去刷地址栏，而且刷新后

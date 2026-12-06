@@ -33,7 +33,13 @@
     //   手机再加上设备输入延迟，合计 100~200ms）。这段是真字的尾音，不是静音。
     //   184 条语料实测：从字尾往里裁 40ms 末字命中 89.7%→78.3%，80ms→64.7%，120ms→42.4%。
     //   所以松手后要再收一段，把管线排空；收的是真音频，补静音完全救不回来（补 700ms 净值 0）。
-    releaseTailMs: 260,
+    // 147：固定 260ms 不够。真机 AudioContext 采集压 2~3 个缓冲（85ms 一块 → 170~256ms），
+    //   260 只能再收 3 块，正好卡在边界——桌面有时有效、手机上多数无效，这就是「试玩版没提升」。
+    //   改成**按静音判断排空**：松手后一直收，直到连续 releaseQuietBlocks 块低于阈值（管线已空，实测 3 块）
+    //   或到 releaseHardMs 硬上限。理想情况 255ms 就收尾，不比原来慢；延迟大的设备自己等到位。
+    releaseTailMs: 260,      // 松手后至少再收这么久（低于此不判静音，防误切）；146 的固定窗口语义见上
+    releaseQuietBlocks: 3,   // 连续安静块数达标即认为管线排空（3 块 ≈ 255ms）
+    releaseHardMs: 1200,     // 松手后硬上限：一直有噪声也不能无限收（实测 900 在输入延迟 260ms 时仍会截断）
     requestTimeoutMs: 20000,
     // 热词（141）：由接线层（main.js）从地图与部队名拼好后 setHotwords 灌进来。
     //   **本层不认识内容**——它就是一段「每行一条、字之间空格」的文本，引擎照用。
@@ -80,8 +86,8 @@
     //   （85~170ms）正好是句子的**第一个字**——这里先攒着，流建好立刻补喂，
     //   否则每句话都会丢掉开头半拍（"全军"被听成"军"）。
     let pendingFrames = null;
-    // 146：松手拖尾的定时器（见 hold()）
-    let releaseTimer = null;
+    // 146：松手拖尾的定时器（硬上限）；147：拖尾期间按静音判断管线是否排空
+    let releaseTimer = null, releasing = false, releaseElapsedMs = 0, quietBlocks = 0, speechAtRelease = -1;
 
     const emit = (kind, payload) => {
       for (const fn of listeners[kind].slice()) {
@@ -98,11 +104,24 @@
       const frameMs = (f32.length / rate) * 1000;
 
       if (opt.mode === 'ptt') {
-        if (!held) { collecting = false; return; }
+        if (!held && !releasing) { collecting = false; return; }
         if (!collecting) { chunks = []; collecting = true; speechMs = 0; setState('recording'); }
         chunks.push(f32.slice());
         speechMs += frameMs;
         feedLive(f32);
+        // 147：松手后不是"再收固定 260ms"，而是收到管线排空为止——
+        //   采完到回调的延迟在真机上是 2~3 个缓冲（170~256ms），固定窗口要么不够、要么白等。
+        //   收到的帧变安静，说明在途的尾音已经到齐、且句尾本来就是静音，这时才收尾。
+        if (releasing) {
+          let sum = 0;
+          for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+          const rms = Math.sqrt(sum / Math.max(1, f32.length));
+          if (rms < opt.rmsThreshold) quietBlocks++; else quietBlocks = 0;
+          releaseElapsedMs += frameMs;                 // 用帧时长累计，不依赖墙钟（测试可精确断言）
+          if ((releaseElapsedMs >= opt.releaseTailMs && quietBlocks >= opt.releaseQuietBlocks)
+            || releaseElapsedMs >= opt.releaseHardMs) finalize();
+          return;
+        }
         if (speechMs >= opt.maxUtteranceMs) finalize();
         return;
       }
@@ -172,13 +191,19 @@
     async function finalize() {
       if (!collecting) return;
       collecting = false;
+      releasing = false;
+      quietBlocks = 0;
+      if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
+      held = false;
+      const voicedMs = (speechAtRelease >= 0 ? speechAtRelease : speechMs);   // 误触判据只算松手前的话
+      speechAtRelease = -1;
       const raw = concat(chunks);
       chunks = [];
       const durationMs = (raw.length / rate) * 1000;
       // 流式这一趟的最终全文：录的时候已经在解了，这里只是收尾。
       //   拿得到就用它（省掉再整段解一遍的 200ms）；拿不到才回退整段——两条路都能到终点。
       const liveText = closeLive();
-      if (durationMs < opt.minSpeechMs) {          // 误触，不打扰
+      if (voicedMs < opt.minSpeechMs) {            // 误触，不打扰（拖尾收进来的静音不算）
         setState(opt.mode === 'ptt' ? 'listening' : 'listening');
         return;
       }
@@ -413,27 +438,30 @@
       hold(on) {
         if (on) {                         // 拖尾还没到点又按下了：同一句接着录，别收尾
           held = true;
+          releasing = false;
+          quietBlocks = 0;
           if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
           return;
         }
         // 没在收（点了一下就松、或已经收尾完）：直接放掉，不排定时器
-        if (!collecting || releaseTimer) { held = false; return; }
-        const wait = Math.max(0, opt.releaseTailMs || 0);
-        if (!wait) { held = false; finalize(); return; }
-        // **held 必须留到定时器到点**：拖尾窗口里到的帧要照常进 chunks，
-        //   提前置 false 会让 onSamples 第一行就 return，还会把 collecting 清掉——
-        //   那样拖尾等于没用（实测过：calls 0 次，整句不送识别）。
+        if (!collecting || releasing) { held = false; return; }
+        // 147：进入拖尾——hold 住 `held`，继续收，由 onSamples 每帧判「是否已排空」。
+        releasing = true;
+        releaseElapsedMs = 0;
+        quietBlocks = 0;
+        speechAtRelease = speechMs;
+        // 硬上限兜底：一直有噪声（风、车、旁边人说话）也不能无限收下去
         releaseTimer = setTimeout(() => {
           releaseTimer = null;
-          held = false;                   // 从这一刻起新到的帧不再收
-          if (collecting) finalize();
-        }, wait);
+          if (collecting) { releasing = false; held = false; finalize(); }
+        }, Math.max(opt.releaseHardMs || 0, opt.releaseTailMs || 0));
       },
     };
 
     function cleanup() {
       if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }   // 146：强停时别让拖尾再触发一次收尾
       collecting = false; held = false; chunks = []; speechMs = 0; quietMs = 0;
+      releasing = false; quietBlocks = 0; speechAtRelease = -1;
       pendingFrames = null;
       closeLive();
       try { if (node) { node.onaudioprocess = null; node.disconnect(); } } catch (e) {}
