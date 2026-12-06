@@ -39,13 +39,36 @@
     //   · 块大小由设备决定（4096@48k ≈ 85ms，1024@48k 只有 21ms），按「3 块」判排空在块小的设备上
     //     等于只等 64ms，比 146 还早——这就是「改了还是没提升」的另一半原因。
     //   所以判据一律用**毫秒**，与块大小无关。
-    releaseTailMs: 400,      // 松手后最短再收这么久（低于此不判静音，防误切）
+    releaseTailMs: 600,      // 松手后最短再收这么久（低于此不判静音，防误切）
+                             //   151 从 400 提到 600：手机若不照办 16k（上下文跑 48k，帧长 85ms），
+                             //   400ms 只够 4~5 帧，扛不住 200~400ms 的设备输入延迟。
     releaseQuietMs: 450,     // 连续累计安静这么久，才认为管线已经排空（≈ 在途音频 + 句尾静音）
-    // 判「安静」的阈值必须比录制的 rmsThreshold 更低：末字（河/营/桥/着）的收尾音能量
-    //   常常落在 0.006~0.012 之间，用 0.012 判会把**真有声音的尾音**当静音，3 块就收尾、字被切掉。
-    releaseQuietRms: 0.010,
-    releaseHardMs: 1400,     // 松手后硬上限：一直有噪声也不能无限收
-                             //   （D=600 的设备上安静判据要 ~1010ms 才走完，900 会提前切）
+    // 151：**帧长随设备变，拖尾下限必须跟着放大。** 页面用 `new AudioContext({sampleRate:16000})`，
+    //   浏览器照办时 ScriptProcessor(4096) 一块就是 4096/16000 = **256ms**，不是探针里假定的 85ms。
+    //   块越大，管线里压着的在途音频越多：256ms 一块时 2~3 块在途 = 512~768ms，
+    //   而 400ms 的固定下限在真实帧长下等于「只等一块半」——末字尾音还在路上就收尾了。
+    //   前几轮全部用 85ms 的假帧验证，所以这个洞一直没露出来。
+    releaseTailBuffers: 4,   // 松手后至少再收这么多块（与 releaseTailMs 取大）
+    releaseQuietBuffers: 2,  // 至少连续这么多块安静（与 releaseQuietMs 取大）
+    // 判「安静」的阈值要比录制阈值低得多：末字（河/营/桥/着）的收尾音能量常落在 0.004~0.012，
+    //   再叠上手机的环境底噪，用 0.010 判仍会把**真有声音的尾音**当静音。
+    releaseQuietRms: 0.004,
+    releaseHardMs: 1800,     // 松手后硬上限：一直有噪声也不能无限收
+    // 151：流式解码是同步的。手机上它一旦比实时慢，就会占住主线程，
+    //   ScriptProcessor 的回调迟到甚至丢帧——丢的往往就是句尾。超过这个比例就停掉流式，
+    //   改成录完再整段解（慢一点，但音频是全的）。
+    liveDecodeBudget: 0.7,   // 单帧解码耗时 > 帧长 × 0.7 就放弃流式
+                             //   （桌面 48k 上下文实测单帧最大 48ms / 帧长 85ms = 0.56，
+                             //     0.4 会让桌面也白白丢掉流式显示；手机慢 2 倍以上才会真触发）
+    // 151：流式收尾后再用**同一段原始音频**整段解一遍（本地引擎，不裁尾）。
+    //   只在「流式结果是整段结果的严格前缀」时采用整段结果——那正是末字被吞的形状；
+    //   两者只是同音错字不同时保持流式结果。代价是多一次整段解码（桌面 ~200ms）。
+    verifyTail: true,
+    // 151：真机取证。打开后保留最后一句的原始音频（api.debugAudio()），其余时候不留，省内存。
+    debug: false,
+    // 151：麦克风约束做成可配。默认三个都开（降噪/自动增益对弱尾音有好处也有坏处——
+    //   降噪可能把末字的弱尾音当噪声切掉）。真机取证时可以关掉对比，见 voice_wire.js 的 ?voicemic=raw。
+    micConstraints: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     requestTimeoutMs: 20000,
     // 热词（141）：由接线层（main.js）从地图与部队名拼好后 setHotwords 灌进来。
     //   **本层不认识内容**——它就是一段「每行一条、字之间空格」的文本，引擎照用。
@@ -95,6 +118,18 @@
     // 146：松手拖尾的定时器（硬上限）；147/150：拖尾期间按「累计安静毫秒」判断管线是否排空
     let releaseTimer = null, releasing = false, releaseElapsedMs = 0, quietMsInRelease = 0, speechAtRelease = -1;
 
+    // 151：每句一份统计，真机取证与探针都读它。开销是几个数字，不影响录音。
+    //   为什么要有：前几轮「实测通过」全是在假帧环境里量的，真机一出问题就无从查起——
+    //   有了它，真机上能直接回答「帧多长、收尾收了几块、走了哪条路、两条路各认出什么」。
+    const nowMs = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
+    let dbg = null, lastDbg = null, lastRaw = null;
+    const newDbg = (why) => ({
+      why, rate, frames: 0, frameLens: [], frameMsMax: 0, t0: nowMs(),
+      tRelease: 0, releaseFrames: 0, tailFrames: 0, tailMs: 0, quietAtRelease: 0,
+      reason: '', rawMs: 0, path: '', textStream: null, textWhole: null, textFinal: '',
+      tFinalize: 0, streamed: false, verifyTail: !!opt.verifyTail,
+    });
+
     const emit = (kind, payload) => {
       for (const fn of listeners[kind].slice()) {
         try { fn(payload); } catch (e) { /* 订阅方报错不影响录音 */ }
@@ -111,7 +146,16 @@
 
       if (opt.mode === 'ptt') {
         if (!held && !releasing) { collecting = false; return; }
-        if (!collecting) { chunks = []; collecting = true; speechMs = 0; setState('recording'); }
+        if (!collecting) {
+          chunks = []; collecting = true; speechMs = 0; setState('recording');
+          dbg = newDbg('ptt'); dbg.rate = rate; dbg.streamed = !!live;
+        }
+        if (dbg) {
+          dbg.frames++;
+          dbg.ms = (dbg.ms || 0) + frameMs;
+          if (dbg.frameLens.length < 400) dbg.frameLens.push(f32.length);
+          dbg.frameMsMax = Math.max(dbg.frameMsMax, frameMs);
+        }
         chunks.push(f32.slice());
         speechMs += frameMs;
         feedLive(f32);
@@ -124,11 +168,18 @@
           let sum = 0;
           for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
           const rms = Math.sqrt(sum / Math.max(1, f32.length));
-          // 阈值用 releaseQuietRms（低于录制阈值）：末字的弱尾音不能算静音，否则字被切
+          // 阈值用 releaseQuietRms（远低于录制阈值）：末字的弱尾音不能算静音，否则字被切
           if (rms < opt.releaseQuietRms) quietMsInRelease += frameMs; else quietMsInRelease = 0;
           releaseElapsedMs += frameMs;                 // 用帧时长累计，不依赖墙钟（测试可精确断言）
-          if ((releaseElapsedMs >= opt.releaseTailMs && quietMsInRelease >= opt.releaseQuietMs)
-            || releaseElapsedMs >= opt.releaseHardMs) finalize();
+          // 151：两个下限都按**真实帧长**放大（块数 × 帧长），与 releaseTailMs/QuietMs 取大。
+          const minTail = Math.max(opt.releaseTailMs, (opt.releaseTailBuffers || 0) * frameMs);
+          const minQuiet = Math.max(opt.releaseQuietMs, (opt.releaseQuietBuffers || 0) * frameMs);
+          if (dbg) { dbg.tailFrames++; dbg.tailMs += frameMs; dbg.quietAtRelease = quietMsInRelease; }
+          if ((releaseElapsedMs >= minTail && quietMsInRelease >= minQuiet)
+            || releaseElapsedMs >= opt.releaseHardMs) {
+            if (dbg) dbg.reason = releaseElapsedMs >= opt.releaseHardMs ? 'hard' : 'quiet';
+            finalize();
+          }
           return;
         }
         if (speechMs >= opt.maxUtteranceMs) finalize();
@@ -162,7 +213,25 @@
         return;
       }
       let txt = '';
+      const tFeed = nowMs();
       try { txt = live.feed(f32, rate); } catch (_) { live = null; return; }
+      // 151：流式解码是**同步**的，会占住主线程。手机上它和游戏渲染抢主线程，
+      //   ScriptProcessor 的回调就可能迟到甚至丢帧——所以把耗时记下来，真机上一眼能看出是不是它。
+      const cost = nowMs() - tFeed;
+      if (dbg) {
+        dbg.decodeMs = (dbg.decodeMs || 0) + cost;
+        dbg.decodeMaxMs = Math.max(dbg.decodeMaxMs || 0, cost);
+        dbg.decodeCalls = (dbg.decodeCalls || 0) + 1;
+      }
+      // 超预算就停流式：再解下去是在跟麦克风抢主线程，丢帧的代价是整句尾音。
+      //   停掉之后 finalize 拿不到流式文本，自然走整段解码——慢一点，但音频是全的。
+      const frameMs = (f32.length / rate) * 1000;
+      if (opt.liveDecodeBudget > 0 && cost > frameMs * opt.liveDecodeBudget) {
+        if (dbg) dbg.liveBail = { costMs: Math.round(cost), frameMs: Math.round(frameMs) };
+        try { live.close(); } catch (_) { }
+        live = null; liveLast = ''; liveEmitAt = 0; pendingFrames = null;
+        return;
+      }
       const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
       if (txt && txt !== liveLast && now - liveEmitAt >= 150) {
         liveLast = txt;
@@ -207,8 +276,19 @@
       return out;
     }
 
+    // 151：整段解一遍——只用页面内引擎、不走 HTTP、不裁尾。给「流式收尾丢末字」当对照与补救。
+    async function wholeText(samples) {
+      try {
+        const local = await ensureLocal();
+        if (!local || typeof local.transcribe !== 'function') return '';
+        const r = await local.transcribe(samples, rate);
+        return String((r && r.text) || '').trim();
+      } catch (_) { return ''; }
+    }
+
     async function finalize() {
       if (!collecting) return;
+      const myGen = gen;                     // 151：下面多了两次 await，必须锁住代次
       collecting = false;
       releasing = false;
       quietMsInRelease = 0;
@@ -219,17 +299,38 @@
       const raw = concat(chunks);
       chunks = [];
       const durationMs = (raw.length / rate) * 1000;
+      const d = dbg; dbg = null;
+      if (d) { d.tFinalize = nowMs(); d.rawMs = Math.round(durationMs); }
+      if (opt.debug) lastRaw = raw;
       // 流式这一趟的最终全文：录的时候已经在解了，这里只是收尾。
-      //   拿得到就用它（省掉再整段解一遍的 200ms）；拿不到才回退整段——两条路都能到终点。
+      //   拿得到就用它；拿不到才回退整段——两条路都能到终点。
       const liveText = closeLive();
+      if (d) { d.textStream = liveText || ''; d.path = liveText ? 'stream' : 'whole'; }
       if (voicedMs < opt.minSpeechMs) {            // 误触，不打扰（拖尾收进来的静音不算）
+        if (d) lastDbg = d;
         setState(opt.mode === 'ptt' ? 'listening' : 'listening');
         return;
       }
       if (liveText) {
-        deliver(liveText, { ms: 0, audio_ms: Math.round(durationMs), streamed: true }, gen);
+        let text = liveText;
+        let meta = { ms: 0, audio_ms: Math.round(durationMs), streamed: true };
+        // 151：流式收尾**可能丢末字**（真实帧长 256ms 时拖尾不够、端点 reset、掉帧）。
+        //   同一段原始音频整段再解一遍：只有当流式结果是整段结果的**严格前缀**时才换用整段结果——
+        //   那是「末字被吞」的形状；两边只是同音错字不同则保持流式结果，不去动已验证过的行为。
+        if (opt.verifyTail) {
+          const whole = await wholeText(raw);
+          if (d) d.textWhole = whole || '';
+          if (whole && whole.length > text.length && whole.indexOf(text) === 0) {
+            text = whole;
+            meta = { ms: 0, audio_ms: Math.round(durationMs), streamed: true, tailFixed: true };
+            if (d) d.path = 'stream+whole';
+          }
+        }
+        if (d) { d.textFinal = text; lastDbg = d; }
+        deliver(text, meta, myGen);
         return;
       }
+      if (d) lastDbg = d;
       await transcribe(opt.trim ? trim(raw) : raw);
     }
 
@@ -364,6 +465,12 @@
       lastError() { return lastError; },
       lastText() { return lastText; },
       isRecording() { return collecting; },
+      // 151：真机取证。debug() 给最后一句的统计（帧长、收尾收了几块、走了哪条路、两条路各认出什么）；
+      //   debugAudio() 只在 configure({debug:true}) 之后才给原始音频，用来在真机上把录音导出来复现。
+      debug() { return lastDbg ? Object.assign({}, lastDbg, { frameLens: lastDbg.frameLens.slice(0, 80) }) : null; },
+      // 正在录的这一句的实时统计（探针按「已收到多少毫秒」决定何时松手，模拟真人说完就放）。
+      debugLive() { return dbg; },
+      debugAudio() { return opt.debug ? lastRaw : null; },
 
       onText(fn) { listeners.text.push(fn); return () => { const i = listeners.text.indexOf(fn); if (i >= 0) listeners.text.splice(i, 1); }; },
       // 134：边录边认出来的字（还可能是错的，随手会改）。只给界面看，不进命令层——
@@ -414,7 +521,7 @@
         try {
           // 141：加 autoGainControl —— 手机上离嘴远、说话轻是常态，识别层吃的是**音量**，
           //   音量低一半就等于少一半上下文。回声消除留着：游戏自己在放音效，不消会把自己录进去。
-          micStream = await env.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+          micStream = await env.getUserMedia({ audio: opt.micConstraints });
           ctx = new env.AudioContext({ sampleRate: opt.targetRate });
           rate = ctx.sampleRate || opt.targetRate;   // 浏览器有权忽略 sampleRate，以后者为准
           source = ctx.createMediaStreamSource(micStream);
@@ -469,6 +576,7 @@
         releaseElapsedMs = 0;
         quietMsInRelease = 0;
         speechAtRelease = speechMs;
+        if (dbg) { dbg.tRelease = nowMs(); dbg.releaseFrames = dbg.frames; dbg.streamed = !!live; }
         // 兜底定时器：松手后再也**没有帧**到达（页面切后台/音频线程停了）时兜住，
         //   不能一直挂在 recording 上等 15 秒上限。
         //   为什么是 2 倍而不是等于硬上限：主判据用的是**帧累计**的 releaseElapsedMs，

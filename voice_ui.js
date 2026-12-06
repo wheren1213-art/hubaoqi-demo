@@ -221,6 +221,87 @@
     }
   }
 
+  // ── 151：真机自诊断面板（只有 ?voicedebug=1 才出现）──────────────────────
+  // 为什么必须有它：前三轮「实测通过」全是在桌面 + 假麦克风里量的，真机一出问题，
+  //   现场是什么样没人知道——帧多长、采样率多少、松手后收了几块、为什么收尾、走了哪条路、
+  //   流式与整段各认出什么、解码占了多久，全在 voice.js 的统计里，就是没人看得见。
+  //   这个面板把它们摊在屏幕上；再加一个「导出这一句」按钮，把原始录音存成 WAV，
+  //   拿到电脑上就能原样复现。默认不开，不影响正常游玩。
+  function initVoiceDebug() {
+    let on = false;
+    try { on = new URLSearchParams(location.search).get('voicedebug') === '1'; } catch (_) { }
+    if (!on) return;
+    if (typeof VOICE === 'undefined' || !VOICE || typeof VOICE.configure !== 'function') return;
+    try { VOICE.configure({ debug: true }); } catch (_) { return; }
+
+    const box = document.createElement('div');
+    box.id = 'voiceDebugPanel';
+    box.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:99999;max-width:min(94vw,560px);'
+      + 'background:rgba(10,14,12,.93);color:#dfe6d6;border:1px solid #7d8a6a;border-radius:6px;'
+      + 'padding:6px 8px;font:11px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;'
+      + '-webkit-user-select:text;user-select:text;pointer-events:auto;';
+    const text = document.createTextNode('语音诊断已开（?voicedebug=1）。按住说一句，这里会显示这一句的现场数据。');
+    box.appendChild(text);
+    const btn = document.createElement('button');
+    btn.textContent = '导出这一句的录音（WAV）';
+    btn.style.cssText = 'margin-top:5px;font:inherit;padding:3px 8px;background:#2f3a33;color:#eae6d1;'
+      + 'border:1px solid #7d8a6a;border-radius:4px;';
+    btn.addEventListener('click', () => {
+      const raw = VOICE.debugAudio && VOICE.debugAudio();
+      if (!raw || !raw.length) { text.nodeValue = '还没有录音：先按住说一句，再点导出。'; return; }
+      const d = VOICE.debug() || {};
+      const rate = d.rate || 16000, n = raw.length;
+      const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+      const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+      str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+      v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      str(36, 'data'); v.setUint32(40, n * 2, true);
+      let off = 44;
+      for (let i = 0; i < n; i++) {
+        const x = Math.max(-1, Math.min(1, raw[i]));
+        v.setInt16(off, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+        off += 2;
+      }
+      const a = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+      a.href = url;
+      a.download = 'voice_last_' + rate + 'Hz.wav';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+    box.appendChild(document.createElement('br'));
+    box.appendChild(btn);
+    document.body.appendChild(box);
+
+    let lastKey = '';
+    const render = () => {
+      const d = VOICE.debug && VOICE.debug();
+      if (!d || !d.tFinalize) return;
+      const key = [d.tFinalize, d.frames, d.textFinal, d.path].join('|');
+      if (key === lastKey) return;
+      lastKey = key;
+      const frameMs = d.frameLens && d.frameLens.length ? Math.round(d.frameLens[0] / (d.rate || 16000) * 1000) : 0;
+      const lines = [
+        '帧 ' + (d.frameLens && d.frameLens[0]) + ' 样本 @ ' + d.rate + 'Hz（' + frameMs + 'ms/帧）  共 ' + d.frames + ' 帧',
+        '松手后收 ' + d.tailFrames + ' 帧 / ' + Math.round(d.tailMs || 0) + 'ms  收尾原因 ' + (d.reason || '?') + '  原始音频 ' + d.rawMs + 'ms',
+        '路径 ' + (d.path || '?') + (d.liveBail ? '（流式因解码过慢被停：' + d.liveBail.costMs + 'ms / 帧长 ' + d.liveBail.frameMs + 'ms）' : ''),
+        '流式「' + (d.textStream || '') + '」',
+        '整段「' + (d.textWhole || '') + '」',
+        '交付「' + (d.textFinal || '') + '」',
+        '解码 ' + (d.decodeCalls || 0) + ' 次  累计 ' + Math.round(d.decodeMs || 0) + 'ms  单次最大 ' + Math.round(d.decodeMaxMs || 0) + 'ms',
+        '麦克风约束 ' + (() => {
+          const c = (VOICE.options && VOICE.options().micConstraints) || {};
+          return '降噪' + (c.noiseSuppression ? '开' : '关') + ' 自动增益' + (c.autoGainControl ? '开' : '关') + ' 回声消除' + (c.echoCancellation ? '开' : '关');
+        })(),
+      ];
+      text.nodeValue = lines.join('\n');
+    };
+    setInterval(render, 400);
+  }
+
   globalThis.VOICEUI = {
     // 语音窗
     said: voiceSaid, note: voiceNote, state: voiceState,
@@ -230,5 +311,9 @@
     pin: v => { mVoicePin = !!v; },
     // 按钮与进度
     setState: setVoiceState, setProgress: setVoiceProgress,
+    // 151：真机自诊断（?voicedebug=1）
+    debugPanel: initVoiceDebug,
   };
+  if (document.body) initVoiceDebug();
+  else document.addEventListener('DOMContentLoaded', initVoiceDebug);
 })();

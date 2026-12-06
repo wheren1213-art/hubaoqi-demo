@@ -46,6 +46,16 @@
       }
     } catch (_) { }
 
+    // 151：真机取证开关。浏览器的降噪与自动增益有可能把末字的弱尾音当噪声切掉，
+    //   ?voicemic=raw 关掉这两项（回声消除留着，游戏自己在放音效），用来在真机上做一次 A/B。
+    //   默认不改，仍是三个都开。
+    try {
+      const micMode = new URLSearchParams(location.search).get('voicemic');
+      if (micMode === 'raw') {
+        VOICE.configure({ micConstraints: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: false } });
+      }
+    } catch (_) { }
+
     VOICE.onText(({ text, empty }) => {
       // 识别回来 = 麦克风这一趟用完了 → 放开语音层（内部再留 250ms 回声尾巴）。
       //   放在这里而不是松手时：松手到识别返回之间，声音仍会被录进去。
