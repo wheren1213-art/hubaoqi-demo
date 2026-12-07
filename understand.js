@@ -3351,10 +3351,79 @@
     return cmd;
   }
 
+  // ── 155：同音动词补全（解析层补 action，不改玩家原话）──────────────────
+  // 语音引擎（paraformer）不建模声调：去/区、到/道、回/会 拼音全等，声学上不可分。
+  // voice 线实测：队名与地标都认对、只缺中间那个动词时，可以用残段的拼音全等反查合法动词。
+  // 三条边界：
+  //   ① 只在「action 空 + 主语已认出 + 地标已认出」时触发——命令空间封闭，主语宾语都给定，
+  //      中间那个字只可能是动词；缺任一条就维持原来的 ask，不扩大解释面。
+  //   ② 只认 sameSound 全等，不用 nearSound：近音（营/银）在这个位置会大面积误伤，
+  //      voice 线实测净负。全等才补，先命中先返回。
+  //   ③ 不改玩家原话、不造结构：只写 cmd.action 与 cmd.inferred 痕迹，回执/日志可追溯。
+  // 补语单独成段不是动词（「卡住西北桥那条路」的「住」不能补成 DEFEND），逐字跳过。
+  const INFER_VERBS={
+    去:'MOVE',到:'MOVE',往:'MOVE',向:'MOVE',回:'MOVE',奔:'MOVE',赴:'MOVE',进:'MOVE',
+    守:'DEFEND',驻:'DEFEND',防:'DEFEND',
+    攻:'ATTACK',打:'ATTACK',击:'ATTACK',杀:'ATTACK',
+    占:'CAPTURE',夺:'CAPTURE',集:'RALLY',聚:'RALLY',
+    撤:'RETREAT',退:'RETREAT',停:'STOP',报:'REPORT',侦:'RECON',随:'FOLLOW',
+  };
+  const INFER_VERB_KEYS=Object.keys(INFER_VERBS);
+  const INFER_NOT_VERB=new Set(['住','着','了','过','起','下']);
+  // 集合主语：unitIds=['ALL'] 时按 registry 找不到单支部队的 name，只能取集合词之后。
+  //   与探针 d 用同一份词表；不在这里扩，免得判据 2 的 151 句被多补。
+  const INFER_COLLECTIVE=['全军','所有人','全体','各部'];
+  function inferVerbFromSound(raw,res){
+    const cmd=res&&res.cmd;
+    if(!cmd||cmd.action)return false;
+    if(!cmd.unitIds||!cmd.unitIds.length||!cmd.locId)return false;
+    const P=(typeof globalThis!=='undefined'&&globalThis.PINYIN)||null;
+    if(!P||typeof P.sameSound!=='function')return false;
+    const s=String(raw||'');
+    const loc=landmarkById(cmd.locId);
+    if(!loc||!loc.name)return false;
+    // 残段＝主语之后、地标名第一次出现之前。主语先认第一支部队的 name；
+    //   ALL（或名字没在 registry 里的）认集合词之后。都找不到就不猜。
+    let ui=-1;
+    const u=REG.units.find(x=>x.id===cmd.unitIds[0]);
+    if(u&&u.name){const p=s.indexOf(u.name);if(p>=0)ui=p+u.name.length;}
+    if(ui<0){
+      const coll=INFER_COLLECTIVE.find(w=>s.indexOf(w)>=0);
+      if(!coll)return false;
+      ui=s.indexOf(coll)+coll.length;
+    }
+    const li=s.indexOf(loc.name,ui);
+    if(li<0)return false;
+    const mid=s.slice(ui,li).replace(/[\s，,。.]/g,'');
+    if(!mid||mid.length>2)return false;
+    for(const ch of mid){
+      if(INFER_NOT_VERB.has(ch))continue;
+      for(const v of INFER_VERB_KEYS){
+        if(P.sameSound(ch,v)){
+          cmd.action=INFER_VERBS[v];
+          cmd.inferred={from:ch,to:v,action:INFER_VERBS[v]};
+          // ask 分支带着 clarification_required=true 与「要部队做什么」的追问，
+          //   补上动作后要一并清掉，否则 c 层既执行又追问。
+          res.clarification_required=false;
+          res.missing=null;
+          delete res.assistantQuestion;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   globalThis.UNDERSTAND={
     // 解析与理解（纯逻辑，不依赖 wire，可注入任意注册表独立测试）
     // parse 走 guardOut：绑定了 c 层能力表之后，b 层不会交出 c 层不认识的 action。
-    parse:(raw,opt)=>guardOut(parseCommand(raw,opt)),parseCommand:parseCommand,guard:guardOut,
+    // 155：补全放在 guardOut 之前——补出的 action 同样要过能力表闸。
+    parse:(raw,opt)=>{
+      const r=parseCommand(raw,opt);
+      inferVerbFromSound(raw,r);
+      return guardOut(r);
+    },
+    parseCommand:parseCommand,guard:guardOut,
     bindCaps:bindCaps,declaredActions:declaredActions,
     declaredTactics:declaredTactics,TACTICS:TACTICS,
     initRegistry:initRegistry,cmdNorm:cmdNorm,cmdFindSpans:cmdFindSpans,

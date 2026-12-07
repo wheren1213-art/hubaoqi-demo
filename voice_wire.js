@@ -60,13 +60,21 @@
       // 识别回来 = 麦克风这一趟用完了 → 放开语音层（内部再留 250ms 回声尾巴）。
       //   放在这里而不是松手时：松手到识别返回之间，声音仍会被录进去。
       try { if (SPEECH) SPEECH.setMic(false); } catch (_) { }
+      // 153b：纠错提到**所有分支之前**，包括下面的开屏自检。
+      //   原来这一句在开屏 return 之后 —— 玩家在开屏按住 🎤 试「二队去北营」，看到的是原始串
+      //   「二队区北营」，以为纠错根本没生效（2026-12-07 上司反馈的现象之一）。
+      //   开屏只显示、不进命令层，纠错只改要显示的字，不会把自检变成一条军令。
+      let said = text;
+      try {
+        if (!empty && said && typeof UNDERSTAND !== 'undefined' && UNDERSTAND.fixHeard) said = UNDERSTAND.fixHeard(said);
+      } catch (_) { }
       // 开屏里的语音自检：结果只显示在开屏上，**不进命令层**——玩家还没开始玩，
       //   一句"报告"不该变成一条已执行的军令。
-      if (INTRO && INTRO.isOpen()) { INTRO.speech(text, empty || !text); return; }
-      if (empty || !text) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
+      if (INTRO && INTRO.isOpen()) { INTRO.speech(said, empty || !said); return; }
+      if (empty || !said) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
       // 144：兵种词同音收紧（工兵→弓兵、枪柄堆→枪兵队）。放在显示和执行**之前**，
       //   玩家看到的原话和他要说的那一队一致；b 层的 cmdNorm 里同一套还会再走一遍（幂等）。
-      try { if (typeof UNDERSTAND !== 'undefined' && UNDERSTAND.fixHeard) text = UNDERSTAND.fixHeard(text); } catch (_) { }
+      text = said;
       UI.voiceSaid(text);            // 129：手机上右栏是隐藏的，识别到的原文只能走语音窗
       UI.echo(`🎤 ${text}`);
       CMD.submit(text, { source: 'voice' });   // 与手动输入同一入口，但来源带下去：134 起主将队不听语音

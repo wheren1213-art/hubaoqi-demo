@@ -70,7 +70,19 @@
     SETTLE: 0.05,    // 与模板差小于这个值（世界像素）就算"站好了"——重绘不用再为它出帧
     SEP_R: .42,      // 同格分离半径（格）：同格 k 支的锚点摊在这个圆上
     SEP_MIN: .6,     // 同格分离的**保证值**（格）：任意两支的锚点间距 ≥ 它
-    SEP_RATE: 6      // 锚点偏移的缓动速率（1/秒）：堆叠变化时不跳
+    SEP_RATE: 6,     // 锚点偏移的缓动速率（1/秒）：堆叠变化时不跳
+    // ── 157：接敌压扁（只改画，不改占位规则）───────────────────────────
+    // 场景：`sim.js` 的占位规则保证敌我锚点间距 ≥1 格，而一簇方阵画到 2.11 格宽
+    //   （59px），于是接战那一刻两簇必然重叠 53%（`_probe157_clump.js` 实算）。
+    //   那 1 格是**战斗数值**的底线，不能动；能动的是"一簇画多宽"。
+    // 做法：与敌军相距 ≤SQ_R 格时，沿**朝敌那一侧**把兵位压扁（垂直方向不变）。
+    //   只压接敌轴向的好处：不接敌时观感一个字不变（判据要求 59×52 不变），
+    //   而打起来时两队之间让出一条缝——玩家看得出这是两支在接触，不是一坨。
+    SQ_R: 1.5,       // 触发距离（格）：与最近敌军锚点距离 ≤ 它就算"贴上了"
+    SQ_RATE: 3.5,    // 压扁量的缓动速率（1/秒）。比 SEP_RATE 慢一半：
+                     //   判据要求每帧尺度变化 ≤3px，59→34px 是 25px，首帧变化率不能超过 12%
+    SQ_DEPTH: .5     // 压到多深：沿敌轴缩到 (1−它)＝50%，包围盒 59→34px，
+                     //   锚点相距 1 格时重叠从 53% 降到约 10%（判据 ≤15%）
   };
 
   // 98（Q29 / overlap_test）：方阵 16 兵位必须**同时**满足「第 CORE 号在锚点 (0,0)」
@@ -336,7 +348,10 @@
       wasMove: false,  // 上一帧在不在走（检"静止→移动"这个沿）
       rate: null,      // 每兵的缓动速率倍率（懒算，见 rateOf）
       jit: null,       // 每兵的微摆参数 {f, p}（懒算，见 jitterOf）
-      scat: null       // 关掉戒备时的兵位（110，懒算，见 scatterSlots／buildScatter）
+      scat: null,      // 关掉戒备时的兵位（110，懒算，见 scatterSlots／buildScatter）
+      // ── 157：接敌压扁（纯画面量，d 层一个都不读）────────────────────
+      sq: 0,           // 压扁量 0..1，缓动逼近"贴没贴上敌军"
+      sqAxis: { x: 0, y: 0 }   // 朝敌方向的单位向量（世界坐标）；没贴上时保留上一次的方向，避免回摆
     };
   }
   function stateOf(u) {
@@ -391,10 +406,29 @@
   const formKeyOf = u => stateOf(u).formKey;
   const headOf = u => stateOf(u).head;
 
-  // 队形由"这支部队此刻在干什么"推出来，**不另存一份状态**（存了就要有人负责同步，迟早不一致）。
-  //   110 起只有三档：溃退／关掉戒备 → 没有坐标表（随机撒，见 scatterSlots）；
+  // 队形由"这支部队此刻在干什么"推出来，**不另存一份状态**（存了就要有人负责同步，迟早不一致）。  //   110 起只有三档：溃退／关掉戒备 → 没有坐标表（随机撒，见 scatterSlots）；
   //   开戒备 + 战斗或停下 → BLOCK；开戒备 + 走且无敌情 → COLUMN。
   const isEngaged = u => !!u.targetId || u.meet === '已发现' || u.meet === '有预期';
+  // ── 157：最近的一支敌军（只给压扁用，不参与任何判定）────────────────────
+  //   读**连续坐标**（cx/cy）：判定格每半格翻一次，拿它算方向会让压扁轴一跳一跳。
+  //   触发看真实距离而不是 `u.contact`：contact 是 20Hz 的接触状态，
+  //   而这里要回答的是"画面上这一簇和那一簇贴上了没有"，距离更直接、也不依赖谁先跑。
+  //   没有敌军池（测试手造的假单位、没加载 sim）→ 返回 null，不压。
+  function nearestFoe(u) {
+    if (typeof SIM === 'undefined' || !u || !u.team) return null;
+    const pool = u.team === 'blue' ? SIM.enemies : SIM.units;
+    if (!pool) return null;
+    const ux = u.cx == null ? u.x : u.cx, uy = u.cy == null ? u.y : u.cy;
+    let best = null, bd = Infinity;
+    for (const o of pool) {
+      if (!o || o.hp <= 0 || o === u) continue;
+      const ox = o.cx == null ? o.x : o.cx, oy = o.cy == null ? o.y : o.cy;
+      const dx = ox - ux, dy = oy - uy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bd) { bd = d2; best = { dx, dy, d: Math.sqrt(d2) }; }
+    }
+    return best;
+  }
   // ── 队形只有三个状态，由"戒备开关 + 遇敌档 + 是否在移动"推出 ──
   // 玩家**不选队形**，只开/关戒备（＝列阵＝战斗准备，`GAME_RULES` §4.9）：
   //   关                          → 未列阵（SKIRMISH）。走也散、停也散。
@@ -468,6 +502,22 @@
       const key = pickFormation(u);
       if (key !== st.formKey) { st.formKey = key; dirty = true; }
       const cells = cellsOf(u, key);
+
+      // ── 157：接敌压扁的目标值 ───────────────────────────────────
+      //   与最近敌军 ≤SQ_R 格 → 压到 SQ_DEPTH；离开就缓回来。
+      //   缓动与同格分离同一套（指数逼近），只是速率慢一半：判据要求每帧尺度变化 ≤3px。
+      //   轴向也缓动：敌人绕后时整簇要转过去，硬切就是"呼"地翻个面。
+      const foe = nearestFoe(u);
+      const wantSq = (foe && foe.d <= PARAMS.SQ_R) ? 1 : 0;
+      const kq = 1 - Math.exp(-dt * PARAMS.SQ_RATE);
+      if (wantSq && foe.d > 1e-6) {
+        st.sqAxis.x += (foe.dx / foe.d - st.sqAxis.x) * kq;
+        st.sqAxis.y += (foe.dy / foe.d - st.sqAxis.y) * kq;
+        const al = Math.hypot(st.sqAxis.x, st.sqAxis.y) || 1;
+        st.sqAxis.x /= al; st.sqAxis.y /= al;
+      }
+      st.sq += (wantSq - st.sq) * kq;
+      if (Math.abs(wantSq - st.sq) > .01) dirty = true;
 
       // ── 108：队形拉伸要的"实际速度"由 d 层给（`u.spd`，格/秒，含地形/姿态/转身折扣）──
       //   这里**不自己差分**：`u.cx` 只在 20Hz 步里更新，60fps 下差分是"三帧 0、一帧一大跳"，
@@ -574,14 +624,27 @@
         lx += Math.cos(clock * j.f * .83 + j.p * 1.7) * bobAmp * .42;   // 左右晃：人走路是"八"字，不是平移
       }
       // right = (-hy, hx) 与 forward = (hx, hy) 垂直（y 向下，北是 -y）
-      const wx = ax + (-hy) * lx + hx * ly, wy = ay + hx * lx + hy * ly;
+      let ox = (-hy) * lx + hx * ly, oy = hx * lx + hy * ly;
+      // ── 157：接敌压扁 ────────────────────────────────────────────
+      //   只压"朝敌方向"上的分量：d' = d − e·(d·e)·SQ_DEPTH·sq。
+      //   垂直方向不动——兵还是"一片人"，只是两队相接的那一面收了进去，
+      //   留出一条能看出"这是两支"的缝。
+      //   ⚠️ 只乘在这里（绘制），**不写回 st.men**：那是往模板逼近的过渡量，
+      //   把压扁混进去，换阵时会被当成"没站好"反复修正；footprint 更不受影响（它读模板）。
+      const sq = st.sq || 0;
+      if (sq > 0) {
+        const e = st.sqAxis || { x: 0, y: 0 };
+        const cut = (ox * e.x + oy * e.y) * PARAMS.SQ_DEPTH * sq;
+        ox -= e.x * cut; oy -= e.y * cut;
+      }
+      const wx = ax + ox, wy = ay + oy;
       // 98（Q35）：**逐单位裁剪** —— 落在不可站格（水里）的兵不画。
       //   footprint 也不计那一格，两件事用同一把尺子（walkable）。窄桥上整队"被裁扁"
       //   是 Q28a 上司明确接受的视觉代价：footprint 不参与通行，寻路仍只认锚点。
       //   ⚠️ 必须按**相对锚点的格偏移**判，不能拿 `floor(wx/T)`：测试桩传的 ax/ay 可能是 0
       //   （不是真实格心像素），那样会把大半队兵判成"在水里"——90 那种"尺子绕过被测链路"的错。
       if (Number.isFinite(u.x) && Number.isFinite(u.y)) {
-        const gdx = Math.round(((-hy) * lx + hx * ly) / T), gdy = Math.round((hx * lx + hy * ly) / T);
+        const gdx = Math.round(ox / T), gdy = Math.round(oy / T);
         if (!walkable(Math.round(u.x) + gdx, Math.round(u.y) + gdy)) continue;
       }
       out.push({
@@ -744,6 +807,8 @@
     RATE_JIT: PARAMS.RATE_JIT, PUSH: PARAMS.PUSH, REST: PARAMS.REST, STRETCH: PARAMS.STRETCH,
     SQUEEZE: PARAMS.SQUEEZE, V_NORM: PARAMS.V_NORM, SPD_TAU: PARAMS.SPD_TAU,
     SEP_R: PARAMS.SEP_R, SEP_MIN: PARAMS.SEP_MIN, SEP_RATE: PARAMS.SEP_RATE,
+    // 157：接敌压扁的三个数（测试按名字盯它；只影响绘制，d 层一个都不读）
+    SQ_R: PARAMS.SQ_R, SQ_RATE: PARAMS.SQ_RATE, SQ_DEPTH: PARAMS.SQ_DEPTH,
     FORMS: FORM_SLOTS,
     // 运行时
     update, troopMen, troopBounds, troopFill, formationLabel, pickFormation,

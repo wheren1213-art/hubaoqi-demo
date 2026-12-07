@@ -144,6 +144,22 @@
   const fxNow = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
   const floaters = [];        // {x,y,txt,t0} 世界像素坐标，最多留存 0.85 秒
   const hitSeen = new Map();  // u.id → 已消费的 lastHitAt（同一刀只飘一次）
+  // 157：命中动作（弧线／爆点／白边）。与飘字**各记各的 seen 表**——飘字以后要做
+  //   "多次命中并成一个数字"，两者共用一张表会被互相卡住（157 §A-4）。
+  const blows = [];           // {x,y,ang,dmg,t0,bb}；bb＝被砍那簇的包围盒（白边用）
+  const blowSeen = new Map(); // u.id → 已消费的 lastHitAt
+  // 157：id 是字符串，抖动的正弦需要一个稳定的数字种子（只做展示，不进任何判定）
+  const idSeed = new Map();
+  function seedOf(u){
+    let s=idSeed.get(u.id);
+    if(s===undefined){
+      s=0;const t=String(u.id);
+      for(let i=0;i<t.length;i++)s=(s*31+t.charCodeAt(i))|0;
+      idSeed.set(u.id,s);
+    }
+    return s;
+  }
+  const HIT_LIFE = 210;       // 毫秒：弧线 120ms 扫完，之后淡出，210ms 收干净
   const foeOf = u => (u.lastHitBy ? S.targetById(u.lastHitBy) : null);
   let fxT0 = 0;               // 本帧时钟（draw 开头写）；drawUnitTag 里的呼吸用得到
   let lastMarks = [];         // 上一帧的刀光位置（只给测试看：钉住"打起来真画了刀光"）
@@ -273,14 +289,19 @@
   //   语音下令的回执、抗命、追问全部走 show()，所以只接这一处，不另抄一套文案。
   const mToast=document.getElementById('mToast');
   let mToastT=0;
-  function show(message){
-    statusText.textContent=message;
-    if(mToast){
-      mToast.textContent=message;
-      mToast.classList.add('on');
-      if(mToastT)clearTimeout(mToastT);
-      mToastT=setTimeout(()=>{mToast.classList.remove('on');},4200);
-    }
+  let mToastAsk=false;   // 这条是追问（玩家一回答就收掉），不是战斗播报
+  function show(message,opts){
+    statusText.textContent=message;   // 桌面档、桌面窄窗、语音回读都读这条，一个字不动
+    if(!mToast)return;
+    mToastAsk=!!(opts&&opts.ask);
+    // 157：同一句重复到达**不重开**计时。以前每次 show() 都 clearTimeout 再起 4.2 秒，
+    //   连续触发时那条就永远不消失——这是"文字一直挡着画面"的成因之一（§C-3）。
+    const same=mToast.classList.contains('on')&&mToast.textContent===message;
+    mToast.textContent=message;
+    mToast.classList.add('on');
+    if(same&&mToastT)return;
+    if(mToastT)clearTimeout(mToastT);
+    mToastT=setTimeout(()=>{mToast.classList.remove('on');mToastT=0;mToastAsk=false;},4200);
   }
   // 取走模拟层攒的播报：立即类（toast）最后一条获胜，批量类（logEvent）拼一句、优先显示——
   // 与拆分前"show() 即时覆盖 + 帧末 flushLog"的可见效果一致
@@ -303,8 +324,10 @@
   }
   function echoText(){return cmdEchoEl.textContent;}
   function lastEchoText(){const c=cmdEchoEl.children;return c.length?c[c.length-1].textContent:cmdEchoEl.textContent;}
-  function ask(question){cmdInput.placeholder=question;cmdBox.classList.add('clarify');show(question);vui()&&vui().pin(true);}
-  function clearAsk(){cmdInput.placeholder=CMD_PLACEHOLDER;cmdBox.classList.remove('clarify');vui()&&vui().pin(false);}
+  function ask(question){cmdInput.placeholder=question;cmdBox.classList.add('clarify');show(question,{ask:true});vui()&&vui().pin(true);}
+  function clearAsk(){cmdInput.placeholder=CMD_PLACEHOLDER;cmdBox.classList.remove('clarify');vui()&&vui().pin(false);
+    // 157：追问的那条提示跟着收掉——玩家已经回答了，那句问话没有继续占着画面的理由
+    if(mToast&&mToastAsk){if(mToastT){clearTimeout(mToastT);mToastT=0;}mToast.classList.remove('on');mToastAsk=false;}}
 
   // ── 语音界面：实现已搬到 voice_ui.js（2026-12-06 拆分），这里只留转发 ──────
   // 为什么留这一层：main.js / mobile.js / 测试都写 UI.voiceXxx，接口不能变；
@@ -1392,7 +1415,10 @@
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
       if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); }
     }
-    const sparks = [];     // 122：本帧的刀光位置，全部单位画完再统一画（不然被后画的那簇盖掉）
+    // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
+    //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
+    for(let i=blows.length-1;i>=0;i--) if(fxT-blows[i].t0>HIT_LIFE) blows.splice(i,1);
+    const sparks = blows;  // 本帧还活着的命中动作（0–210ms）
     followCommander();     // 62：画面就是主将的视野，每帧先把他摆在中间（验收模式除外）
     clampCam();
     // 156b：把这一帧的画面格范围交给 sim——`reported()` 拿它当「实时／滞后」的边界。
@@ -1592,14 +1618,33 @@
         ctx.lineWidth=1.6/cam.zoom;
         ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);
         ctx.lineWidth=1;
-        // 刀光：画在"我"与"咬我那支"的中点。**登记后统一画**——两队同格叠在一起时，
-        //   后画的那一簇会把火花盖掉（真机截图就是这样，火花完全看不见）。
-        //   只画友军这一侧，两边都画就是两条重叠的线。
-        const foe=u.team==='blue'?foeOf(u):null;
+      }
+      // 157：命中动作——**只由真实命中触发**（lastHitAt 变了才补一下）。
+      //   157 之前这里是一条常驻交叉线、120ms 换一次相，等于"不管有没有打都在动"，
+      //   而且只有 6 像素，压在 59×52 的兵簇上根本看不见。
+      //   现在：交点＝两簇中心的中点，方向＝从挨打这侧指过去，半径跟这一刀的伤害走。
+      //   画法在后面统一画（见 "命中动作最后画"），这里只登记。
+      if(!stale&&u.lastHitAt>=0&&blowSeen.get(u.id)!==u.lastHitAt){
+        blowSeen.set(u.id,u.lastHitAt);
+        const foe=foeOf(u);
+        let hx=ax, hy=ay, ang=u.team==='blue'?0:Math.PI;
         if(foe&&foe.hp>0&&!S.isStale(foe)){
           const fp=S.renderPos(foe);
-          sparks.push({x:(ax+(fp.x+.5)*S.TILE)/2, y:(ay+(fp.y+.5)*S.TILE)/2});
+          const px=(fp.x+.5)*S.TILE, py=(fp.y+.5)*S.TILE;
+          hx=(ax+px)/2; hy=(ay+py)/2; ang=Math.atan2(py-ay,px-ax);
+        } else {
+          // 对手已经不在（阵亡/撤退/信息太旧）：画在自己簇朝敌的那一侧，别画在簇心
+          hx=ax+Math.cos(ang)*S.TILE*.5; hy=ay+Math.sin(ang)*S.TILE*.5;
         }
+        // 沿接触线抖一下：两簇的接触面有两格宽，命中点永远钉在中点会读成"同一处在闪"。
+        //   抖动只由 (id, 这一刀的时刻) 决定——同一刀每帧都在同一处，不是随机跳。
+        //   **id 是字符串**（E_INF 这种），必须先折成数字，否则 Math.sin('E_INF'…) = NaN，
+        //   命中点会画到画布外（157 第一次跑就是这个坑）。
+        const jit=Math.sin(seedOf(u)*0.0173+u.lastHitAt*0.3117)*S.TILE*0.42;
+        hx+=Math.cos(ang+Math.PI/2)*jit; hy+=Math.sin(ang+Math.PI/2)*jit;
+        sparks.push({x:hx,y:hy,ang,dmg:(u.lastHitDmg||0),t0:fxT,
+                     bb:{x0:bb.x0,y0:bb.y0,x1:bb.x1,y1:bb.y1}});
+        if(sparks.length>24) sparks.splice(0,sparks.length-24);
       }
       // 122：这一刀掉了多少——红色数字上浮淡出。同一刀只飘一次（按 lastHitAt 去重）。
       if(!stale&&u.lastHitAt>=0&&hitSeen.get(u.id)!==u.lastHitAt){
@@ -1702,22 +1747,47 @@
         ctx.fillStyle='#c7caba';ctx.font=`${9/cam.zoom}px sans-serif`;ctx.fillText('?',px+15,py+8);
       }
     }
-    // 122：刀光最后画（所有单位都画完了）。带一圈深色描边，压在兵堆上也看得见。
+    // 157：命中动作最后画（所有单位都画完了）。三样东西按时间铺开：
+    //   ① 0–70ms　被砍那簇描一圈 1px 白边——"这一下打在身上"，过了就收；
+    //   ② 0–120ms 一道弧线从我这侧扫过去，扫完淡出（不是常驻一条线）；
+    //   ③ 0–210ms 同期的十字爆点，半径跟这一刀的伤害走（10–16px），深色描边压在兵簇上也看得见。
+    //   没有新命中就没有东西在动；连续交战靠 lastHitAt 一次次补。
     if(sparks.length){
-      const r=6/cam.zoom, ph=(Math.floor(fxT/120)%3)-1, jt=ph*0.38*r;   // 每 120ms 换相：来回砍
       for(const s of sparks){
+        const age=fxT-s.t0;
+        if(age>HIT_LIFE) continue;
+        const r=(10+Math.min(6,(s.dmg||0)/4))/cam.zoom;
+        const fade=age<=90?1:Math.max(0,1-(age-90)/(HIT_LIFE-90));
+        if(age<90&&s.bb){          // ① 白边：约 5 帧
+          ctx.globalAlpha=.95*(1-age/90);
+          ctx.strokeStyle='#fff8e6';ctx.lineWidth=1.4/cam.zoom;
+          ctx.strokeRect(s.bb.x0-.8,s.bb.y0-.8,s.bb.x1-s.bb.x0+1.6,s.bb.y1-s.bb.y0+1.6);
+          ctx.globalAlpha=1;
+        }
+        const k=Math.min(1,age/120);
+        // ② 弧线：从 ang-1.0 扫到 ang+1.0，120ms 走完，每笔画两遍（深色垫底＋亮黄）
+        const mid=s.ang-1.0+2.0*k;
         for(const pass of [0,1]){
-          ctx.strokeStyle=pass?'rgba(255,228,158,.95)':'rgba(40,18,8,.75)';
-          ctx.lineWidth=(pass?1.8:3.6)/cam.zoom;
+          ctx.strokeStyle=pass?`rgba(255,232,168,${(.95*fade).toFixed(3)})`:`rgba(40,18,8,${(.7*fade).toFixed(3)})`;
+          ctx.lineWidth=(pass?2.7:4.6)/cam.zoom;
           ctx.beginPath();
-          ctx.moveTo(s.x-r,s.y-r*.5+jt);ctx.lineTo(s.x+r,s.y+r*.5-jt);
-          ctx.moveTo(s.x-r*.5+jt,s.y+r);ctx.lineTo(s.x+r*.5-jt,s.y-r);
+          ctx.arc(s.x,s.y,r*1.15,mid-.55,mid+.55);
+          ctx.stroke();
+        }
+        // ③ 十字爆点：0.45r → r，90ms 涨满，之后随 fade 收掉
+        const b=r*(.45+.55*Math.min(1,age/90));
+        for(const pass of [0,1]){
+          ctx.strokeStyle=pass?`rgba(255,224,150,${(.9*fade).toFixed(3)})`:`rgba(34,14,6,${(.78*fade).toFixed(3)})`;
+          ctx.lineWidth=(pass?2.4:4.2)/cam.zoom;
+          ctx.beginPath();
+          ctx.moveTo(s.x-b,s.y-b*.55);ctx.lineTo(s.x+b,s.y+b*.55);
+          ctx.moveTo(s.x-b*.55,s.y+b);ctx.lineTo(s.x+b*.55,s.y-b);
           ctx.stroke();
         }
       }
-      ctx.lineWidth=1;
+      ctx.lineWidth=1;ctx.globalAlpha=1;
     }
-    lastMarks=sparks;   // 122：只给测试读，钉住"打起来真的画了刀光，不是只改了状态"
+    lastMarks=sparks;   // 122/157：只给测试读，钉住"打起来真的画了刀光，不是只改了状态"
     // 122：掉血数字最后画（压在所有单位之上）。0.85 秒上浮 13 像素、末段淡出。
     if(floaters.length){
       ctx.font=`700 ${11/cam.zoom}px "Microsoft YaHei UI",sans-serif`;
@@ -2617,7 +2687,10 @@
     lastHit:u=>u?{dmg:u.lastHitDmg|0,at:u.lastHitAt}:null,
     breakoutOf:u=>!!(u&&u.breakout),
     // 122：上一帧画了哪几处刀光（世界像素）。测试用它钉住"交战中真的画了"，而不是只看状态位。
-    combatMarks:()=>lastMarks.map(m=>({x:Math.round(m.x),y:Math.round(m.y)})),
+    // 157：命中的时刻与伤害一起给出来——判据要数"1 秒内几次各自独立的命中"，
+    //   只看位置会把同一处连打的几刀并成一刀。字段名不变，只加两个只读字段。
+    combatMarks:()=>lastMarks.map(m=>({x:Math.round(m.x),y:Math.round(m.y),
+                                       t:Math.round(m.t0),dmg:m.dmg|0})),
     // 156：这支单位**此刻画在哪**（世界像素）。只给验收与探针读，判定、存档、日志一概不用——
     //   量"切换坐标源那一帧跳了多少像素"必须问渲染层自己，拿 u.x 或 reported() 都量不到。
     drawPos:u=>{const p=u&&drawnAt.get(u.id);return p?{x:p.x,y:p.y}:null;},
