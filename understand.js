@@ -1085,7 +1085,10 @@
     '桥':['瞧','乔','侨','俏','窍','翘','峭','巧','悄'],
     '林':['临','邻','淋','琳','霖','磷','麟'],
     '地':['第','低','底','滴','敌','笛','帝'],
-    '营':['迎','蝇','赢','影','应','盈','莹','鹰'],
+    // 153：加「洋/阳/羊/杨/扬/央/仰/痒」——上司原话「北营的营还是经常被吃掉」，
+    //   实测不是丢字，是**被听成洋**（ying→yang 韵母不同，nearChar 救不了）。
+    //   这批变体只在地名整串替换时用（北营→北洋），不做单字替换。
+    '营':['迎','蝇','赢','影','应','盈','莹','鹰','洋','阳','羊','杨','扬','央','仰','痒'],
     '寨':['在','再','债','宅','窄','摘'],
     '渡':['度','肚','杜','镀'],
     '丘':['秋','求','球','邱','囚','酋'],
@@ -1196,7 +1199,69 @@
   }
   // 识别到的原话显示给玩家时也走同一套纠错：听成「工兵队」，显示和执行都该是「弓兵队」。
   //   只在接线层（main.js 的 VOICE.onText）用；解析里 cmdNorm 仍会再走一遍，幂等。
-  function fixHeard(t){ return unitSoundFix(placeSoundFix(t)); }
+  // ── 152：拼音级同音纠错（取代"手工变体表"那条路）────────────────────────
+  // 上司 2026-12-06 的真机日志：「北营」被听成「北银」、「二队」被听成「对于」，
+  //   144 的手工变体表两处都漏（营的变体全是后鼻音、没有「银」；队的变体没有「于」）。
+  // 40 条**完整音频**实测：整句只对 50%，其中 42.5% 是等长的同音/近音错字——
+  //   采集修到头也只有 57.5%，剩下的必须靠纠错，而手工表覆盖不到这个量级。
+  // 词表全部取自解析器自己认识的词：纠出来的词一定能解析，不会替玩家改口。
+  const SOUND_EXTRA = [
+    // 实测语料里错得最多、而 TXT_ACTIONS 里没有的军语短语
+    '别散着', '散着', '保持队形', '队形', '原地', '原地待命', '待命', '敌营', '本营',
+    '急行军', '行军', '河边', '桥头', '北桥', '南桥', '东桥', '西桥', '中桥',
+    '跟上', '跟着', '跟上来', '跟紧', '跟住', '跟着我', '跟上我',
+    '全军', '各队', '所有部队', '全体', '大家', '所有人',
+    // 152 实测漏项：这些词识别器常听成同音字，而它们不在 TXT_ACTIONS 里
+    '全力', '全力冲锋', '抱团', '靠拢', '压制', '放箭', '包抄', '埋伏', '佯攻', '活捉',
+    '鱼鳞阵', '守桥', '渡口', '堵死', '卡住', '修整', '休整', '摸过去', '冲垮', '过河',
+  ];
+  let SOUND_IDX = null, SOUND_KEY = '';
+  //   目标词表：专有名词 + 军语专有短语（封闭集合，替换风险低）
+  function soundVocab() {
+    const v = [];
+    for (const l of (REG.landmarks || [])) if (l && l.name) v.push(l.name);
+    try { const ps = REG.places && REG.places(); if (ps) for (const l of ps) if (l && l.name) v.push(l.name); } catch (_) { }
+    for (const id in UNIT_ALIASES) for (const w of UNIT_ALIASES[id]) v.push(w);
+    for (const w of UNIT_NAMES) v.push(w);
+    for (const w of ASR_HOTWORDS) v.push(w);
+    // **只收「X队」，不收单字编号**：152 实测把单字编号放进词表，改坏 31 条
+    //   （「这儿」→「这二」，儿/二 同音）。单字近音替换在中文里天然危险，
+    //   宁可少救「已/以→乙」那 3 条，也不替玩家改口。
+    for (const n of ['一', '二', '三', '四', '五', '六', '七', '八', '甲', '乙', '丙', '丁', '戊', '己']) v.push(n + '队');
+    for (const w of SOUND_EXTRA) v.push(w);
+    return v;
+  }
+  //   保护词表：通用方位词与动词短语——只标注重叠保护，不当替换目标。
+  //   152 实测：把它们当目标会改坏玩家原话（「顶不住」→「顶部住」，ding bu 完全同音）。
+  function soundGuard() {
+    // 153：日常方位短语只保护、不替换。「敌营那边」被改成「敌营南边」就是 那边/南边 近音，
+    //   而「那边」是玩家真会说的词。这类词一律进 guard。
+    const v = ['那边', '这边', '前边', '后边', '旁边', '上边', '下边', '里边', '外边', '对面', '这边儿'];
+    for (const row of TXT_ACTIONS) for (const w of (row[1] || [])) v.push(w);
+    for (const row of DIR_TOKENS) v.push(row[0]);
+    for (const row of TACTICS) { if (row[1] && row[1].source) for (const w of row[1].source.split('|')) if (w.length >= 2) v.push(w); }
+    return v;
+  }
+  function soundIdx() {
+    if (typeof SOUNDFIX === 'undefined') return null;
+    const key = (REG.landmarks || []).map(l => l && l.name).join('|');
+    if (!SOUND_IDX || SOUND_KEY !== key) { SOUND_IDX = SOUNDFIX.buildIndex(soundVocab(), soundGuard()); SOUND_KEY = key; }
+    return SOUND_IDX;
+  }
+  // 识别到的原话显示给玩家、执行之前都走这一遍。
+  //   先拼音纠错（152，覆盖面大），再走 144 的手工表（幂等，兜住拼音表没有的个别字）。
+  function fixHeard(t) {
+    let s = t;
+    const idx = soundIdx();
+    if (idx) { try { s = SOUNDFIX.fix(t, idx).text; } catch (_) { s = t; } }
+    return unitSoundFix(placeSoundFix(s));
+  }
+  // 探针用：这一句被改了什么（152 的纠错明细）
+  function fixHeardNotes(t) {
+    const idx = soundIdx();
+    if (!idx) return [];
+    try { return SOUNDFIX.fix(t, idx).notes; } catch (_) { return []; }
+  }
 
   function cmdNorm(s){
     let t=stripSpoken((s||'').toLowerCase().replace(/[，,。！？!？;；:：、\s]+/g,''));
@@ -3279,7 +3344,7 @@
     ASR_HOTWORDS:ASR_HOTWORDS,
     // 144：同音收词。fixHeard 给接线层用（识别原文显示给玩家之前先收一遍兵种词/地名）；
     //   unitNearPairs 只给探针看——量"变体表多大、改到了哪几句"。
-    fixHeard:fixHeard,unitNearPairs:unitNearPairs,
+    fixHeard:fixHeard,fixHeardNotes:fixHeardNotes,soundVocab:soundVocab,soundGuard:soundGuard,unitNearPairs:unitNearPairs,
     ANCHOR_ALIASES:ANCHOR_ALIASES,
     numbered:numbered,unitName:unitName,foeName:foeName,landmarkById:landmarkById,landmarkNames:landmarkNames
   };

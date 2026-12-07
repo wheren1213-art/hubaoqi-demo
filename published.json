@@ -1,8 +1,8 @@
 {
-  "build": "2026-12-06 151",
-  "build_no": 151,
+  "build": "2026-12-07 153",
+  "build_no": 153,
   "source_repo": "wheren1213-art/hubaoqi",
-  "source_commit": "324b1a54870b3bab7fd902d4799536f6320c209b",
+  "source_commit": "2b649dd99253861b2f2a4f33f110bf4764abe1a5",
   "static_url": "https://wheren1213-art.github.io/hubaoqi-demo/",
-  "files": 34
+  "files": 33
 }
