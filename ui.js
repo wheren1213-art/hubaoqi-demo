@@ -148,6 +148,24 @@
   let fxT0 = 0;               // 本帧时钟（draw 开头写）；drawUnitTag 里的呼吸用得到
   let lastMarks = [];         // 上一帧的刀光位置（只给测试看：钉住"打起来真画了刀光"）
 
+  // ── 156：把"实时坐标"与"滞后快照"这两套坐标接起来（只修接缝，不动机制）──────────
+  //   画面里的友军画 `S.renderPos`（20Hz 步进＋帧间插值），走出画面改画 `S.reported()`
+  //   （`FOG.lag` 秒前的快照）。边界 2026-12-07 由上司定为"画面上看不看得见"（见 offScreen）。
+  //   两套坐标之间原来没有任何过渡，边界那一帧整支部队跳过去——实测 176 像素（6.3 格）。
+  //   这里按 id 记住"上一帧真的画在哪"，把那一跳分摊到若干帧；正常行军一步就走得到，
+  //   所以不额外添延迟（判据：常态行军时画出来的位置仍贴着真实位置，不加不减）。
+  //   位置只活在渲染层：sim 不认识它，存档、日志、判定一概不读。
+  const drawnAt = new Map();  // u.id → {x,y} 世界像素（上一帧画出去的位置）
+  const DRAW_JOIN = {
+    maxSpeed: 2.5,    // 追赶速度上限＝该单位自身速度的 2.5 倍（像素/秒）——骑兵追得快，步兵追得慢
+    floorSpeed: 360,  // 兜底 360 像素/秒（60 帧下每帧 6 像素）：速度为 0 的单位也得追得上
+    snapTiles: 8,     // 目标一次跨 8 格以上＝换图/传送/复活/剧本搬兵，直接归位，不许滑过去
+    dtCap: 0.1        // 一帧最多按 100ms 算：切后台回来时别一步跨完
+  };
+  let drawDt = 1 / 60;        // 本帧帧长（秒），draw 开头写。只用来算"这一帧最多追多少像素"
+  let fxPrevT = 0;            // 上一帧的时钟（算帧长用）
+  let sceneKey = '';          // 场景指纹：换图/换局就清掉缓存，免得兵从上一局的位置滑过来
+
   function centerOn(wx, wy){ cam.x = wx - canvas.width / cam.zoom / 2; cam.y = wy - canvas.height / cam.zoom / 2; clampCam(); }
   // 画面（= 主将视野框）内的格范围，c 层判"这句短令谁能听见"用。
   //   +1 格的余量：兵簇会跨出中心格（未列阵最远到 1 格），卡在边界上的部队不该被算成画面外。
@@ -156,6 +174,23 @@
     return { x0: r.x / S.TILE - 1, y0: r.y / S.TILE - 1,
              x1: (r.x + r.w) / S.TILE + 1, y1: (r.y + r.h) / S.TILE + 1 };
   }
+  // ── 156（2026-12-07 上司定）：情报延迟的边界＝「画面上还看不看得见」──────────────
+  //   原来是主将视野半径（12 格，实测多数方向 5 格就判旧）：屏幕里明明看得见的兵也在画
+  //   2 秒前的快照，走出亮区那一帧整支部队跳 176 像素。现在改成——画面里看得见的一律实时，
+  //   走出画面才换成 FOG.lag 秒前的快照。
+  //   **只改界面读哪一份情报**：`S.reported()` 的返回、`FOG.lag`、快照字段一处没动。
+  //   面板、小地图、点选都走这一个判据，所以三处说的一定是同一个位置。
+  //   余量 1 格：兵簇会跨出中心格，卡在边上的部队不该半秒实时、半秒旧。
+  function offScreen(u){
+    if(!u) return false;
+    const r = camRect(), m = S.TILE;
+    const px = (u.x + .5) * S.TILE, py = (u.y + .5) * S.TILE;
+    return px < r.x - m || px > r.x + r.w + m || py < r.y - m || py > r.y + r.h + m;
+  }
+  // 画面外才拿快照；画面里返回 null，调用处照旧读实时那一套（单位自己／renderPos）
+  function lagView(u){ return (u && u.team === 'blue' && offScreen(u)) ? S.reported(u) : null; }
+  // 手上这份情报是不是旧的（画面外，且信使还没带回更新的）
+  function staleNow(u){ const v = lagView(u); return !!v && v.stale > 0; }
   // 镜头跟主将：每帧画之前对一次（主将阵亡后落到地图中心，那时画面已经没有指挥意义）。
   //   不做缓动：主将走 3 格/秒，视口 26.7×20 格，硬跟不会晕，缓动反而让他在急停时飘一下。
   //
@@ -337,8 +372,9 @@
     }
     for(let i=0;i<S.units.length;i++){
       const u=S.units[i],b=unitList.children[i];
-      // 薄雾区的部队走 reported()：面板上是信使带回来的旧情报，不是此刻的真值
-      const v=S.reported(u);
+      // 画面外的部队走 reported()：面板上是信使带回来的旧情报，不是此刻的真值。
+      //   156：界定"画面外"的是 offScreen（不是主将视野半径），与主地图、小地图同一把尺子。
+      const v=lagView(u)||u;
       const txt=u.hp>0
         ? `${u.type} · ${u.speed} 格/秒 · ${v.hp}/${v.maxHp} HP · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'}${v.forced?'·加速':''} · ${S.alertWord(v)} · ${v.state}${v.stale>0?` · 情报 ${v.stale.toFixed(1)}s 前`:''}`
         : (u.captured ? '被俘' : '阵亡');
@@ -363,14 +399,14 @@
       const u=selected;
       if(u.hp<=0)t=`${u.name}${u.captured?'已被俘（部众放下兵器，未加诛杀）':'已阵亡'}。`;
       else{
-        // 薄雾区（主将视线外）：只报信使带回的旧情报。
+        // 画面外：只报信使带回的旧情报。
         // 这里刻意不显示戒备/精力/接触点这些"此刻"才有的内部量——否则延迟就形同虚设。
-        const v=S.reported(u);
+        const v=lagView(u)||u;
         if(v.stale>0){
           t=`${u.name} · 情报约 ${v.stale.toFixed(1)} 秒前\n`
            +`生命 ${v.hp}/${v.maxHp} · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'} · 状态：${v.state}\n`
            +`位置 (${Math.round(v.x)}, ${Math.round(v.y)}) · 认知：${S.alertWord(v)}\n`
-           +`它在主将视野之外，这是信使刚带回的旧情报；要实时，把主将带过去。`;
+           +`它已经走出画面，这是信使刚带回的旧情报；要实时，把主将带过去、或者把它挪回画面里。`;
         } else {
         const {allies,foes}=S.localBalance(u);
         const edge=foes===0?'周边无敌情':allies>foes?`局部优势 ${allies}:${foes}`:allies<foes?`局部劣势 ${allies}:${foes}`:`势均力敌 ${allies}:${foes}`;
@@ -1348,9 +1384,22 @@
   function draw(){
     const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
     fxT0 = fxT;
+    // 156：本帧帧长＋场景指纹。帧长只用来算"这一帧最多追多少像素"，不参与任何逻辑；
+    //   指纹与地形烘图同一个口径（尺寸＋种子），换了图/开了新局就把坐标缓存清掉。
+    drawDt = Math.min(DRAW_JOIN.dtCap, Math.max(0.001, (fxT - fxPrevT) / 1000));
+    fxPrevT = fxT;
+    {
+      const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
+      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); }
+    }
     const sparks = [];     // 122：本帧的刀光位置，全部单位画完再统一画（不然被后画的那簇盖掉）
     followCommander();     // 62：画面就是主将的视野，每帧先把他摆在中间（验收模式除外）
     clampCam();
+    // 156b：把这一帧的画面格范围交给 sim——`reported()` 拿它当「实时／滞后」的边界。
+    //   传的就是下面 c 层判短令范围用的 `viewTiles()`（含 1 格余量），所以画面、面板、
+    //   副将汇报、c 层听见的范围是同一处，不另算一份。
+    //   没有这个口时（d 线未合入）跳过：界面自己仍按 offScreen 判，行为一字不变。
+    if (S.setViewport) { const vt = viewTiles(); S.setViewport(vt.x0, vt.y0, vt.x1, vt.y1); }
     ctx.setTransform(1,0,0,1,0,0);
     ctx.clearRect(0,0,canvas.width,canvas.height);
     // 世界坐标 → 画布坐标：画布 = (世界 - cam) × zoom。之后所有绘制照旧用世界像素。
@@ -1459,7 +1508,7 @@
     }
     // 视野环：画在迷雾之上、单位之下。它不是射程，是"看清到哪"——
     //   缺口就是山影/树影，和"点上去能不能打"用的是同一条判定。
-    if(selected&&selected.hp>0&&!S.result&&!S.isStale(selected)){
+    if(selected&&selected.hp>0&&!S.result&&!staleNow(selected)){
       const pts=visionPolygon(selected),T=S.TILE;
       ctx.beginPath();
       for(let i=0;i<pts.length;i++){const p=pts[i];i?ctx.lineTo(p.x*T,p.y*T):ctx.moveTo(p.x*T,p.y*T);}
@@ -1469,18 +1518,19 @@
     }
     // 路径线只在"真知道它往哪走"时画；薄雾区的旧情报不画路线，免得把 2 秒前的计划当成现在
     // 起点用**连续坐标**（104）：判定格每半格翻一次，拿它当起点会让虚线头一跳一跳（14px）。
-    if(selected&&selected.path.length&&!S.isStale(selected)){
+    if(selected&&selected.path.length&&!staleNow(selected)){
       const q=S.renderPos(selected);
       ctx.beginPath();ctx.strokeStyle='#f3e88a';ctx.lineWidth=2;ctx.setLineDash([4,3]);ctx.moveTo((q.x+.5)*S.TILE,(q.y+.5)*S.TILE);for(const p of selected.path)ctx.lineTo((p.x+.5)*S.TILE,(p.y+.5)*S.TILE);ctx.stroke();ctx.setLineDash([]);ctx.lineWidth=1;
     }
-    for(const u of S.allUnits){if(u.hp<=0)continue;
+    for(const u of S.allUnits){if(u.hp<=0){drawnAt.delete(u.id);continue;}
       if(u.team!=='blue'){
         const st=fogState.get(u.id);
         if(!st||st.mode!=='live'){continue;}   // 非实时的敌军在下面单独画（滞后/残影）
       }
-      // 友军在薄雾区：位置/状态全部取 reported()，也就是 FOG.lag 秒前那一份。
-      // 这里绝不能用 u.x/u.hp——那等于把延迟机制在画面上作废。
-      const v=u.team==='blue'?S.reported(u):null;
+      // 友军走出画面才取 reported()，也就是 FOG.lag 秒前那一份；画面里看得见的一律实时。
+      // 156（2026-12-07 上司定）：边界从"主将视野半径"改成"画面"——屏幕里看得见的兵
+      //   再画 2 秒前的位置，就是这次 176 像素瞬移的来源。
+      const v=lagView(u);
       const stale=!!v&&v.stale>0;
       const d=stale?v:u;
       // 位置取 SIM 的成像坐标（66）：20Hz 逻辑步 + 帧间插值，画面不会一格一格跳。
@@ -1488,7 +1538,25 @@
       let drawX=d.x,drawY=d.y;
       if(!stale){const p=S.renderPos(u);drawX=p.x;drawY=p.y;}
       // 锚点＝格**中心**的世界像素（⑸9 起）：阵型会跨出本格，按格左上角锚定会整体偏向左上
-      const ax=(drawX+.5)*S.TILE,ay=(drawY+.5)*S.TILE;
+      let ax=(drawX+.5)*S.TILE,ay=(drawY+.5)*S.TILE;
+      // 156：两套坐标的接缝。目标锚点还是上面那套判断算出来的（一行没动），
+      //   这里只决定"这一帧画在哪"：从上一帧的位置往目标追，单帧位移有上限。
+      //   判据只用"目标离上一帧多远"——超 8 格是换图/传送/复活/剧本搬兵，直接归位；
+      //   其余按速度追（步兵 360 px/s，约 0.5 秒吃掉那次 176 像素的跳）。
+      //   **不碰 sim 的任何一个字段**，也不给快照做第二层插值：补的是接缝，不是快照内部。
+      {
+        const was=drawnAt.get(u.id);
+        if(was){
+          const dx=ax-was.x, dy=ay-was.y, gap=Math.hypot(dx,dy);
+          // 0.01 像素以内当作"已经在位上"，省掉一次除零与无意义的小数抖动
+          if(gap>0.01&&gap<=DRAW_JOIN.snapTiles*S.TILE){
+            const spd=((u.spd>0?u.spd:u.speed)||3)*S.TILE;   // 格/秒 → 像素/秒
+            const step=Math.max(DRAW_JOIN.floorSpeed,spd*DRAW_JOIN.maxSpeed)*drawDt;
+            if(gap>step){ax=was.x+dx/gap*step;ay=was.y+dy/gap*step;}
+          }
+        }
+        drawnAt.set(u.id,{x:ax,y:ay});
+      }
       // 溃退单位整体减淡，一眼就能看出哪支已经不受控；滞后单位也减淡
       ctx.globalAlpha=(d.isRouted?.5:1)*(stale?.75:1);
       drawCluster(u,ax,ay,d);
@@ -1783,8 +1851,9 @@
       if(u.hp<=0)continue;
       if(u.team!=='blue'){const st=fs.get(u.id);if(!st)continue;mctx.globalAlpha=st.mode==='live'?1:.6;mctx.fillStyle=u.color;
         mctx.fillRect(st.x*cw-2,st.y*ch-2,4,4);mctx.globalAlpha=1;continue;}
-      // 友军也走 reported()：小地图是"我知道的战场"，不是上帝视角
-      const v=S.reported(u);
+      // 友军也走 reported()：小地图是"我知道的战场"，不是上帝视角。
+      //   156：画面里看得见的那几支与主地图同口径（实时），画面外的才是信使带回的旧点。
+      const v=lagView(u)||u;
       mctx.globalAlpha=v.stale>0?.55:1;
       mctx.fillStyle=u.color;
       mctx.fillRect(v.x*cw-2,v.y*ch-2,4,4);
@@ -1852,7 +1921,7 @@
     //   友军按 reported（同一条迷雾规矩）；敌军只认非残影的情报档。
     for(const u of (S.units||[])){
       if(u.hp<=0)continue;
-      const v=S.reported?S.reported(u):u;
+      const v=lagView(u)||u;
       if(Math.hypot(v.x-x,v.y-y)<=0.9)
         return {name:u.name,note:`${u.type} · ${Math.round(v.hp)}/${Math.round(v.maxHp)} 兵 · ${u.state||''}${v.stale>0?' · 情报滞后':''}`};
     }
@@ -1974,7 +2043,7 @@
         g.globalAlpha=1;
         continue;
       }
-      const v=S.reported(u);
+      const v=lagView(u)||u;
       g.globalAlpha=v.stale>0?.6:1;
       g.fillStyle=u.color||'#478ac2';
       g.beginPath();g.arc(mapOX+v.x*mapS,mapOY+v.y*mapS,3,0,Math.PI*2);g.fill();
@@ -2100,7 +2169,7 @@
       let best=null,bd=Infinity;
       for(const u of S.units){
         if(u.hp<=0)continue;
-        const v=S.reported(u);
+        const v=lagView(u)||u;
         const d=Math.hypot(v.x-tx,v.y-ty);
         if(d<bd){bd=d;best=u;}
       }
@@ -2202,7 +2271,7 @@
     let best = null, bestD = Infinity;
     for (const u of S.units) {
       if (u.hp <= 0 || u.team !== 'blue') continue;
-      const v = S.reported(u);
+      const v = lagView(u) || u;
       const ax = (v.x + .5) * S.TILE, ay = (v.y + .5) * S.TILE;
       const d = nearestMan(u, ax, ay, v, wx, wy);
       if (d <= S.TILE * PICK_R && d < bestD) { best = u; bestD = d; }
@@ -2549,6 +2618,12 @@
     breakoutOf:u=>!!(u&&u.breakout),
     // 122：上一帧画了哪几处刀光（世界像素）。测试用它钉住"交战中真的画了"，而不是只看状态位。
     combatMarks:()=>lastMarks.map(m=>({x:Math.round(m.x),y:Math.round(m.y)})),
+    // 156：这支单位**此刻画在哪**（世界像素）。只给验收与探针读，判定、存档、日志一概不用——
+    //   量"切换坐标源那一帧跳了多少像素"必须问渲染层自己，拿 u.x 或 reported() 都量不到。
+    drawPos:u=>{const p=u&&drawnAt.get(u.id);return p?{x:p.x,y:p.y}:null;},
+    // 156：这一支此刻用的是不是"旧情报"（画面外才可能为真）。验收要问"是不是还在滞后"，
+    //   必须问界面自己——判据是画面边界，写在外面就等着漂移。
+    infoStale:u=>staleNow(u),
     tileRect,   // 每格地面填充矩形（外扩 0.5）：测试用，盯住"相邻格必须重叠、缩放不留缝"
     tintAt,     // 地面明暗扰动：测试用，盯住"噪声必须是块级低频，不许回到逐格马赛克"
     // 供测试核对"视野裁剪不缺口"：返回本帧实际会画的格子范围与视口范围

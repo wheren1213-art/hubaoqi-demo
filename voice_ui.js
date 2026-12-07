@@ -38,7 +38,7 @@
   const mVoiceStateEl = $('mVoiceState');
   let mVoiceList = null, mVoiceHideT = 0, mVoicePin = false, mVoiceSeen = 0;
   // 129：最近一次语音状态。下载进度与录音状态抢同一行，得有个先来后到——
-  //   玩家按住说话时那一行必须写"录音中"，不能被"下载模型 25.4/25MB"顶掉。
+  //   玩家按住说话时那一行必须写"录音中"，不能被"下载模型 78.4/82MB"顶掉。
   let mVoiceLiveState = '';
 
   const MV_LOG_KIND = {
@@ -158,22 +158,25 @@
     idle: '🎤 按住', unsupported: '🎤 不可用', arming: '🎤 连接中', listening: '🎤 按住',
     recording: '● 松开识别', transcribing: '… 识别中', error: '🎤 重试'
   };
-  // 120b：页面内语音模型的下载进度。存在的理由只有一条——37MB 的首次等待必须看得见，
+  // 120b：页面内语音模型的下载进度。存在的理由只有一条——94MB 的首次等待必须看得见，
   //   否则界面只有"识别中"三个字，玩家会以为卡死。就绪后把 hint 交回状态机，不在这里留话。
   function setVoiceProgress(p) {
     if (!p) return;
-    // 37MB 的首次下载同样要进语音窗：手机上提示条在页头，页头在手机端是隐藏的，
+    // 94MB 的首次下载同样要进语音窗：手机上提示条在页头，页头在手机端是隐藏的，
     //   只写 voiceHint 等于什么都没写（玩家会把"下载模型"当成"卡死"）。
     //   但录音/识别这两件事优先：那是玩家刚做的动作，不能被后台进度顶掉。
     let panel = '';
     if (p.state === 'loading' && p.phase === 'engine') panel = '… 正在加载识别引擎（约 12MB）';
-    else if (p.state === 'downloading') panel = `… 下载语音模型 ${((p.loaded || 0) / 1e6).toFixed(1)} / 约 25MB`;
+    // 分母写死 82MB 的理由：`p.total` 取自响应头 content-length，而 Pages 对 .onnx 走 br 压缩，
+    //   该头报的是压缩后的 74.2MB，比实际解压出来的 81.9MB 小 —— 拿它当分母，进度会冲到 78/74 再回落。
+    //   82 = paraformer.onnx 81.8MB + tokens.txt 0.1MB。**换模型必须同步这一处与 intro.js:208。**
+    else if (p.state === 'downloading') panel = `… 下载语音模型 ${((p.loaded || 0) / 1e6).toFixed(1)} / 约 82MB`;
     if (panel && mVoiceLiveState !== 'recording' && mVoiceLiveState !== 'transcribing') voiceState(panel);
     if (!voiceHintEl) return;
     if (p.state === 'loading' && p.phase === 'engine') { voiceHintEl.textContent = '正在加载语音识别引擎（约 12MB）…'; return; }
     if (p.state !== 'downloading') return;
     const mb = ((p.loaded || 0) / 1e6).toFixed(1);
-    voiceHintEl.textContent = `正在下载语音模型 ${mb} MB / 约 25 MB（第一次用要等一会儿，下完就不再下）`;
+    voiceHintEl.textContent = `正在下载语音模型 ${mb} MB / 约 82 MB（第一次用要等一会儿，下完就不再下）`;
   }
 
   function setVoiceState(state, detail) {
@@ -212,7 +215,7 @@
       if (state === 'unsupported') h = (detail && detail.message) || '浏览器不支持录音（需要麦克风 + 本地 http 打开）。打字下令不受影响。';
       else if (state === 'arming') h = '正在请求麦克风权限…';
       else if (state === 'transcribing') h = (detail && detail.loading)
-        ? '首次使用要下载语音模型（约 37MB），下载一次以后走缓存…'
+        ? '首次使用要下载语音模型（约 94MB），下载一次以后走缓存…'
         : '识别中…';
       else if (state === 'error') h = (detail && detail.message) || '语音不可用';
       // idle/listening 的常驻操作提示不在屏幕上显示（与手机端口径一致，🎤 按钮自带说明）；

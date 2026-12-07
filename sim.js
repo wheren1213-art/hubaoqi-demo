@@ -922,7 +922,14 @@
     ghostTTL: 12,        // 敌军残影（最后目击点）保留秒数
     recompute: 0.5,      // 98（Q11）：0.2 → 0.5s，全图逐格 LOS 浏览器扛不住
     lag: 2.0,            // ★ 薄雾区情报延迟默认值（秒）：**Q13 原样保留**
-    snap: 0.25           // 历史快照间隔（秒），越小越平滑、越占内存
+    snap: 0.25,          // 历史快照间隔（秒），越小越平滑、越占内存
+    // 156：亮区边界的滞回窗口（秒）。出亮区不足这么久仍按实时报，见 `reported()`。
+    //   0.5 ＝ 与 `recompute` 同一个量级：亮区本来就每 0.5 秒才重算一次，再短于它等于没滞回。
+    staleHold: 0.5,
+    // 156b：**兜底圆**的余量。正常情况下边界由「画面内看不看得见」定（见 `setViewport`）；
+    //   没人写视口时（headless 探针、剧本）退回"主将视距 + 这么多格"的圆。
+    //   5 这个数是按画面算的：一屏 20 格高、4:3 → 半宽 13.33、对角 16.67，视距 12 + 5 = 17 刚好盖住。
+    liveMargin: 5
   };
   // 98（Q10）：四档 → 两档。`fogExplored` 只留作兼容读数（开局西岸那批格），
   //   UI 不再画"暗/未探索"：主视图与小地图都无黑雾，地形轮廓始终可见。
@@ -938,6 +945,23 @@
   //   否则河往东鼓出去的那一段会把自家地盘漏成黑的。
   for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)if(bankOfPoint(x,y)==='west')fogExplored.add(key(x,y));
   let fogTimer = 0, fogDirty = true, fogVersion = 0;
+  // 156b：兜底圆半径（主将视距 + `FOG.liveMargin`），随亮区一起在 computeFog 里重算。
+  //   只在没人写视口时用；不在 reported() 里现算，因为它一帧被调用几十次，
+  //   而 visionRadius 要查地形高度（eyeHeight → heightAt）。
+  let fogLiveR = 0;
+  // 156b（上司 2026-12-07）：「边界从主将视野半径换成画面内还看不看得见」。
+  //   ui 每帧把 `viewTiles()` 的格范围写进来；`null` = 没画面（探针／剧本），退回兜底圆。
+  //   为什么以画面为界：
+  //     · 玩家只看得见画面里的东西——画面外的兵画成 2 秒前的影子，他察觉不到；
+  //     · 画面里的兵必须准，那是他正在用来判断的东西；
+  //     · 视距受地形影响（林中 6.6 格、高地 16.5 格），拿它当边界就会出现
+  //       "明明在画面里看得见、位置却是 2 秒前"的兵（屏宽 26.7 格 > 视距 24 格），
+  //       前者才是卡顿的来源。
+  //   取值范围含端点、已由 ui 加过 1 格余量（兵簇会跨出中心格）。
+  let viewport = null;
+  function setViewport(x0, y0, x1, y1) {
+    viewport = (x0 == null) ? null : { x0, y0, x1, y1 };
+  }
   function computeFog(dt) {
     fogTimer -= dt;
     if (!fogDirty && fogTimer > 0) return;
@@ -947,6 +971,8 @@
     fogVersion++;
     fogBright = new Set(); fogThin = new Set(); fogClear = new Set();
     const c = commander, W = FOG.window;
+    // 156b：实时区半径跟着亮区一起算，主将不在了就归零（没有"主将的眼睛"就没有实时区）
+    fogLiveR = (c && c.hp > 0) ? visionRadius(c) + FOG.liveMargin : 0;
     const cx = c ? Math.round(c.x) : -1, cy = c ? Math.round(c.y) : -1;
     const x0 = Math.max(0, cx - W), x1 = Math.min(COLS - 1, cx + W);
     const y0 = Math.max(0, cy - W), y1 = Math.min(ROWS - 1, cy + W);
@@ -985,6 +1011,14 @@
   //       只有"报给人看的那一层"（面板/小地图/副将汇报）走 reported()。
   const hist = new Map();
   let histTimer = 0;
+  // 156：亮区边界的滞回表，`id -> { t, x, y }`＝最后一次"人在主将亮区里"的时刻与那一格。
+  //   为什么要它：`fogBright` 是**逐格**集合，判据是 `Math.round(u.x/u.y)`，而坐标是连续的——
+  //   一支兵沿着亮区边界那圈锯齿走时，判定格在亮/不亮之间来回跨，同一支兵这一帧实时、
+  //   下一帧滞后；而滞后一档就整支部队退回 `FOG.lag` 秒前的位置，画面上是一次次瞬移
+  //   （实测 176px，见 `.workbuddy/_probe156_fog_stale_jump.js`）。
+  //   记的是**时刻**不是"live/stale 标志位"：滞回只由 simTime 差决定，与 reported() 被调几次、
+  //   哪个调用方先调无关（面板、小地图、副将汇报都在读它）。
+  const fogLiveAt = new Map();
   function pushHistory(dt) {
     histTimer += dt;
     if (histTimer < FOG.snap) return;
@@ -1042,7 +1076,41 @@
     if (!u) return null;
     if (!(FOG.lag > 0) || u === commander) return liveView(u);
     // 站在主将亮区里的友军是被"看见"的，不必等信使
-    if (fogBright.has(key(Math.round(u.x), Math.round(u.y)))) return liveView(u);
+    const ux = Math.round(u.x), uy = Math.round(u.y);
+    if (fogBright.has(key(ux, uy))) {
+      fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });   // 156：记下"此刻在主将亮区里"，供下面滞回用
+      return liveView(u);
+    }
+    // 156b：边界＝**画面内看不看得见**（ui 每帧写进来的视口），没人写时退回兜底圆。
+    //   圆只是"画面的近似"：主将居中、20 格高、4:3 时视口半宽 13.33、对角 16.67，视距 12 + 5 = 17 盖住。
+    //   视口比圆更准的两种情形：
+    //     · 主将贴地图边：相机被夹住，视口偏向一侧，那一侧能到 26 格——圆盖不住，按圆判会误判滞后；
+    //     · 主将站林中：视距掉到 6.6 格，圆缩到 11.6，但画面还是 26.7×20——按圆判，屏内的兵会滞后。
+    //   所以注入优先，圆只是兜底。
+    if (viewport) {
+      if (ux >= viewport.x0 && ux <= viewport.x1 && uy >= viewport.y0 && uy <= viewport.y1) {
+        fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });
+        return liveView(u);
+      }
+    } else if (fogLiveR > 0 && commander) {
+      const dx = u.x - commander.x, dy = u.y - commander.y;
+      if (dx * dx + dy * dy <= fogLiveR * fogLiveR) {
+        fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });
+        return liveView(u);
+      }
+    }
+    // 156：出亮区不足 `FOG.staleHold` 秒 → 仍按实时报。
+    //   没有这一条，沿边界走会逐格来回翻（翻一次就是 `FOG.lag` 秒的位移）。
+    //   三条附加判据，各挡一种"这不是走出去"的情形：
+    //   · `out >= 0`：时钟被重置过（新局）时旧记录不作数，否则实时会被永久挂住；
+    //   · 跳了 3 格以上：那是被搬过（换图/复活/剧本搬兵），不是沿边界挪了一步。
+    //     走是走不出 3 格的——最慢的骑兵 5.4 格/秒 × 0.5 秒 = 2.7 格。
+    const seen = fogLiveAt.get(u.id);
+    if (seen) {
+      const out = simTime - seen.t;
+      if (out >= 0 && out < FOG.staleHold
+        && Math.abs(ux - seen.x) <= 3 && Math.abs(uy - seen.y) <= 3) return liveView(u);
+    }
     const s = sampleOf(u, simTime - FOG.lag);
     if (!s) return liveView(u);
     return Object.assign({}, s, { id: u.id, name: u.name, team: u.team, type: u.type, stale: FOG.lag,
@@ -2027,6 +2095,9 @@
   function teleport(u,x,y){
     u.cx=x;u.cy=y;u.x=Math.round(x);u.y=Math.round(y);
     u._rx0=u.cx;u._ry0=u.cy;
+    // 156：搬兵是断点，不是"走出去的"。旧的"刚在亮区里"记录不作数，否则被搬出亮区后
+    //   还会按实时报 0.5 秒——读出来的位置是**搬完之后**的，而情报本该是搬之前那一份。
+    fogLiveAt.delete(u.id);
     return u;
   }
   // ── 107：把 `u.turn` 朝 `want` 转一步，返回转向**之后**的朝向与速度折扣 ──
@@ -4591,7 +4662,9 @@
     key,inside,tileCost,occupied,findPath,targetById,distance,tileOf,sightFor,canSee,alertWord,
     // 占位（75）：d 层对外只有这一组判据，别处不许自己数格子
     OVERLAP,stackCount,foeOn,blockedFor,cellFree,stackAt,
-    heightAt,eyeHeight,losCap,reported,isStale,visionRadius,fogRadius,
+    // 156b：ui 每帧写视口（画面内的格范围），reported() 拿它判"看不看得见"。
+    //   不写＝退回"主将视距＋FOG.liveMargin"的兜底圆，探针与剧本不用改。
+    heightAt,eyeHeight,losCap,reported,isStale,setViewport,visionRadius,fogRadius,
     attackArc,counterMultiplier,inArea,spawnArea,
     findSafePath,moraleWord,pathCost,findAttackPath,localBalance,stanceOn,
     // 103：连续坐标是唯一位置账本；104 起 `x/y` 是它的派生量。**外部要搬兵只能走 teleport**——

@@ -108,7 +108,7 @@
     // 102：识别代次。每开一次麦克风 +1；识别回来时若代次变了，说明这一句早被后面一次覆盖，
     //   结果直接丢掉——晚到的旧结果以前会盖掉玩家刚下的新命令（"枪兵队"晚到，把"全军停止"顶掉）。
     let gen = 0;
-    // 134：流式识别（边说边显示）。live 只在引擎**已就绪**时开——首次使用那 37MB 还在下，
+    // 134：流式识别（边说边显示）。live 只在引擎**已就绪**时开——首次使用那 94MB 还在下，
     //   这时没有流式可用，照老路整段识别；模型就绪之后每条新麦克风都会开流。
     let live = null, liveGen = -1, liveEmitAt = 0, liveLast = '';
     // 开流是异步的（引擎要 ensureLocal→openStream）。按下麦克风到流建好之间那 1~2 帧
@@ -341,7 +341,7 @@
       try { return String(l.close() || '').trim(); } catch (_) { return ''; }
     }
 
-    // 开一路流式识别。只在引擎已就绪时开：首次那 37MB 还在下载，这时凭空等它等于把麦克风卡住。
+    // 开一路流式识别。只在引擎已就绪时开：首次那 94MB 还在下载，这时凭空等它等于把麦克风卡住。
     async function openLive() {
       if (live || !localEngine || typeof localEngine.openStream !== 'function') return;
       const myGen = gen;
@@ -356,12 +356,12 @@
       } catch (_) { live = null; pendingFrames = null; }
     }
 
-    // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 37MB（wasm 11.5 + 模型 25）。
+    // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 94MB（wasm 11.7 + 模型 81.9）。
     // 拿不到就返回 null，退回本机 HTTP 服务——两条路都不通才是真的没语音。
     let localEngine = null, localTried = false, progressHooked = false;
 
     // 下载进度只从引擎转出来一次：这里是 a 层，不认识界面，谁订阅谁自己画。
-    //   没有这一路，玩家看到的只有"识别中"三个字，37MB 的等待会被当成卡死。
+    //   没有这一路，玩家看到的只有"识别中"三个字，94MB 的等待会被当成卡死。
     function hookProgress(eng) {
       if (progressHooked || !eng || typeof eng.onProgress !== 'function') return;
       progressHooked = true;

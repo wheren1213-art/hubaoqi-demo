@@ -5,7 +5,7 @@
 //   （120b 加说明、130 改成闸门、134 加边说边显示），每改一次都白付一遍全量。
 //   搬完 main.js 只剩装配：把 UNIT_SETUP 递进来、把句柄挂到 globalThis.INTRO。
 //
-// 它做什么：第一次要下 37MB 模型，不提前说玩家就以为卡死；语音入口是"按住 Ctrl 或按住 🎤"，
+// 它做什么：第一次要下 94MB 模型，不提前说玩家就以为卡死；语音入口是"按住 Ctrl 或按住 🎤"，
 //   没有地方写新玩家猜不到。130 起它还是**闸门**——模型没就绪「下一步」不放行，
 //   因为上司试玩时报了"手机端在这个界面按语音毫无反应、也不显示说了什么"。
 //
@@ -17,7 +17,7 @@ globalThis.INTROWIRE = (function () {
   'use strict';
   // ── 开屏提示（120b／130／134 改；2026-12-06 149 从 main.js 搬来 ──────────
   // 要它解决的是两件事：① 语音的入口是"按住 Ctrl"或"按住 🎤"，没有任何地方写，新玩家不可能猜到；
-  //   ② 第一次要下 37MB，不提前说要等，玩家只会以为卡死然后关页面。
+  //   ② 第一次要下 94MB，不提前说要等，玩家只会以为卡死然后关页面。
   // 130 上司试玩报了两条：手机端在这个界面按语音"毫无反应、不显示说了什么"，且要求
   //   **就在这个界面把语音测通、模型下好，才允许进下一屏**。所以这块从"说明文字"变成
   //   真的入口：卡片里自带 🎤（#mMic 在 z-index 15 的浮层上，被 z-index 60 的开屏盖住，
@@ -61,7 +61,7 @@ globalThis.INTROWIRE = (function () {
       if (blocked) return Promise.resolve(false);
       setMic('arming', '加载中');
       setStart('正在加载语音模型…', true);
-      setLine('正在加载语音模型（约 37MB，只需第一次）…<br><span class="bad">请先别关页面</span>，进度会显示在这行。');
+      setLine('正在加载语音模型（约 94MB，只需第一次）…<br><span class="bad">请先别关页面</span>，进度会显示在这行。');
       prepPromise = (async () => {
         let ok = false;
         try { ok = !!(typeof VOICE !== 'undefined' && VOICE && VOICE.prewarm && await VOICE.prewarm()); } catch (_) { ok = false; }
@@ -120,7 +120,7 @@ globalThis.INTROWIRE = (function () {
     } catch (_) {}
 
     // 130：**一进开屏就下模型**，不等关屏、不等按下去。上司的要求是"就在这个界面把语音准备好"，
-    //   而玩家读这几条说明要十几秒，正好够下完。省流量/2G 不自动下——37MB 不该偷跑别人的流量；
+    //   而玩家读这几条说明要十几秒，正好够下完。省流量/2G 不自动下——94MB 不该偷跑别人的流量；
     //   那种情况下等他自己按「下一步」时再下（prep 里下），进度照样显示。
     if (!blocked) {
       let saveData = false;
@@ -201,11 +201,11 @@ globalThis.INTROWIRE = (function () {
       },
       download(p) {
         if (!open || !p) return;
-        if (p.state === 'loading') { setLine('正在准备语音识别引擎…'); return; }
+        if (p.state === 'loading') { setLine('正在准备语音识别引擎（约 12MB）…'); return; }
         if (p.state !== 'downloading') return;
-        // 这里的 MB 只算模型文件（引擎 12MB 是另一段、已加载完），所以分母写 25 不是 37，
-        //   否则数字停在 25 不动，看着像卡死。
-        setLine(`正在下载语音模型 <b>${((p.loaded || 0) / 1e6).toFixed(1)} MB</b> / 约 25 MB（引擎已加载）　第一次才要下`);
+        // 这里的 MB 只算模型文件（引擎 12MB 是另一段、已加载完），所以分母写 82 不是 94，
+        //   否则数字停在 82 不动，看着像卡死。82 = paraformer 81.8 + 词表 0.1（换模型同步改）。
+        setLine(`正在下载语音模型 <b>${((p.loaded || 0) / 1e6).toFixed(1)} MB</b> / 约 82 MB（引擎已加载）　第一次才要下`);
       },
     };
   }

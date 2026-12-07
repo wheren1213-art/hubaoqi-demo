@@ -3,7 +3,7 @@
 // 2026-12-07 换引擎（153）。上司的判据是「**不丢字 ≥99%**」，实测三档（同批 184 条普通话，完整音频）：
 //   14M 流式（上一版 24MB）        不丢字 86.4%  整句 51.6%  延迟 118ms
 //   2025-06-30 大包流式（154MB）    不丢字 96.7%  整句 67.9%  延迟 521ms   ← 仍不到 99%
-//   paraformer-small 离线（80MB）  不丢字 99.5%  整句 66.3%  延迟 109ms   ← 就这一档过线
+//   paraformer-small 离线（81.9MB 文件 / 74.2MB 传输）  不丢字 99.5%  整句 66.3%  延迟 109ms   ← 就这一档过线
 // 为什么流式天生更容易丢字：它每 640ms 就该出字，没看见后文就得定；离线的 paraformer 一次看全句。
 // 「北营」48 条定向语料：离线 100% 不丢字（营→洋 3 条，属同音错字，b 层的 soundfix 修）。
 //
@@ -122,7 +122,10 @@
         let doneBytes = 0;
         for (const f of items) {
           const bytes = await fetchToFs(opt.modelDir + f, (got, total) => {
-            setProgress({ state: 'downloading', file: f, loaded: doneBytes + got, total: doneBytes + (total || got) });
+            // 分母至少要等于分子。GitHub Pages 对 .onnx 走 br 压缩，`content-length` 报的是压缩后的
+            //   74.2MB，而 fetch 流出来的是解压后的 81.9MB —— 直接用该头当分母，进度会冲到 78/74 再回落。
+            //   界面另有写死的 82MB 分母（voice_ui.js / intro.js），这里只保证「永远不超过分母」。
+            setProgress({ state: 'downloading', file: f, loaded: doneBytes + got, total: doneBytes + Math.max(total || 0, got) });
           });
           doneBytes += bytes.length;
           createFile('/', f, bytes, true, true, true);

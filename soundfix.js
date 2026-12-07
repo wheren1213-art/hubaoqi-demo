@@ -109,7 +109,10 @@
     }
 
     // 长词优先；每换一次重新扫（换出来的词可能让旁边的窗口对上）
-    const done = new Set();
+    //   154：原来用「note 只许出现一次」防震荡，副作用是**同一句里重复的错词只修一处**
+    //   （「我去拿…你们去拿」只改了前半句）。改成记「哪些串是本次换出来的」：
+    //   只有窗口等于换出来的产物时才拒绝——这才是"别来回换"，不会误伤第二个同名错词。
+    const produced = new Set();
     let changed = true, guard = 0;
     while (changed && guard++ < 6) {
       changed = false;
@@ -146,11 +149,11 @@
           if (!hit) continue;
           // 保护：窗口本身是某个更长词表词的子串（玩家说的就是这个），不换
           if (idx.sub && idx.sub.has(win)) continue;
-          const note = win + '→' + hit;
-          if (done.has(note)) continue;              // 换过一轮又回到原样：别再震荡
-          done.add(note);
+          // 别来回换：win 是本次换出来的产物，说明刚把它换过来，再换回去就是震荡
+          if (produced.has(win)) continue;
           t = t.slice(0, i) + hit + t.slice(i + len);
-          notes.push(note);
+          produced.add(hit);
+          notes.push(win + '→' + hit);
           changed = true;
           break;
         }
