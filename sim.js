@@ -1424,6 +1424,77 @@
   // logEvent＝帧末批量合并显示（同一帧多条战报拼成一句，避免互相覆盖）。
   let toasts=[], pendingLog=[];
   function toast(msg){toasts.push(msg);}
+
+  // ── 160 D3：给 ui 的箭矢出口（纯只读，不参与任何判定）──────────────────
+  //   `drawCluster` 画不出"谁射了谁"——sim 层本就有 attacker/target，`ui` 没有。这里在
+  //   伤害结算那处 push 一笔，ui 每帧 drain 走。不在视口内的射击照记（ui 自己筛）。
+  //   上限 32：同屏 30 支以上不掉帧是 ui 的判据，攒太多只会让队列无界增长。
+  const SHOTS_MAX = 32;
+  let shots = [];
+  function pushShot(attacker, target, hit) {
+    shots.push({
+      from: { x: attacker.cx == null ? attacker.x : attacker.cx, y: attacker.cy == null ? attacker.y : attacker.cy },
+      to:   { x: target.x, y: target.y },
+      team: attacker.team, hit: !!hit
+    });
+    if (shots.length > SHOTS_MAX) shots.splice(0, shots.length - SHOTS_MAX);  // 丢最旧的
+  }
+  function drainShots() { const out = shots; shots = []; return out; }
+
+  // ── 160 D2：画面外军情通报 ──────────────────────────────────────────
+  //   画面里的事 toast 已经够了；画面外的己方四件事（遇敌/接战/溃退/阵亡）玩家看不见，
+  //   不报就等于没发生。判据只用 `viewport`（156 那套），不另算 camRect——两套边界必打架。
+  const REPORT = { COOLDOWN: 10, MAX_PER_10S: 4 };
+  const reportSeen = new Map();     // id -> {meet, engaged, routed, hp}，上一帧快照
+  const reportAt   = new Map();     // `${id}:${kind}` -> 上次报的 simTime（同单位同类 10 秒一次）
+  let reportFeed = [];              // 最近 10 秒报出的时刻，卡"每 10 秒最多 4 条"
+  let reports = [];                 // 只读出口：toast 每帧被 ui 取走，测试/判据读这条
+  function drainReports(){const r=reports;reports=[];return r;}
+  function offscreen(u) {
+    if (!viewport) return false;   // 没画面（探针/剧本）→ 一切都在"画面里"，不报
+    const ux = u.cx == null ? u.x : u.cx, uy = u.cy == null ? u.y : u.cy;
+    return ux < viewport.x0 || ux > viewport.x1 || uy < viewport.y0 || uy > viewport.y1;
+  }
+  function reportOffscreen() {
+    reportFeed = reportFeed.filter(t => simTime - t < REPORT.COOLDOWN);
+    const grouped = new Map();      // kind -> [{name, detail}]，一帧多支同类合并成一条
+    const taken = [];               // 这一帧通过去重、准备报的 id:kind，发成功才记时间戳
+    for (const u of units) {
+      if (!u) continue;
+      // 第一次见这支部队时，prev 用 undefined 哨兵而不是当前状态：搬兵进视口外那一帧
+      //   就会定 meet（160 探针就是这么造的），"第一帧只建快照"会把这次沿变整个吞掉。
+      //   开局 meet 恒 null、视口未设时 offscreen=false，所以哨兵不会造成误报。
+      const prev = reportSeen.get(u.id) || { meet: null, engaged: false, routed: false, hp: u.hp };
+      const now = { meet: u.meet == null ? null : u.meet, engaged: isEngaged(u), routed: !!u.isRouted, hp: u.hp };
+      reportSeen.set(u.id, now);
+      if (!offscreen(u)) continue;             // 画面里的事 toast 已经够了，不报
+      let kind = null, detail = '';
+      if (prev.hp > 0 && now.hp <= 0) kind = '阵亡';
+      else if (!prev.routed && now.routed) kind = '溃退';
+      else if (!prev.engaged && now.engaged) kind = '接战';
+      else if (prev.meet === null && now.meet !== null) {
+        kind = '遇敌';
+        const contact = u.contact && targetById(u.contact.id);
+        detail = contact ? `（${contact.name}）` : '';
+      }
+      if (!kind) continue;
+      const k = u.id + ':' + kind, last = reportAt.get(k);
+      if (last != null && simTime - last < REPORT.COOLDOWN) continue;
+      if (!grouped.has(kind)) grouped.set(kind, []);
+      grouped.get(kind).push(u.name + detail);
+      taken.push(k);
+    }
+    // 配额按**合并后的条数**算：4 支部队同一帧接战是一条，只占一个名额。
+    let sent = 0;
+    for (const [kind, names] of grouped) {
+      if (reportFeed.length + sent >= REPORT.MAX_PER_10S) break;
+      const msg=`画面外：${names.join('、')}${kind}`;
+      toast(msg); reports.push(msg);
+      sent++;
+    }
+    for (const k of taken) reportAt.set(k, simTime);
+    for (let i = 0; i < sent; i++) reportFeed.push(simTime);
+  }
   function logEvent(msg){if(pendingLog.length<3)pendingLog.push(msg);}
   function drainToasts(){const t=toasts;toasts=[];return t;}
   function drainEvents(){const e=pendingLog;pendingLog=[];return e;}
@@ -3182,6 +3253,9 @@
     // 单次伤害封顶：背面 × 克制 × 迂回能到 3 倍以上，不封顶就会一击秒杀，士气系统直接架空
     damage=Math.max(1,Math.min(damage,Math.round(target.maxHp*AWARE.MAX_HIT)));
     扣减兵力(target,damage);attacker.attackTimer=attacker.cooldown;target.lastHitBy=attacker.id;
+    // 160 D3：给 ui 的只读箭矢出口。放在伤害结算这一处——这里是唯一同时握着
+    //   attacker（连续坐标）、target（格）、damage 的地方，错一处画出来的箭就对不上掉血。
+    pushShot(attacker,target,damage>0);
     // 78：挨了这一下＝知道有人要杀你，伏击的"不动"到此为止（不还手会被打死，那不是军令是事故）。
     target.lastHitAt=simTime;
     // 122：给界面留一笔"这一刀掉了多少"。纯展示字段，规则一概不读它——
@@ -4185,6 +4259,9 @@
           } else if(u.order==='DEFEND'||u.order==='ADVANCE'||u.order==='MOVE'){u.targetId=null;}
       }
 
+      // 4.2) 160 D2：画面外军情通报。排在所有会改 meet/交战/溃退/hp 的段之后，
+      //   这样这一步发生的四类事都能在同一帧被看到；快照只在这里写，不靠事件回调。
+      reportOffscreen();
       // 4.5) 112+：阵型排得下吗——二值、落位时判一次、不进 A*（见 judgeFormFit）。
       //   排在交火之后：被看不见的人打会当场定"未预期"并锁死未列阵（attack → setMeet），
       //   队形档因此在第 4 段里还会变一次；放在最后，这一条判的就是本步真实的档。
@@ -4706,6 +4783,8 @@
     // 时间纪律（66）：STEP＝固定逻辑步长；alpha＝当前帧在两步之间的插值位置（0~1）
     get alpha(){return _alpha},
     drainToasts,drainEvents,logEvent,toast,peekLastToast,
+    // 160 D2/D3：画面外军情与箭矢出口（都是只读出口，不参与任何判定）
+    drainShots,drainReports,
     // 认知与状态更新（aware_test 探针直接调用）
     updateAwareness,directionTo,turnToward,attack,
     enemyThink,patrolStep,clampToZone,findBackoffCell,unitThink,

@@ -271,6 +271,17 @@
   //   元素全屏（只有 iPad 给）——这种机器上按钮根本不出现，不做"点了没反应"的死键；
   //   iPhone 的满屏走另一条路：分享 → 添加到主屏幕（index.html 里那两行 apple meta）。
   const fullBtn = $('mFull'), tools = $('mTools');
+  // 160 U4：手机的 .topline 被 CSS 隐藏，桌面那个「系统」按钮没有入口；
+  //   这里转发到同一个按钮，系统面板/改名窗口沿用桌面那套，不另做一份。
+  const sysBtnM = $('mSys');
+  if (sysBtnM && tools) {
+    tools.classList.add('on');            // 没有 Fullscreen API 的机器也要看得见系统入口
+    sysBtnM.addEventListener('click', ev => {
+      ev.preventDefault();
+      const real = document.getElementById('sysBtn');
+      if (real) real.click();
+    });
+  }
   const fullEl = () => document.fullscreenElement || document.webkitFullscreenElement || null;
   const canFull = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
   function paintFull() {

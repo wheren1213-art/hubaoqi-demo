@@ -451,11 +451,17 @@
       //   **只在引擎还没建的时候能生效**：wasm 的 Module 是全局单例，建过的识别器换不了
       //   context graph，重建实例会卡在 onRuntimeInitialized 不再触发（麦克风就死了）。
       //   正常路径都赶得上——引擎是玩家第一次按住麦克风（或开屏后的空闲预热）才建的。
+      //
+      // 160 V1：**引擎建好之后返回 false 只有这一个原因**（空串不再算失败）。
+      //   以前空串和"引擎已建"都返回 false，调用方分不清是"没什么可灌"还是"灌不进去"，
+      //   结果两种情况都不出声——改名后热词静默失效就是这么来的。
+      //   B 方案（重建引擎）已证不可行：.workbuddy/_probe160_v1_rebuild.js 实测第二次注入
+      //   胶水脚本报 `Identifier 'SherpaExcInfo' has already been declared`，load 15 秒不完成，
+      //   progress 卡在 loading。所以只剩"让调用方知道"这一条路。
       setHotwords(text) {
-        const t = String(text || '').trim();
-        if (!t) return false;
         if (localEngine) return false;
-        opt.hotwords = t;
+        const t = String(text || '').trim();
+        if (t) opt.hotwords = t;
         return true;
       },
       isSupported() {

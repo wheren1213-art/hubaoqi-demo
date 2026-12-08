@@ -175,12 +175,44 @@
   const DRAW_JOIN = {
     maxSpeed: 2.5,    // 追赶速度上限＝该单位自身速度的 2.5 倍（像素/秒）——骑兵追得快，步兵追得慢
     floorSpeed: 360,  // 兜底 360 像素/秒（60 帧下每帧 6 像素）：速度为 0 的单位也得追得上
-    snapTiles: 8,     // 目标一次跨 8 格以上＝换图/传送/复活/剧本搬兵，直接归位，不许滑过去
+    // 160 U2：骑兵 5.4 格/秒 × FOG.lag 2 秒 = 10.8 格 > 旧的 8，进出边缘必然走"直接归位"，
+    //   实测单帧跳 9.37 格。抬到 12（高于最快单位的滞后位移），换图/换局仍由 sceneKey 清缓存归位。
+    snapTiles: 12,
     dtCap: 0.1        // 一帧最多按 100ms 算：切后台回来时别一步跨完
   };
   let drawDt = 1 / 60;        // 本帧帧长（秒），draw 开头写。只用来算"这一帧最多追多少像素"
   let fxPrevT = 0;            // 上一帧的时钟（算帧长用）
   let sceneKey = '';          // 场景指纹：换图/换局就清掉缓存，免得兵从上一局的位置滑过来
+
+  // ── 160 U3：把 d 线的射击画出来（纯展示，不参与任何判定）────────────────────
+  //   数据只有 from/to/team/hit（sim.js 的 pushShot），飞行时长由界面折算：
+  //   按"箭速 28 格/秒"算，再夹进 140–260 毫秒（作业单 U3 要求 0.15–0.25 秒量级）。
+  //   每帧 drain 一次取走——d 那边也在攒（上限 32），两边都不会无界增长。
+  //   **这里不读 anything 的判定字段**：箭飞多久、飞成什么样，都不影响命中与否，
+  //   命中与否是 pushShot 那笔的 hit，原样传过来。
+  const SHOT_SPEED = 28;      // 格/秒：只影响"看起来有多快"，不是规则参数
+  const SHOT_MS = { min: 140, max: 260 };
+  const SHOT_HIT_FLASH = 120; // 命中后目标处短闪的时长（毫秒）
+  const ARROWS_MAX = 64;      // 界面侧队列上限（防"一帧没画"时攒爆）
+  const arrows = [];          // {x0,y0,x1,y1,team,hit,t0,dur}（世界像素 + 帧时钟）
+  const rmQuery = (typeof matchMedia === 'function') ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+  let reducedMotion = false;  // 每帧重读一次：系统设置随时会改，缓存住就会一直错
+
+  // 取走这一帧的射击，转成"飞行中的箭"。没有 drainShots 就一帧都不取（旧版行为不变）。
+  function collectShots(){
+    if(!S.drainShots) return;
+    const bat=S.drainShots();
+    if(!bat||!bat.length) return;
+    const T=S.TILE;
+    for(const s of bat){
+      if(!s||!s.from||!s.to) continue;
+      const x0=(s.from.x+.5)*T, y0=(s.from.y+.5)*T, x1=(s.to.x+.5)*T, y1=(s.to.y+.5)*T;
+      const tiles=Math.hypot(x1-x0,y1-y0)/T;
+      const dur=Math.min(SHOT_MS.max,Math.max(SHOT_MS.min, tiles/SHOT_SPEED*1000));
+      arrows.push({x0,y0,x1,y1,team:s.team,hit:!!s.hit,t0:fxT0,dur});
+    }
+    if(arrows.length>ARROWS_MAX) arrows.splice(0,arrows.length-ARROWS_MAX);
+  }
 
   function centerOn(wx, wy){ cam.x = wx - canvas.width / cam.zoom / 2; cam.y = wy - canvas.height / cam.zoom / 2; clampCam(); }
   // 画面（= 主将视野框）内的格范围，c 层判"这句短令谁能听见"用。
@@ -199,6 +231,9 @@
   //   余量 1 格：兵簇会跨出中心格，卡在边上的部队不该半秒实时、半秒旧。
   function offScreen(u){
     if(!u) return false;
+    // 160 U2：边界统一问 SIM。它每帧收到 ui 写的 viewport，还带 0.5 秒滞回；
+    //   ui 原来另用 camRect+1 格算一遍，两套边界在边缘交错时一个说进一个说出。
+    if (S.isStale) return S.isStale(u);
     const r = camRect(), m = S.TILE;
     const px = (u.x + .5) * S.TILE, py = (u.y + .5) * S.TILE;
     return px < r.x - m || px > r.x + r.w + m || py < r.y - m || py > r.y + r.h + m;
@@ -1421,6 +1456,11 @@
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
     for(let i=blows.length-1;i>=0;i--) if(fxT-blows[i].t0>HIT_LIFE) blows.splice(i,1);
     const sparks = blows;  // 本帧还活着的命中动作（0–210ms）
+    // 160 U3：射击照旧每帧取走（不取的话 d 那边攒到 32 条就只留最新的一批），
+    //   再按帧时钟淘汰飞完的箭。收不收得到与"这一帧画了什么"无关，所以放在相机之前。
+    reducedMotion = !!(rmQuery && rmQuery.matches);
+    collectShots();
+    for(let i=arrows.length-1;i>=0;i--) if(fxT-arrows[i].t0>arrows[i].dur+SHOT_HIT_FLASH) arrows.splice(i,1);
     followCommander();     // 62：画面就是主将的视野，每帧先把他摆在中间（验收模式除外）
     clampCam();
     // 156b：把这一帧的画面格范围交给 sim——`reported()` 拿它当「实时／滞后」的边界。
@@ -1749,6 +1789,57 @@
         ctx.fillStyle='#c7caba';ctx.font=`${9/cam.zoom}px sans-serif`;ctx.fillText('?',px+15,py+8);
       }
     }
+    // 160 U3：箭。一行细线＋头部小三角，深色垫底一遍再画亮色（压在林地/迷雾上也看得见）。
+    //   箭在飞的时候不阻塞任何东西：它只是"这一刻发生过一箭"的回放，飞完就没了。
+    //   prefers-reduced-motion 下不飞——只在目标处闪一圈，把位移整个去掉。
+    if(arrows.length){
+      const vr=camRect(), pad=2*S.TILE;
+      for(const a of arrows){
+        const age=fxT-a.t0, k=Math.min(1,age/a.dur);
+        // 视口外的不画：攒在队列里不影响任何判定，这里只省像素
+        if(Math.min(a.x0,a.x1)>vr.x+vr.w+pad || Math.max(a.x0,a.x1)<vr.x-pad ||
+           Math.min(a.y0,a.y1)>vr.y+vr.h+pad || Math.max(a.y0,a.y1)<vr.y-pad) continue;
+        // 己方用暖白（与冲锋箭头的琥珀同一族），敌方偏红——两队对射时不用数也能分出方向
+        const col=a.team==='blue'?'#fff2cf':'#ffb9a0';
+        if(reducedMotion){
+          if(age<=SHOT_HIT_FLASH){
+            ctx.globalAlpha=.85*(1-age/SHOT_HIT_FLASH);
+            ctx.strokeStyle=col;ctx.lineWidth=1.6/cam.zoom;
+            ctx.beginPath();ctx.arc(a.x1,a.y1,5/cam.zoom,0,Math.PI*2);ctx.stroke();
+          }
+          continue;
+        }
+        const hx=a.x0+(a.x1-a.x0)*k, hy=a.y0+(a.y1-a.y0)*k;
+        // 尾迹只留最后 35% 一段：整条线拉满会读成激光，不像箭
+        const kt=Math.max(0,k-.35);
+        const tx=a.x0+(a.x1-a.x0)*kt, ty=a.y0+(a.y1-a.y0)*kt;
+        const ang=Math.atan2(a.y1-a.y0,a.x1-a.x0);
+        // 命中后多留 120ms 收尾，未命中飞完即消——这条只影响观感，不影响 hit
+        const fade=a.hit?Math.max(0,1-(age-a.dur)/SHOT_HIT_FLASH):1;
+        if(age<a.dur){
+          for(const pass of [0,1]){
+            ctx.strokeStyle=pass?col:'rgba(24,18,12,.55)';
+            ctx.lineWidth=(pass?1.8:3.6)/cam.zoom;
+            ctx.globalAlpha=pass?1:.8;
+            ctx.beginPath();ctx.moveTo(tx,ty);ctx.lineTo(hx,hy);ctx.stroke();
+          }
+          const hl=6/cam.zoom;   // 屏幕 6 像素：再小就只是条线，看不出"这是箭"
+          ctx.fillStyle=col;ctx.globalAlpha=1;
+          ctx.beginPath();
+          ctx.moveTo(hx+Math.cos(ang)*hl,hy+Math.sin(ang)*hl);
+          ctx.lineTo(hx-Math.cos(ang-.5)*hl*.7,hy-Math.sin(ang-.5)*hl*.7);
+          ctx.lineTo(hx-Math.cos(ang+.5)*hl*.7,hy-Math.sin(ang+.5)*hl*.7);
+          ctx.closePath();ctx.fill();
+        }
+        // 命中：落地那一下在目标处留个短闪，看得出"射中了"；未命中什么都不留
+        if(a.hit&&age>=a.dur&&fade>0){
+          ctx.globalAlpha=.8*fade;
+          ctx.strokeStyle=col;ctx.lineWidth=1.4/cam.zoom;
+          ctx.beginPath();ctx.arc(a.x1,a.y1,3.5/cam.zoom,0,Math.PI*2);ctx.stroke();
+        }
+      }
+      ctx.globalAlpha=1;ctx.lineWidth=1;
+    }
     // 157：命中动作最后画（所有单位都画完了）。三样东西按时间铺开：
     //   ① 0–70ms　被砍那簇描一圈 1px 白边——"这一下打在身上"，过了就收；
     //   ② 0–120ms 一道弧线从我这侧扫过去，扫完淡出（不是常驻一条线）；
@@ -1927,18 +2018,22 @@
       if(u.hp<=0)continue;
       if(u.team!=='blue'){const st=fs.get(u.id);if(!st)continue;mctx.globalAlpha=st.mode==='live'?1:.6;mctx.fillStyle=u.color;
         mctx.fillRect(st.x*cw-2,st.y*ch-2,4,4);mctx.globalAlpha=1;continue;}
-      // 友军也走 reported()：小地图是"我知道的战场"，不是上帝视角。
-      //   156：画面里看得见的那几支与主地图同口径（实时），画面外的才是信使带回的旧点。
-      //   158：① 点 4→5px 并描 1px 深边——营地里靠描边分离，不靠换色（换色会撞敌军红）；
-      //        ② 画面外不再降到 55%：降透明只留给画面外的敌军，己方部队整场照常可辨。
-      //   一格 1.07 像素，整像素落笔才是一块方点，落在半像素上会糊成 7px 的一团。
-      const v=lagView(u)||u;
-      const bx=Math.round(v.x*cw)-2, by=Math.round(v.y*ch)-2;
+      // 160 U1：己军按**真位置**画实心点。自己的兵我知道在哪——原来读 lagView 的 2 秒前
+      //   快照，刚进本营那一瞬真位置 0px、点落在 2 秒前待的地方，看起来就是"营里没人"。
+      //   旧情报另画空心点，跟当前位置分开，不许冒充。
+      //   158：点 5px 加 1px 深边（同色系靠描边分离，不换色，换色会撞敌军红）；整像素落笔。
+      const v=lagView(u);
+      const bx=Math.round(u.x*cw)-2, by=Math.round(u.y*ch)-2;
       mctx.fillStyle=u.color;
       mctx.fillRect(bx,by,5,5);
       mctx.strokeStyle='rgba(12,16,14,.9)';mctx.lineWidth=1;
       mctx.strokeRect(bx-.5,by-.5,6,6);          // 紧贴外沿的 1px 深框（落在格线上，不糊）
       if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(bx-1.5,by-1.5,8,8);}
+      if(v&&v.stale>0&&(Math.round(v.x)!==Math.round(u.x)||Math.round(v.y)!==Math.round(u.y))){
+        mctx.globalAlpha=.6;mctx.strokeStyle=u.color;mctx.lineWidth=1;
+        mctx.strokeRect(Math.round(v.x*cw)-2.5,Math.round(v.y*ch)-2.5,5,5);   // 信使旧点：空心
+        mctx.globalAlpha=1;
+      }
       mctx.lineWidth=1;
     }
     const r=camRect();
@@ -2693,7 +2788,8 @@
     unitGlyph,
     // 122：还有没有在飘的数字 / 交战中该呼吸的框。主循环只在这几样或 sim 变了时才重画，
     //   不返回它，飘字会卡在半空、呼吸框会冻住（重绘是按 dirty 标志来的）。
-    fxBusy:()=>floaters.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    // 160 U3：箭在飞也算"还有东西在动"，否则两帧之间箭会冻在半空（同一个坑，见 README ⑤）。
+    fxBusy:()=>floaters.length>0||arrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
     // 122：这一刀掉了多少（测试用）。只读展示字段，不进任何判定。
     lastHit:u=>u?{dmg:u.lastHitDmg|0,at:u.lastHitAt}:null,
     breakoutOf:u=>!!(u&&u.breakout),
@@ -2702,6 +2798,12 @@
     //   只看位置会把同一处连打的几刀并成一刀。字段名不变，只加两个只读字段。
     combatMarks:()=>lastMarks.map(m=>({x:Math.round(m.x),y:Math.round(m.y),
                                        t:Math.round(m.t0),dmg:m.dmg|0})),
+    // 160 U3：这一刻还在飞的箭（世界像素 + 进度 k）。只给验收与探针读——
+    //   "画没画出来"必须问渲染层自己，问 sim 只能知道"有没有射击"，问不出"看不看得见"。
+    liveShots:()=>arrows.map(a=>({x0:Math.round(a.x0),y0:Math.round(a.y0),
+                                  x1:Math.round(a.x1),y1:Math.round(a.y1),
+                                  team:a.team,hit:a.hit,
+                                  k:Math.min(1,(fxNow()-a.t0)/a.dur)})),
     // 156：这支单位**此刻画在哪**（世界像素）。只给验收与探针读，判定、存档、日志一概不用——
     //   量"切换坐标源那一帧跳了多少像素"必须问渲染层自己，拿 u.x 或 reported() 都量不到。
     drawPos:u=>{const p=u&&drawnAt.get(u.id);return p?{x:p.x,y:p.y}:null;},

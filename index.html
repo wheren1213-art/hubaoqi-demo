@@ -624,6 +624,7 @@
     <div class="row"><span class="lbl">气</span><span class="bar"><i id="mMoFill"></i></span></div>
   </div>
   <div id="mTools">
+    <button id="mSys" type="button" aria-label="系统" title="系统：重开一局、改部队名">⚙</button>
     <button id="mFull" type="button" aria-label="全屏" title="全屏（再按一次退出）">⛶</button>
   </div>
   <div id="mToast"></div>
@@ -772,14 +773,14 @@
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
   <!-- 版本指纹（143 起独立成文件）：必须是第一个 script，main.js 从 globalThis.BUILD 读它。
        升版只改这一行 + 下面所有 `?v=`，由 .workbuddy/_bump.js 一次改完。 -->
-  <script src="build.js?v=158"></script>
-  <script src="worldgen.js?v=158"></script>
+  <script src="build.js?v=159"></script>
+  <script src="worldgen.js?v=159"></script>
   <!-- 主图：汝南（224×168 手绘逐格图 ＋ 两阶段关卡）。**139 起它是默认地图**——
        载入即把世界交给 sim.js，不带任何参数进游戏就是这一张。
        必须排在 sim.js 之前：sim 在载入时就把世界定下来了（`__SIM_WORLD__`）。
        还留着生成器 `?map=gen`（worldgen 程序生成图）：它没有关卡数据、不走两阶段，
        用途是给"换一张随机图"和 node 侧 58 套测试当基准，不是玩家入口。 -->
-  <script src="map_runan.js?v=158"></script>
+  <script src="map_runan.js?v=159"></script>
   <script>
     // 世界来源：默认＝汝南。`?map=gen` 才退回 `WORLDGEN.build(SEED)`。
     //   地图模块缺席（文件没加载成功）时也退回生成器，不让玩家停在报错页。
@@ -787,47 +788,47 @@
       globalThis.__SIM_WORLD__ = globalThis.MAP_RUNAN.world();
     }
   </script>
-  <script src="sim.js?v=158"></script>
+  <script src="sim.js?v=159"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=158"></script>
+  <script src="troop.js?v=159"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=158"></script>
+  <script src="battle_ctx.js?v=159"></script>
   <!-- 152：拼音表与同音纠错。必须排在 understand.js 之前——understand.js 的 fixHeard
        在建词表索引时要读 SOUNDFIX（缺了会静默降级成 144 的手工变体表，不报错）。 -->
-  <script src="pinyin.js?v=158"></script>
-  <script src="soundfix.js?v=158"></script>
-  <script src="understand.js?v=158"></script>
+  <script src="pinyin.js?v=159"></script>
+  <script src="soundfix.js?v=159"></script>
+  <script src="understand.js?v=159"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=158"></script>
-  <script src="speech.js?v=158"></script>
-  <script src="adjutant.js?v=158"></script>
-  <script src="intent.js?v=158"></script>
-  <script src="enemy_commander.js?v=158"></script>
-  <script src="ui.js?v=158"></script>
+  <script src="recorder.js?v=159"></script>
+  <script src="speech.js?v=159"></script>
+  <script src="adjutant.js?v=159"></script>
+  <script src="intent.js?v=159"></script>
+  <script src="enemy_commander.js?v=159"></script>
+  <script src="ui.js?v=159"></script>
   <!-- 语音界面（143 拆分自 ui.js）：语音窗、🎤 按钮外观、模型下载进度。
        必须在 ui.js 之后：ui.js 的 UI.voiceXxx 转发到这里，顶层不互相调用，
        顺序只是为了「少引一个文件时静默降级」不会把 ui.js 的初始化带崩。 -->
-  <script src="voice_ui.js?v=158"></script>
+  <script src="voice_ui.js?v=159"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=158"></script>
+  <script src="voice.js?v=159"></script>
   <!-- a 层接线（143 从 main.js 搬出）：VOICE → CMD.submit / UI，以及 PTT 的 press/release。
        不认识战场与命令；依赖在 main.js 里注入（VOICE/UI/SPEECH/CMD/UNDERSTAND/SIM/INTRO）。
        排序只要在 main.js 之前：本文件顶层不执行接线，只暴露 VOICEWIRE.attach。 -->
-  <script src="voice_wire.js?v=158"></script>
+  <script src="voice_wire.js?v=159"></script>
   <!-- 开屏（149 从 main.js 搬出）：模型下载、话筒自检、放行条件。**进局前的闸门**，
        必须在 main.js 之前——装配层调 INTROWIRE.attach({unitSetup}) 拿句柄挂到 globalThis.INTRO。
        页面上的文案与样式仍在 index.html（这文件只管流程）。 -->
-  <script src="intro.js?v=158"></script>
+  <script src="intro.js?v=159"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=158"></script>
-  <script src="main.js?v=158"></script>
+  <script src="mobile.js?v=159"></script>
+  <script src="main.js?v=159"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=158"></script>
+  <script type="module" src="semantic.js?v=159"></script>
   <!-- 说明弹窗（2026-12-05）的开关：只操作 #helpOverlay / #helpBtn / #helpClose，
        不碰 ui.js 的任何状态，也不改地图弹窗的 M/Esc 逻辑。内联脚本不计入 node 测试桩（见 load_demo.js）。 -->
   <script>

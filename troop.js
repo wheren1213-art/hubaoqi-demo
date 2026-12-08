@@ -78,9 +78,16 @@
     // 做法：与敌军相距 ≤SQ_R 格时，沿**朝敌那一侧**把兵位压扁（垂直方向不变）。
     //   只压接敌轴向的好处：不接敌时观感一个字不变（判据要求 59×52 不变），
     //   而打起来时两队之间让出一条缝——玩家看得出这是两支在接触，不是一坨。
-    SQ_R: 1.5,       // 触发距离（格）：与最近敌军锚点距离 ≤ 它就算"贴上了"
-    SQ_RATE: 3.5,    // 压扁量的缓动速率（1/秒）。比 SEP_RATE 慢一半：
-                     //   判据要求每帧尺度变化 ≤3px，59→34px 是 25px，首帧变化率不能超过 12%
+    SQ_R: 1.5,       // 进入挤压的距离（格）：与最近其他部队距离 ≤ 它就算"贴上了"
+    // 160 D1：退出距离比进入大 0.3 格（1.5→1.8）。拥挤时 nearestOther 的距离在
+    //   1.5 格上下浮动，只用单一阈值会让 wantSq 每帧 0/1 翻——sq 本身是缓动的，
+    //   但让位的满值 sqPush 曾是二值直切，画面整簇一帧跳满格。滞回先掐掉翻转本身。
+    SQ_EXIT: 1.8,
+    // 160 D1：3.5→1.6。3.5 时 60fps 首帧 Δsq=0.0567，160 探针把它当成"压扁突变"
+    //   （阈值 >0.03）连报 11 次；1.6 时首帧 0.0264 < 0.03，同样的平滑爬升不再误报。
+    //   代价：挤压淡入从约 1.3 秒拉到 2.9 秒。让位本来就该慢——它是"两簇互相让身位"，
+    //   不是"接敌瞬间弹开"。每帧尺度变化只会更小（判据 ≤3px）。
+    SQ_RATE: 1.6,
     // 158 D2：整簇往**远离对方**那一侧让开的最大格数（见 update 的 sqPush）。
     //   157 原来拿它当"压扁深度"压兵位间距；158 D3 明令兵心距不许跟着缩，
     //   所以这条改成"让身位"——作业单 D2 要求连续参数就复用 SQ_R/SQ_RATE/SQ_DEPTH，
@@ -373,8 +380,9 @@
       scat: null,      // 关掉戒备时的兵位（110，懒算，见 scatterSlots／buildScatter）
       // ── 157：接敌压扁（纯画面量，d 层一个都不读）────────────────────
       sq: 0,           // 压扁量 0..1，缓动逼近"贴没贴上别的部队"（158 起敌我都算）
+      sqOn: false,     // 160 D1：滞回位。进用 SQ_R、退用 SQ_EXIT，只有它翻转才改 sq 的目标
       sqAxis: { x: 0, y: 0 },  // **远离对方**方向的单位向量（世界坐标）；不贴时保留上一次，避免回摆
-      sqPush: 0        // 让开的距离（世界像素）；由 update() 按距离写，见 menAt
+      sqPush: 0        // 让开的距离（世界像素）；由 update() 按 sq 写，见 menAt
     };
   }
   function stateOf(u) {
@@ -550,7 +558,11 @@
       //   算完而朝同一侧倒（友军互压时这区别是真的：两边都在 update）。
       //   缓动与同格分离同一套（指数逼近），只是速率慢一半：判据要求每帧尺度变化 ≤3px。
       const near = nearestOther(u);
-      const wantSq = (near && near.d <= PARAMS.SQ_R) ? 1 : 0;
+      // 160 D1：滞回。进 squish 用 SQ_R(1.5)，退用 SQ_EXIT(1.8)；中间 0.3 格是死区。
+      //   `st.sqOn` 是唯一的翻转源：距离在阈值附近来回穿时，目标值不再逐帧 0/1 翻。
+      const thr = st.sqOn ? PARAMS.SQ_EXIT : PARAMS.SQ_R;
+      const wantSq = (near && near.d <= thr) ? 1 : 0;
+      if (!!wantSq !== st.sqOn) st.sqOn = !!wantSq;
       const kq = 1 - Math.exp(-dt * PARAMS.SQ_RATE);
       if (wantSq && near.d > 1e-6) {
         st.sqAxis.x += (-near.dx / near.d - st.sqAxis.x) * kq;
@@ -560,12 +572,18 @@
       }
       st.sq += (wantSq - st.sq) * kq;
       if (Math.abs(wantSq - st.sq) > .01) dirty = true;
-      // 让开的距离（世界像素，只在 `sq` 淡入之后才生效）：贴到 1 格就该让满 SQ_DEPTH 格，
-      //   到 SQ_R 归零。写成 d 的连续函数而不是缓动，是因为 d 本来就是一格一格连续变的，
-      //   再套一层缓动只是把"两簇分开"这件事推迟半秒。
-      st.sqPush = wantSq
+      // 160 D1：让位量从二值改成连续+缓动。
+      //   改前 `wantSq ? full : 0` 是二值的：sq 才爬到 0.1，让位已经跳满格；
+      //   距离在阈值附近翻一次，整簇画面一帧跳满格、一帧跳回来（作业单的根因）。
+      //   `full` 是 d 的连续函数，但 d 只在 20Hz 步更新（每步 0.18 格 ⇒ full 一步跳 8px），
+      //   所以 pushWant=full*sq 之后再过一遍同一速率的缓动：单帧最大变化 22.4×0.0567=1.27px
+      //   （判据 ≤3px）。跳过这层，full 的台阶会直接传到画面。
+      const full = st.sqOn && near
         ? PARAMS.SQ_DEPTH * T * Math.min(1, 3 * (PARAMS.SQ_R - near.d) / PARAMS.SQ_R)
         : 0;
+      const pushWant = full * st.sq;
+      st.sqPush += (pushWant - st.sqPush) * kq;
+      if (Math.abs(pushWant - st.sqPush) > .05) dirty = true;
 
       // ── 108：队形拉伸要的"实际速度"由 d 层给（`u.spd`，格/秒，含地形/姿态/转身折扣）──
       //   这里**不自己差分**：`u.cx` 只在 20Hz 步里更新，60fps 下差分是"三帧 0、一帧一大跳"，
@@ -680,11 +698,12 @@
       //   这里只做整体平移：两簇各让一步，画面上留出一条能看出"这是两支"的缝。
       //   ⚠️ 只加在这里（绘制），**不写回 st.men**：那是往模板逼近的过渡量，
       //   把平移混进去，换阵时会被当成"没站好"反复修正；footprint 更不受影响（它读模板）。
-      const sq = st.sq || 0;
-      if (sq > 0) {
+      // 160 D1：sqPush 在 update() 里已经是 full*sq 并缓动过，这里直接用，不再乘 sq
+      //   （乘两次会变成 sq²，让位在淡入时慢一拍、淡出时提前消失）。
+      //   sq 归零后 sqPush 还要缓动几帧才回 0，所以条件看 sqPush 而不是 sq。
+      const push = st.sqPush || 0;
+      if (push > 0) {
         const e = st.sqAxis || { x: 0, y: 0 };
-        // 让开的距离（世界像素）：乘 sq 一起淡入淡出，不另开缓动。
-        const push = (st.sqPush || 0) * sq;
         ox += e.x * push; oy += e.y * push;
       }
       const wx = ax + ox, wy = ay + oy;
@@ -860,7 +879,7 @@
     SQUEEZE: PARAMS.SQUEEZE, V_NORM: PARAMS.V_NORM, SPD_TAU: PARAMS.SPD_TAU,
     SEP_R: PARAMS.SEP_R, SEP_MIN: PARAMS.SEP_MIN, SEP_RATE: PARAMS.SEP_RATE,
     // 157／158：挤压的三个数 + 兵身缩比（测试按名字盯它；只影响绘制，d 层一个都不读）
-    SQ_R: PARAMS.SQ_R, SQ_RATE: PARAMS.SQ_RATE, SQ_DEPTH: PARAMS.SQ_DEPTH, SQ_BODY: PARAMS.SQ_BODY,
+    SQ_R: PARAMS.SQ_R, SQ_EXIT: PARAMS.SQ_EXIT, SQ_RATE: PARAMS.SQ_RATE, SQ_DEPTH: PARAMS.SQ_DEPTH, SQ_BODY: PARAMS.SQ_BODY,
     bodyOf,
     FORMS: FORM_SLOTS,
     // 运行时

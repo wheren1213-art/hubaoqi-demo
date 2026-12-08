@@ -216,8 +216,21 @@
         return words.map(w => w.split('').join(' ')).join('\n');
       };
       VOICE.setHotwords(collect());
-      // 起名屏在 boot 之后确认改名，那一刻要重取部队名——否则玩家改完名，说的新名字没热词
-      refreshHotwords = () => VOICE.setHotwords(collect());
+      // 160 V1：起名屏在 boot 之后确认改名，那一刻要重取部队名。
+      //   **引擎已建时 setHotwords 返回 false**（wasm 单例换不了识别器，重建已证会卡死，见
+      //   voice.js 的注释与 .workbuddy/_probe160_v1_rebuild.js）。以前这个返回值被丢掉，
+      //   玩家改完名以为新名字进了词表，其实没有——现在说一句。
+      //   措辞只讲能核实的事：词表不更新（真），改名对下令立即生效（b 层实体表当场换了名字，
+      //   旧名留在 aliases 里）。不说"下次开局生效"——当前引擎根本不读热词，那是假承诺。
+      refreshHotwords = () => {
+        const ok = VOICE.setHotwords(collect());
+        if (!ok) {
+          const msg = '识别引擎已在运行，语音词表这次不更新；改名对下令立即生效。';
+          try { UI.echo(msg); } catch (_) { }
+          try { UI.voiceNote(msg); } catch (_) { }
+        }
+        return ok;
+      };
     } catch (_) { }
 
     return { press, release, refreshHotwords };
