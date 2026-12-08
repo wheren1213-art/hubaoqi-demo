@@ -432,8 +432,11 @@
       bad.push({code:'DANGLING_FOE',detail:cmd.foeId});
     if(cmd.followId&&R.units.length&&!known(R.units,cmd.followId))
       bad.push({code:'DANGLING_FOLLOW',detail:cmd.followId});
+    // 158：'#N' 是 b 层产出的**序号主语记号**，不是实体 id——它在 c 层按存活名单解析，
+    //   所以这里必须放行，否则「一队去北桥」会先被判成"提到了不存在的部队"而根本到不了解析。
     for(const id of (cmd.unitIds||[]))
-      if(id!=='ALL'&&R.units.length&&!known(R.units,id))bad.push({code:'DANGLING_UNIT',detail:id});
+      if(id!=='ALL'&&!/^#\d+$/.test(String(id))&&R.units.length&&!known(R.units,id))
+        bad.push({code:'DANGLING_UNIT',detail:id});
     return bad;
   }
   // 契约违约的统一回执：说清是哪一类、哪个 id，不静默吞。
@@ -734,8 +737,11 @@
     const newFoe=p&&p.cmd?p.cmd.foeId:null;
     const kind=focus.kind;
     const sim=api.sim;
+    // 158：判"这条任务是不是全军"要按**可受令名单**（不含主将队）——
+    //   任务里本来就没有主将队，拿"全部活着的"去比永远凑不满，
+    //   「换成敌主将队」于是把主语写成七个名字，而不是「全军」。
     const coverAll=(()=>{
-      const live=sim.units.filter(u=>u.hp>0&&!u.isRouted);
+      const live=sim.units.filter(u=>u.hp>0&&!u.isRouted&&u!==sim.commander);
       return live.length&&live.every(u=>focus.units.indexOf(u.id)>=0);
     })();
     const who=coverAll?'全军':focus.units.map(id=>{const u=simUnit(id);return u?u.name:id;}).join('、');
@@ -1538,9 +1544,40 @@
       api.ui.flush();
     }
   }
+  // ── 158：可号令名单——序号主语与追问清单的唯一来源 ───────────────────
+  // 「一队／二队」是 b 层产出的 '#N' 记号（b 层不认运行时名单，只给记号）。
+  // 它按这张名单解析；玩家数着屏幕上「一队」报令、追问时列出的可选部队，
+  // 必须是同一张表——两处各算一遍的话，同一个"一队"会在解析时指弓兵队、
+  // 在追问清单里却指主将队（1643 原来把主将算成 1）。
+  // 主将队不进这张表：语音、打字、点名都调不动它，只能鼠标手动控制。
+  // 溃退的也不进——它们不能受命，列进序号只会让"一队"落到一支不动的兵上。
+  function commandableUnits(){
+    return api.sim.units.filter(u=>u.hp>0&&!u.isRouted&&u!==api.sim.commander);
+  }
+  function unitChoiceOptions(){return commandableUnits().map(u=>({id:u.id,label:u.name}));}
+  function unitChoiceText(){return U.numbered(commandableUnits().map(u=>u.name));}
+  // 追问清单里主将队不在可选名单里（它只能手动控制），但要单独说明一句，
+  // 免得玩家数着屏幕说"一队"却指不到那支看得见的队伍。
+  function commanderOnlyNote(){
+    const c=api.sim&&api.sim.commander;
+    return c&&c.hp>0?'主将队只能手动控制，不参与编号。':'';
+  }
+  const CN_ORD=['零','一','二','三','四','五','六','七','八','九','十'];
+  function cnOrdinal(n){return CN_ORD[n]!=null?CN_ORD[n]:String(n);}
   function cmdResolveUnits(cmd){
     if(cmd.unitIds.includes('ALL'))return api.sim.units.filter(u=>u.hp>0);
-    return cmd.unitIds.map(id=>api.sim.units.find(u=>u.id===id)).filter(Boolean);
+    const pool=commandableUnits();
+    const out=[];
+    for(const id of cmd.unitIds){
+      if(typeof id==='string'&&/^#\d+$/.test(id)){
+        const n=parseInt(id.slice(1),10)-1;
+        if(n>=0&&n<pool.length&&out.indexOf(pool[n])<0)out.push(pool[n]);
+        continue;
+      }
+      const u=api.sim.units.find(x=>x.id===id);
+      if(u&&out.indexOf(u)<0)out.push(u);
+    }
+    return out;
   }
   // ── 画面内的友军（62）────────────────────────────────────────────
   // "画面"就是主视图＝主将视野框（ui.viewTiles 与相机同源，玩家看到什么，规则就是什么）。
@@ -1639,9 +1676,8 @@
         if(!list.length&&scoped){list=unitsInView();fromView=true;}   // 短令：一个主语都没有 → 就是眼前这些
         if(!list.length){
           cmd.__missing='unit';
-          const alive=sim.units.filter(u=>u.hp>0);
-          const q=`请问由哪支部队执行？当前可选：${U.numbered(alive.map(u=>u.name))}（或"全军"）。`;
-          cmdClarify(cmd,q,src,alive.map(u=>({id:u.id,label:u.name})));
+          const q=`请问由哪支部队执行？当前可选：${unitChoiceText()}（或"全军"）。${ commanderOnlyNote() }`;
+          cmdClarify(cmd,q,src,unitChoiceOptions());
           return {status:'CLARIFY',interp:'',feedback:q};
         }
         if(via)cmd.unsupported.push(via==='last'?'未点名部队，沿用上一条命令的部队':'未点名部队，对当前选中的部队生效');
@@ -1669,18 +1705,43 @@
       // 注记只写一条：主语是"画面内全部"时说明这条规矩；主语是选中的那支就不必再提范围
       if(fromView||cmd.subjectAuto)cmd.unsupported.push('未点名部队：只对画面内的部队生效');
     }
-    // 134：语音命令剔掉主将队（上司定的：主将队只手动控制）。
+    // 158：结构化意图（entry.intent.ids）记的是**解析出的主语全集**，含主将队；
+    //   主将队的剔除只作用于执行列表（下面这一段）。
+    //   两件事必须分开：判分器比的是"玩家说的主语"与"系统认的主语"，
+    //   而"主将受不受令"是执行侧的产品规则。混在一起会让「全军去打他们」被记成 7 支，
+    //   与金标的 ALL（8 支）对不上——那是规则变更，不是系统变笨。
+    const subjectResolved=(cmd.action==='REPORT')?[]:list.slice();
+    // 134→158：主将队只能鼠标手动控制，命令一律调不动它——语音、打字、**点名**都不行。
+    //   158 上司更正作废了原来"点名主将队照旧受命"的例外：说了也不可以。
     //   **必须放在这里**，不能放在 `cmdResolveUnits` 那一步：上面几条回退
     //   （分兵取全部、战斗口令取画面内全部、沿用的上一条、选中）会重新把部队填满，
     //   早剔等于白剔——「全军去北桥」正好走的就是"画面内全部"这条回退。
-    if(curIsVoice && sim.commander && list.indexOf(sim.commander)>=0){
-      const had=list.length;
+    if(sim.commander && list.indexOf(sim.commander)>=0){
       list=list.filter(u=>u!==sim.commander);
-      if(!list.length && had){
-        const msg='主将队只能手动控制（点它，或打字下令）。语音命令只带其他部队——' +
-                  '要全军行动就说「其他部队去北桥」这样点名，或者先点住别的部队再说。';
-        emit(src,msg);
-        return {status:'FAILED',interp:'',feedback:msg};
+      // 158：回执要说清实际受令的是谁——主将队没算在内，副将据此在称呼后标一句。
+      list.__excludedCommander=true;
+      if(!list.length){
+        // 剔完一支不剩：不许静默落到主将队。两种说法分开——
+        // 点名了具体部队（含主将队）→ 明说为什么不动；没点名 → 按画面内其他部队，仍空就追问。
+        if(cmd.unitIds.length&&!cmd.subjectAuto){
+          const msg='主将队只能鼠标手动控制（点它，或拖它）。说话和打字都调不动它——' +
+                    '要让别的部队行动，就报它们的名字，比如「弓兵队去北桥」。';
+          emit(src,msg);
+          return {status:'FAILED',interp:'',feedback:msg};
+        }
+        if(cmd.action==='REPORT'){list=[];}
+        else{
+          const view=unitsInView().filter(u=>u!==sim.commander);
+          if(view.length&&scoped){
+            list=view;
+            cmd.unsupported.push('未点名部队：只对画面里的其他部队生效（主将队只能手动控制）');
+          }else{
+            cmd.__missing='unit';
+            const q=`请问由哪支部队执行？当前可选：${unitChoiceText()}（或"全军"）。${ commanderOnlyNote() }`;
+            cmdClarify(cmd,q,src,unitChoiceOptions());
+            return {status:'CLARIFY',interp:'',feedback:q};
+          }
+        }
       }
     }
     if(cmd.action!=='REPORT'){
@@ -1690,7 +1751,17 @@
         emit(src, `${msg}`);
         return {status:'FAILED',interp:'',feedback:msg};
       }
-      lastSubjects=live;   // 这条命令点名/回退到的部队，就是下一次"未点名"的上下文
+      // 158：这里的口径是**实际受令的那批**（已剔除主将队），不是 `subjectResolved`。
+      //   「未点名沿用上一条」与「多段令第二段的主语」都得照着真动手的部队走——
+      //   带上主将队的话，第二段会把一个不受令的单位钉进 assign，执行时凭空少一件。
+      lastSubjects=live;   // 这条命令实际受令的部队，就是下一次"未点名"/第二段的上下文
+    }
+    // 158：序号主语的回执写"一队＝弓兵队"——把 #N 与实际受令部队的对应关系交给副将，
+    //   只标单支（多支写"三支枪兵（不含主将队）"由 grp 称呼链负责）。
+    {
+      const ords=(cmd.unitIds||[]).filter(x=>typeof x==='string'&&/^#\d+$/.test(x));
+      if(ords.length===1&&list.length===1)
+        list.__ordLabel=`${cnOrdinal(parseInt(ords[0].slice(1),10))}队＝${list[0].name}`;
     }
     const names=list.filter(u=>u.hp>0).map(u=>u.name).join('、');
     const lmBase=cmd.locId?U.landmarkById(cmd.locId):null;
@@ -1715,7 +1786,7 @@
     //   目的地取地标的**真坐标**，不是名字——判分要看位移方向，名字没法算。
     //   只在这里记一次：执行器（SIM.order*）一概不参与，否则 d 层要为指标改形状。
     lastIntent={act:cmd.action,
-      ids:list.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id),
+      ids:subjectResolved.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id),
       at:lm?{id:lm.id,x:lm.x,y:lm.y}:null,
       foe:cmd.foeId||null,arrow:!!cmd.arrow,dir:cmd.dir||null};
     // 压制（78）：这条命令要求"伏着别主动打"，就开；没要求，就**一律关**。
@@ -2165,12 +2236,11 @@
         if(!target&&list.length)target=list[0],list=[];   // 只点名了被跟随者：执行者回退选中
         const followers=list.filter(u=>u!==target&&u.hp>0);
         if(!target||!followers.length){
-          const alive=sim.units.filter(u=>u.hp>0);
           cmd.__missing='unit';
           const q=isAnchor
             ? `当前没有可以靠拢的部队（主将以外都在溃退或已阵亡）。`
-            : `护卫/跟随需要"执行部队+被护卫者"。当前可选：${U.numbered(alive.map(u=>u.name))}。说如"骑兵队保护弓兵队"。`;
-          cmdClarify(cmd,q,src,alive.map(u=>({id:u.id,label:u.name})));
+            : `护卫/跟随需要"执行部队+被护卫者"。当前可选：${unitChoiceText()}。说如"骑兵队保护弓兵队"。${ commanderOnlyNote() }`;
+          cmdClarify(cmd,q,src,unitChoiceOptions());
           return {status:'CLARIFY',interp:'',feedback:q};
         }
         const escort=cmd.unsupported.some(x=>x.includes('护卫'))||/护卫|保护/.test(src);
@@ -2186,9 +2256,8 @@
       case 'CALL_ARMS':{
         // "派出援军/弓箭手准备"：对系统说的话，需指明哪支部队执行什么
         cmd.__missing='unit';
-        const alive=sim.units.filter(u=>u.hp>0);
-        const q=`请指明哪支部队、做什么。当前可选：${U.numbered(alive.map(u=>u.name))}（如"弓兵队驻守北桥"）。`;
-        cmdClarify(cmd,q,src,alive.map(u=>({id:u.id,label:u.name})));
+        const q=`请指明哪支部队、做什么。当前可选：${unitChoiceText()}（如"弓兵队驻守北桥"）。${ commanderOnlyNote() }`;
+        cmdClarify(cmd,q,src,unitChoiceOptions());
         return {status:'CLARIFY',interp:'',feedback:q};
       }
       case 'REPORT':{

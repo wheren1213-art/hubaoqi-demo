@@ -118,15 +118,26 @@
     const us = (list || []).filter(Boolean);
     const n = us.length;
     if (!n) return '部队';
-    if (n === 1) return us[0].name || '那支部队';
-    // "全军"只在"活着的部队全在里面"时才说——否则是撒谎
-    let total = n;
-    if (S && S.units) total = S.units.filter(u => u && u.hp > 0 && !u.isRouted).length;
-    if (n >= 4) return (total === n && n >= 4) ? '全军' : `${cnNum(n)}支`;
-    const types = [];
-    for (const u of us) if (types.indexOf(u.type) < 0) types.push(u.type);
-    if (types.length === 1) return `${cnNum(n)}支${types[0]}`;   // 两支枪兵
-    return us.slice(0, 2).map(u => u.name).join('和');
+    // 158：序号主语单支 → "一队＝弓兵队"；这是 c 层给的实际对应关系，原样用。
+    if (n === 1 && list && list.__ordLabel) return list.__ordLabel;
+    let out;
+    if (n === 1) out = us[0].name || '那支部队';
+    else {
+      // "全军"只在"活着的部队全在里面"时才说——否则是撒谎。
+      // 158：主将队被剔掉时不能说"全军"（那支还在场却没受令），改用支数。
+      let total = n;
+      if (S && S.units) total = S.units.filter(u => u && u.hp > 0 && !u.isRouted).length;
+      if (n >= 4) out = (total === n && n >= 4 && !list.__excludedCommander) ? '全军' : `${cnNum(n)}支`;
+      else {
+        const types = [];
+        for (const u of us) if (types.indexOf(u.type) < 0) types.push(u.type);
+        out = types.length === 1 ? `${cnNum(n)}支${types[0]}`   // 两支枪兵
+          : us.slice(0, 2).map(u => u.name).join('和');
+      }
+    }
+    // 158：受令名单剔过主将队时明说，不许把"没带主将"说成"全军"。
+    if (list && list.__excludedCommander) out += '（不含主将队）';
+    return out;
   }
   // type 在 d 层是 '枪兵'/'弓兵'/'骑兵'，但外部可能只给名字——从名字里反推一个
   function typeOf(u) {

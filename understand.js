@@ -335,6 +335,16 @@
       const c=/([乙丙丁])$/.exec(u.name);
       if(c&&t[u.id]&&t[u.id].indexOf(c[1]+'队')<0)t[u.id].push(c[1]+'队');
     }
+    // 158 b：序号主语只产记号 #N，不在 b 层点名。哪支是「一队」要看存活名单
+    //   （跳过主将、跳过溃退），那份名单只在 c 层的运行时；b 层手里是注入表，
+    //   按它的次序点名必然把主将算成 1（158 实测「第一队去北桥」动的是主将队）。
+    //   真名优先：玩家真把某支部队改名「一队」时，cmdFindSpans 的长词优先＋
+    //   插入顺序（REG.units 在 #N 之前）会保留真名那一支，121 改名逻辑不动。
+    const SEQ_CN={一:1,二:2,三:3,四:4,五:5,六:6,七:7,八:8,九:9};
+    for(let n=1;n<=9;n++){
+      const cn=Object.keys(SEQ_CN).find(k=>SEQ_CN[k]===n);
+      t['#'+n]=[cn+'队',`第${cn}队`,`第${n}队`,`第${cn}支`,`第${n}支`,`第${cn}个`,`第${n}个`];
+    }
     if(REG.units.length)t.ALL=UNIT_ALIASES.ALL;
     return t;
   }
@@ -2073,7 +2083,7 @@
   function ellFinal(ph){return ELL_DONE.indexOf(ph)>=0;}
   // 部队展开成文本：覆盖全部队时写"全军"，否则逐个点名（不能写 ALL，那次解析会漏掉"哪支"）
   function ellUnits(ids){
-    const all=REG.units.map(u=>u.id);
+    const all=REG.units.filter(u=>u.role!=='commander').map(u=>u.id);
     if(ids&&ids.length&&all.length&&all.every(id=>ids.indexOf(id)>=0))return '全军';
     return (ids||[]).map(unitName).join('、');
   }
@@ -2121,6 +2131,18 @@
   }
   function unitsOfArm(type){
     return REG.units.filter(u=>u.type===type).map(u=>u.name);
+  }
+  // 158 b：派令时把兵种词展开成该兵种全部部队的 id（不是"归那一支"）。
+  //   只认 TYPE_WORDS 里整词相等的兵种叫法；「枪兵队乙」这类真名含"枪兵"但不展开。
+  //   141 的特例保留：真有部队的名字/旧名正好等于这个词时仍归那一支——
+  //   起名屏不许重名走的是 typeWordsOf，那里一行都不动；这里只改派令的展开。
+  function armIdsOfWord(w){
+    const type=Object.keys(TYPE_WORDS).find(t=>TYPE_WORDS[t].indexOf(w)>=0);
+    if(!type)return null;
+    const exact=REG.units.find(u=>u.name===w||(u.aliases||[]).indexOf(w)>=0);
+    if(exact)return [exact.id];
+    const ids=REG.units.filter(u=>u.type===type).map(u=>u.id);
+    return ids.length?ids:null;
   }
   // 两种句式：① 统称前缀 + 兵种（所有枪兵／各个枪兵队／全体弓兵）
   //           ② 兵种 + 都/全（骑兵都／弓兵全）
@@ -2846,7 +2868,9 @@
     // 「全军」把点到的部队都包含了（83）：主将现在也是可点名的实体，
     //   「所有部队向主将靠拢」会同时圈出 ALL 和主将那一支——留着就是同一批兵写两遍。
     //   这不是特判主将，规则是**一个集合和它的子集同时出现时取集合**。
-    const rawUnitIds=[...new Set(friendSpans.map(s=>s.id))];
+    // 158 b：兵种词在派令时展开成同兵种全部部队。展开只发生在这一步——
+    //   词表、起名屏、domainEvidence 都不动（141 的真名特例由 armIdsOfWord 判）。
+    const rawUnitIds=[...new Set(friendSpans.flatMap(s=>armIdsOfWord(s.w)||[s.id]))];
     const unitIds=rawUnitIds.includes('ALL')?['ALL']:rawUnitIds;
     const foeIds=[...new Set(foeSpans.map(s=>s.id))];
     const lmC=landmarkCandidates(text);
@@ -2989,7 +3013,10 @@
       //   不该再被当成"谁护谁"的护卫令去追问。**只认整句式**（FOLLOW_SELF_RE），
       //   句中还有别的东西（"跟上时代"）就不动，交回原路径。
       else if(FOLLOW_SELF_RE.test(text))cmd.followAnchor='COMMANDER';
-      if(before.length){const b=[...new Set(before.map(sp=>sp.id))];cmd.unitIds=b.includes('ALL')?['ALL']:b;}
+      // 158 b：这里也要走兵种词展开，否则「枪兵队靠拢主将」的执行者仍是词表里那一支
+      //   （"枪兵队"在 id 表里挂在主将队身上，于是执行者被解析成主将队本身，
+      //   再被 c 层按"主将队不受令"回绝——护卫令整条作废）。
+      if(before.length){const b=[...new Set(before.flatMap(sp=>armIdsOfWord(sp.w)||[sp.id]))];cmd.unitIds=b.includes('ALL')?['ALL']:b;}
       // 注意不能无条件回退 unitIds：after 里的被跟随者也在 unitIds 中，
       //   无脑回退会让"跟着枪兵队"变成"枪兵队跟着自己"。
       else if(anchorHit&&unitIds.length)cmd.unitIds=unitIds.includes('ALL')?['ALL']:unitIds;
