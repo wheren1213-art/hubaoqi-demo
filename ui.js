@@ -545,7 +545,9 @@
   // 将领（含主将）占模板的第 4 号位，比兵大一圈、带金/银边——**部队没全灭它就一直在**。
   // 67：编制/队形整块归 troop.js（e1），本文件只读它，不再碰任何 `u.men / u.head`。
   function drawCluster(u, ax, ay, d) {
-    const B = TROOP.BODY, men = TROOP.troopMen(u, ax, ay, d);
+    // 158 D3：兵身随挤压同比缩（d 线提供的 bodyOf，8 → 6.8px）。d 线未合入时回退常量，
+    //   两条线谁先合都不影响运行；兵心距由 troop.js 的模板管，这里只管画多大。
+    const B = TROOP.bodyOf ? TROOP.bodyOf(u) : TROOP.BODY, men = TROOP.troopMen(u, ax, ay, d);
     // 不画底衬：试过一层半透明暗底，结果整个簇立刻又变成一个"棋子方块"，
     //   多单位的意义就没了。现在只靠兵自己的深描边把队形和地面分开。
     // 105：兵从正方形改成**竖条 + 头**。铺开之后每个兵 8px、间距 11.8px，
@@ -1897,8 +1899,12 @@
       const ck=(sys.x!=null?sys.x:Math.round((sys.x1+sys.x2)/2))+','+
                (sys.y!=null?sys.y:Math.round((sys.y1+sys.y2)/2));
       const known=(fog.clear&&fog.clear.has(ck))||fog.bright.has(ck);
+      // 158：营地只铺 35%（与全图同一档）。原来是实心块，蓝营 #8fc0e4 与己方部队的
+      //   #478ac2 同一色系 → 站在营里的部队点整片糊掉（上司原话「小地图上看不见己方部队」）。
+      mctx.globalAlpha=.35;
       mctx.fillStyle=!known?'#e8d99a':sys.holder==='blue'?'#8fc0e4':sys.holder==='red'?'#d99a8c':'#e8d99a';
       mctx.fillRect(sys.x1*cw,sys.y1*ch,(sys.x2-sys.x1+1)*cw,(sys.y2-sys.y1+1)*ch);
+      mctx.globalAlpha=1;
     }
     for(const b of S.bases){
       mctx.fillStyle=b.owner==='blue'?'#7fb2dc':'#d68d7c';
@@ -1923,12 +1929,17 @@
         mctx.fillRect(st.x*cw-2,st.y*ch-2,4,4);mctx.globalAlpha=1;continue;}
       // 友军也走 reported()：小地图是"我知道的战场"，不是上帝视角。
       //   156：画面里看得见的那几支与主地图同口径（实时），画面外的才是信使带回的旧点。
+      //   158：① 点 4→5px 并描 1px 深边——营地里靠描边分离，不靠换色（换色会撞敌军红）；
+      //        ② 画面外不再降到 55%：降透明只留给画面外的敌军，己方部队整场照常可辨。
+      //   一格 1.07 像素，整像素落笔才是一块方点，落在半像素上会糊成 7px 的一团。
       const v=lagView(u)||u;
-      mctx.globalAlpha=v.stale>0?.55:1;
+      const bx=Math.round(v.x*cw)-2, by=Math.round(v.y*ch)-2;
       mctx.fillStyle=u.color;
-      mctx.fillRect(v.x*cw-2,v.y*ch-2,4,4);
-      if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(v.x*cw-3,v.y*ch-3,7,7);}
-      mctx.globalAlpha=1;
+      mctx.fillRect(bx,by,5,5);
+      mctx.strokeStyle='rgba(12,16,14,.9)';mctx.lineWidth=1;
+      mctx.strokeRect(bx-.5,by-.5,6,6);          // 紧贴外沿的 1px 深框（落在格线上，不糊）
+      if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(bx-1.5,by-1.5,8,8);}
+      mctx.lineWidth=1;
     }
     const r=camRect();
     mctx.strokeStyle='#f0dc83';mctx.lineWidth=1.5;

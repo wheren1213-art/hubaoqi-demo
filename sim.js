@@ -601,7 +601,11 @@
     BACK_SIGHT: .4,    // 背后视野系数（4.8 格——这是绕后能成立的几何根，**不许随戒备变**）
     MEET_RANGE: 8,     // 定档线：第一次看见时的距离。>8 已发现，≤8 按戒备分
     MAX_HIT: .4,       // 单次伤害上限（占目标最大生命比例），防止叠乘一击秒杀
-    INVESTIGATE: 1     // 有预期时前往最后目击点查证（只给 AI 用，不进玩家状态）
+    INVESTIGATE: 1,    // 有预期时前往最后目击点查证（只给 AI 用，不进玩家状态）
+    // 158 D1：交战锁。最近一次交火结算在这么久之内 → 戒备不再被自动规则翻动。
+    //   2 秒 ≈ 两轮齐射间隔（弓兵 attackTimer 量级），够把"正在打的这段时间"整个包住，
+    //   又短到不会把"打完了想列阵"卡住。
+    ENGAGE_LOCK: 2
   };
   // 旧 `GUARD` 常量块整块删除（2026-11-23）。删掉的是：
   //   SHOW/DECAY/RISE（0~1 渐变与"有预期"门槛）、WARN/VIS_HOLD/SOUND/SOUND_RADIUS
@@ -3318,10 +3322,13 @@
             e.path=p||[];
           }
           // 查证＝戒备：小心推进。速度 ×0.8、烧精力，所以敌人也会累，可以被他拖疲
-          if(e.path.length){e.stance='FORMED';e.state='查证';return;}
+          //   158 D1：这里**不再直写 stance**——戒备由 updateStanceAuto 按接敌档判
+          //   （已发现 → 自动开）。AI 直写与自动规则每步互相覆盖，就是那片 28 次/8 秒
+          //   的阵型闪烁的来源；一份状态只能有一个写者。
+          if(e.path.length){e.state='查证';return;}
         }
-        // 到了最后目击点却没人：放开戒备，等情报随戒备消退而作废
-        e.path=[];e.stance='LOOSE';e.state='警戒';
+        // 到了最后目击点却没人：放掉路径，等情报随 HOLD 过期而作废（那时 updateAwareness 关戒备）
+        e.path=[];e.state='警戒';
         return;
       }
       patrolStep(e);
@@ -3332,7 +3339,9 @@
     if(e.type==='骑兵'){const arcs=visible.filter(u=>u.type==='弓兵');if(arcs.length)pool=arcs;}
     const target=pool.slice().sort((a,b)=>distance(e,a)-distance(e,b))[0];
     e.targetId=target.id;
-    e.stance='FORMED';             // 已经咬上了，当然处于戒备
+    // 158 D1：这里原来写 `e.stance='FORMED'`（"已经咬上了，当然处于戒备"）。
+    //   删掉——它每 0.55 秒把自动规则刚压下去的 LOOSE 又翻上来，未预期接敌的部队
+    //   于是整场在"列阵／散开"之间以肉眼可辨的频率来回翻（实测 8 秒 28 次，位置一格没动）。
     if(distance(e,target)<=e.range+RANGE_EPS+REACH2){e.path=[];e.state='交战';return;}
     // 弓兵被近战贴脸则后撤拉开距离
     if(e.type==='弓兵'){
@@ -3349,7 +3358,9 @@
   // 玩家会以为 AI 退化了；有了它才有"撞上巡逻队"和"绕过巡逻队"。
   function patrolStep(e){
     const route=e.patrol;
-    e.stance='LOOSE';               // 巡逻不开阵：在找人，但没绷紧（所以玩家从侧面摸过来还有机会）
+    // 158 D1：原来这里每 0.55 秒写一次 `e.stance='LOOSE'`（巡逻不开阵）。
+    //   "巡逻不开阵"现在由 updateStanceAuto 兑现：巡逻兵没接敌时 meet 是 null 或已过期，
+    //   而脱敌那一档本来就在 updateAwareness 里关戒备。少一个写者，就少一处互相覆盖。
     if(!route||!route.length){e.path=[];e.state='驻守';return;}
     // **归队优先**（54）：人在巡防区外就先回区，再谈巡逻。
     //   为什么要有：扩图后从西岸撤回东岸要走 20 多格，中途阶段已经从 PRESS 落回 PATROL，
@@ -3476,7 +3487,8 @@
   function orderHoldFire(e){ if(e.targetId){e.targetId=null;} }
   function engage(e,target){
     e.targetId=target.id;
-    e.stance='FORMED';             // 已经咬上了，当然处于戒备
+    // 158 D1：不再直写 stance（原为 "已经咬上了，当然处于戒备"）。c′ 与 AI 都只发"做什么"，
+    //   戒备归 updateStanceAuto：已发现 → 自动开；未预期 → 锁死关（这才是埋伏的惩罚）。
     if(distance(e,target)<=e.range+RANGE_EPS+REACH2){e.path=[];e.state='交战';return;}
     if(!e.path.length){const p=findAttackPath(e,target);e.path=p||[];}
     e.state=e.path.length?'接近':'交战';
@@ -3496,9 +3508,9 @@
              ||findPath(e,sxOf(e),syOf(e),goal.x,goal.y);
         e.path=p||[];
       }
-      if(e.path.length){e.stance='FORMED';e.state='查证';return;}
+      if(e.path.length){e.state='查证';return;}
     }
-    e.path=[];e.stance='LOOSE';e.state='警戒';
+    e.path=[];e.state='警戒';
   }
   // 情报里的坐标可能在河对岸或林子里，换算成"能站的那一格"
   //   52 修：夹的范围从"恒为巡防区"改成"人在区内才夹回区内"。
@@ -3677,8 +3689,27 @@
     u.formationWhy=formed?null:(u.isRouted?'溃退':'未列阵');
     u.guard=formed?1:0;      // 派生量，与 109 的 `formation` 同一套规矩：只在这里写
   }
+  // 158 D1：交战锁。判据用 `lastFightAt`（与伤害结算同源），**不许拿 `targetId` 代判**——
+  //   orderAttack 在下令那一刻就赋 targetId，人还在 30 格外就开始"交战"，那是 98 在
+  //   updateRush、124 在 staminaPhase 都踩过的同一个坑。`lastFightAt` 初值是 −1 不是 null，
+  //   所以多一道 `>=0`：不加的话开局第一秒 simTime−(−1)<2，全场都被判"在交战"。
+  function engagedNow(u){
+    const t=u.lastFightAt;
+    return t!=null&&t>=0&&simTime-t<AWARE.ENGAGE_LOCK;
+  }
   function updateStanceAuto(u){
     if(!u||u.hp<=0)return false;
+    const before=u.formation;
+    // 溃退优先于一切（109）：它必须立刻打回未列阵，锁不能把它拦下来。
+    if(!u.isRouted&&engagedNow(u)){
+      // 158 D1：**交战期间整段早退**——不改 stance，只把派生量同步一遍。
+      //   要治的病：c′ 与 enemyThink 每步写 FORMED，自动规则每步按 meet 压回去，
+      //   同一支敌军 8 秒内翻 28 次阵型、位置一格没动（探针 _probe158_clump_flicker B 段）。
+      //   边界（别"顺手"改宽）：这只锁**自动规则与 AI**；玩家手动 stanceUnitsOn/Off
+      //   仍然随时有效——那是玩家的命令，不是 AI 的偏好。
+      syncFormation(u);
+      return before!==u.formation;
+    }
     let changed=false;
     if(u.isRouted){
       if(u.stance!=='LOOSE'){u.stance='LOOSE';changed=true;}
@@ -3689,7 +3720,6 @@
     } else if(u.meet==='未预期'){
       if(u.stance!=='LOOSE'){u.stance='LOOSE';changed=true;}
     }
-    const before=u.formation;
     syncFormation(u);
     return changed||before!==u.formation;
   }

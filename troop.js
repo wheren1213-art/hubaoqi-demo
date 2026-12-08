@@ -81,8 +81,21 @@
     SQ_R: 1.5,       // 触发距离（格）：与最近敌军锚点距离 ≤ 它就算"贴上了"
     SQ_RATE: 3.5,    // 压扁量的缓动速率（1/秒）。比 SEP_RATE 慢一半：
                      //   判据要求每帧尺度变化 ≤3px，59→34px 是 25px，首帧变化率不能超过 12%
-    SQ_DEPTH: .5     // 压到多深：沿敌轴缩到 (1−它)＝50%，包围盒 59→34px，
-                     //   锚点相距 1 格时重叠从 53% 降到约 10%（判据 ≤15%）
+    // 158 D2：整簇往**远离对方**那一侧让开的最大格数（见 update 的 sqPush）。
+    //   157 原来拿它当"压扁深度"压兵位间距；158 D3 明令兵心距不许跟着缩，
+    //   所以这条改成"让身位"——作业单 D2 要求连续参数就复用 SQ_R/SQ_RATE/SQ_DEPTH，
+    //   不新增常量，故让位幅度直接用它。
+    SQ_DEPTH: .8,
+    // ── 158 D2／D3：挤压的对象与代价（同样只改画）────────────────────────
+    // D2：157 只认**敌军**，友军之间完全不处理——两支部队能站到 1 格（28px），
+    //   而一簇画出来 69–81px 宽，包围盒重叠 68%（`_probe158_clump_flicker` A 段实测）。
+    //   现在目标扩成"最近的其他部队（敌我都算）"，轴向朝**远离对方**那一侧压。
+    // D3：157 的压扁把**兵心距**一起压下去（10.5 → 5–6px），兵身还是 8px ⇒ 方块叠成一片。
+    //   158 的根：兵心距**不再跟着缩**（menAt 删掉那条 cut），只把**兵身同比缩小**；
+    //   兵心距恢复模板值（COLUMN 9.52 / LINE 8.12 / BLOCK 10.48 px），全都 ≥ 兵身 ⇒ 不叠。
+    //   ⚠️ 兵身是 ui.js 画的（`drawCluster` 用 `TROOP.BODY` 常量），这里只提供 `bodyOf(u)`；
+    //   ui 不读它之前，缩身只体现在包围盒（血条/选中框跟着缩），兵点仍是 8px——跨线交接。
+    SQ_BODY: .85     // 挤压时兵身缩到最小的比例：8 × 0.85 = 6.8px（见 bodyOf）
   };
 
   // 98（Q29 / overlap_test）：方阵 16 兵位必须**同时**满足「第 CORE 号在锚点 (0,0)」
@@ -135,12 +148,18 @@
   //   坐标全部写死常量，**不用三角函数**：8 方向旋转是查表（见 head8），保住复现。
   const FORM_SLOTS = {
     BLOCK: { name: '方阵', cells: BLOCK_CELLS },       // 结阵待命：4×4 铺开约 1.8 格（105 起跨格）
-    LINE: { name: '线阵', cells: [                     // 迎敌：正面摊开约 2.7 格（比方阵宽五成）
-      [-1.35, -.16], [-.96, -.16], [-.58, -.16], [-.19, -.16],
-      [.19, -.16], [.58, -.16], [.96, -.16], [1.35, -.16],
+    LINE: { name: '线阵', cells: [                     // 迎敌：正面摊开约 2.9 格（比方阵宽五成）
+      // 158 D3：横向 0.39 → 0.42（11.8px）、两排纵向 ±0.16 → ±0.20。
+      //   原来将位到最近那个兵只有 sqrt(.19²+.16²)=0.249 格 = 6.96px，兵身 8px ⇒
+      //   恒叠 3 对（`_probe158_clump_flicker` C 段实测）。这两处一起改才够：
+      //   只改排距不改横向，将位到邻兵仍是 sqrt(.19²+.2²)=7.73px，还差一口气。
+      //   ⚠️ 副作用：整簇包围盒从 3.03 格变成 3.27 格，`troop_test` 那条"任何阵型
+      //   不超过 3.2 格"的上界跟着放到 3.3（同轮改，理由写在提交信息里）。
+      [-1.47, -.20], [-1.05, -.20], [-.63, -.20], [-.21, -.20],
+      [.21, -.20], [.63, -.20], [1.05, -.20], [1.47, -.20],
       [0, 0],
-      [-1.35, .16], [-.96, .16], [-.58, .16], [-.19, .16],
-      [.58, .16], [.96, .16], [1.35, .16]
+      [-1.47, .20], [-1.05, .20], [-.63, .20], [-.21, .20],
+      [.63, .20], [1.05, .20], [1.47, .20]
     ] },
     COLUMN: { name: '纵阵', cells: [                   // 行军：两列纵队，占道窄、队尾长
       // ── 110：退回 105 的严格两列 ─────────────────────────────────────
@@ -156,19 +175,22 @@
       //      （斜 45° 时旋转会把 dx 推到 ±1，那是 105 起所有阵型共有的老账，不是这里引入的。）
       //   ② 任意两兵中心距 ≥ 兵身 0.286 格 —— **105 的原表在这一条上是错的**：
       //      它把将位 (0,0) 夹在 (±0.18, ±0.15) 之间，间距只有 0.234 格（6.55px），
-      //      108 换水滴时才顺手盖掉。退回两列不能连这个一起退回来，所以整张表按 0.30 重排：
-      //      两列 x=±0.18、每排 y 隔 0.30，将单独占 y=0，相邻两排退到 ±0.30（到将 0.350 格）。
+      //      108 换水滴时才顺手盖掉。退回两列不能连这个一起退回来，所以整张表按间距重排：
+      //      两列 x=±0.18、每排 y 隔 0.34，将单独占 y=0，相邻两排退到 ±0.34（到将 0.384 格）。
+      //      158 D3：排距 0.30 → 0.34。0.30 格只有 8.4px、兵身 8px，行军微摆 ±1.5px
+      //      一叠就成一条（`_probe158_clump_flicker` C 段实测 8.40px）。0.34 = 9.52px。
+      //      上限不能越过 1.5 格：越了 footprint 就从"±1 格竖条"跳成 ±2 格（见 ①）。
       //   ③ 数组顺序＝**填充顺序**，减员取前 n 个 ⇒ 队尾写在前、前尖写在后。
       // 形状：两列 + 前尖一个尖兵（16 位 = 8 + 将 + 6 + 1）。
-      [-.18, -1.20], [.18, -1.20],
-      [-.18, -.90], [.18, -.90],
-      [-.18, -.60], [.18, -.60],
-      [-.18, -.30], [.18, -.30],
+      [-.18, -1.36], [.18, -1.36],
+      [-.18, -1.02], [.18, -1.02],
+      [-.18, -.68], [.18, -.68],
+      [-.18, -.34], [.18, -.34],
       [   0,    0],                                     // ← CORE：将恒在锚点格
-      [.18,  .30], [-.18,  .30],
-      [.18,  .60], [-.18,  .60],
-      [.18,  .90], [-.18,  .90],
-      [   0, 1.20]                                      // 前尖（前导兵，不是将）
+      [.18,  .34], [-.18,  .34],
+      [.18,  .68], [-.18,  .68],
+      [.18, 1.02], [-.18, 1.02],
+      [   0, 1.36]                                      // 前尖（前导兵，不是将）
     ] },
     WEDGE: { name: '楔形', cells: [                    // 骑兵冲击：尖端朝前，越往后越宽
       [0, -.95],
@@ -350,8 +372,9 @@
       jit: null,       // 每兵的微摆参数 {f, p}（懒算，见 jitterOf）
       scat: null,      // 关掉戒备时的兵位（110，懒算，见 scatterSlots／buildScatter）
       // ── 157：接敌压扁（纯画面量，d 层一个都不读）────────────────────
-      sq: 0,           // 压扁量 0..1，缓动逼近"贴没贴上敌军"
-      sqAxis: { x: 0, y: 0 }   // 朝敌方向的单位向量（世界坐标）；没贴上时保留上一次的方向，避免回摆
+      sq: 0,           // 压扁量 0..1，缓动逼近"贴没贴上别的部队"（158 起敌我都算）
+      sqAxis: { x: 0, y: 0 },  // **远离对方**方向的单位向量（世界坐标）；不贴时保留上一次，避免回摆
+      sqPush: 0        // 让开的距离（世界像素）；由 update() 按距离写，见 menAt
     };
   }
   function stateOf(u) {
@@ -359,6 +382,17 @@
     let st = states.get(u);
     if (!st) { st = blankState(); states.set(u, st); }
     return st;
+  }
+  // ── 158 D3：此刻这一簇的兵身边长（世界像素）───────────────────────────
+  //   挤压时兵身同比缩到 `SQ_BODY`（8 → 6.8px）：光把兵心距压到 5–6px、兵身还留 8px，
+  //   画面上就是一排连成片的方块。缩兵身是"挤紧的一排人"，不缩是"糊掉的一条"。
+  //   纯函数（只看 sq），不另存状态——sq 缓动回来它自己跟着回。
+  //   ⚠️ ui 画兵用的是 `TROOP.BODY`（常量）；要让它真的变细，那一行得改成读 `bodyOf(u)`
+  //   （见日报的交接条目）。改之前这条只体现在包围盒——血条/选中框会跟着收，兵不变。
+  function bodyOf(u) {
+    const st = stateOf(u);
+    const sq = st.sq > 0 ? (st.sq > 1 ? 1 : st.sq) : 0;
+    return PARAMS.BODY * (1 - (1 - PARAMS.SQ_BODY) * sq);
   }
 
   // ── 108：逐兵的"个体差异"（都由 (单位 id, 兵位号) 决定，同一局同一支永远是同一组值）──
@@ -409,23 +443,30 @@
   // 队形由"这支部队此刻在干什么"推出来，**不另存一份状态**（存了就要有人负责同步，迟早不一致）。  //   110 起只有三档：溃退／关掉戒备 → 没有坐标表（随机撒，见 scatterSlots）；
   //   开戒备 + 战斗或停下 → BLOCK；开戒备 + 走且无敌情 → COLUMN。
   const isEngaged = u => !!u.targetId || u.meet === '已发现' || u.meet === '有预期';
-  // ── 157：最近的一支敌军（只给压扁用，不参与任何判定）────────────────────
-  //   读**连续坐标**（cx/cy）：判定格每半格翻一次，拿它算方向会让压扁轴一跳一跳。
+  // ── 157／158：最近的一支**别的**部队（只给挤压缩用，不参与任何判定）────────
+  //   读**连续坐标**（cx/cy）：判定格每半格翻一次，拿它算方向会让挤压轴一跳一跳。
   //   触发看真实距离而不是 `u.contact`：contact 是 20Hz 的接触状态，
-  //   而这里要回答的是"画面上这一簇和那一簇贴上了没有"，距离更直接、也不依赖谁先跑。
-  //   没有敌军池（测试手造的假单位、没加载 sim）→ 返回 null，不压。
-  function nearestFoe(u) {
+  //   而这里要回答的是"画面上这两簇贴上了没有"，距离更直接、也不依赖谁先跑。
+  //   158 D2：池子从"敌方"扩成"敌我双方的存活单位"——友军之间站到 1 格时
+  //   同样是一坨（占位规则允许友军共格，锚点最近就是 1 格），只压敌军等于只管一半。
+  //   没有单位池（测试手造的假单位、没加载 sim）→ 返回 null，不压。
+  function nearestOther(u) {
+    // 没有阵营 = 测试手造的假单位：不压。它不在任何池子里，拿它去跟真实部队比距离
+    //   会把"整簇在原点"的几何断言搅乱（troop_test 的 fakeUnit 就是这么用的）。
     if (typeof SIM === 'undefined' || !u || !u.team) return null;
-    const pool = u.team === 'blue' ? SIM.enemies : SIM.units;
-    if (!pool) return null;
     const ux = u.cx == null ? u.x : u.cx, uy = u.cy == null ? u.y : u.cy;
+    if (!Number.isFinite(ux) || !Number.isFinite(uy)) return null;
     let best = null, bd = Infinity;
-    for (const o of pool) {
-      if (!o || o.hp <= 0 || o === u) continue;
-      const ox = o.cx == null ? o.x : o.cx, oy = o.cy == null ? o.y : o.cy;
-      const dx = ox - ux, dy = oy - uy;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bd) { bd = d2; best = { dx, dy, d: Math.sqrt(d2) }; }
+    for (const pool of [SIM.units, SIM.enemies]) {
+      if (!pool) continue;
+      for (const o of pool) {
+        if (!o || o === u || !(o.hp > 0)) continue;
+        const ox = o.cx == null ? o.x : o.cx, oy = o.cy == null ? o.y : o.cy;
+        if (!Number.isFinite(ox) || !Number.isFinite(oy)) continue;
+        const dx = ox - ux, dy = oy - uy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bd) { bd = d2; best = { dx, dy, d: Math.sqrt(d2) }; }
+      }
     }
     return best;
   }
@@ -503,21 +544,28 @@
       if (key !== st.formKey) { st.formKey = key; dirty = true; }
       const cells = cellsOf(u, key);
 
-      // ── 157：接敌压扁的目标值 ───────────────────────────────────
-      //   与最近敌军 ≤SQ_R 格 → 压到 SQ_DEPTH；离开就缓回来。
+      // ── 157/158：让位的目标值 ───────────────────────────────────
+      //   与最近的其他部队（敌我都算）≤SQ_R 格 → 让满 SQ_DEPTH 格；拉开就缓回来。
+      //   轴向＝**远离对方的那一侧**（158 D2）：两支部队各自向外让，不会因为谁先
+      //   算完而朝同一侧倒（友军互压时这区别是真的：两边都在 update）。
       //   缓动与同格分离同一套（指数逼近），只是速率慢一半：判据要求每帧尺度变化 ≤3px。
-      //   轴向也缓动：敌人绕后时整簇要转过去，硬切就是"呼"地翻个面。
-      const foe = nearestFoe(u);
-      const wantSq = (foe && foe.d <= PARAMS.SQ_R) ? 1 : 0;
+      const near = nearestOther(u);
+      const wantSq = (near && near.d <= PARAMS.SQ_R) ? 1 : 0;
       const kq = 1 - Math.exp(-dt * PARAMS.SQ_RATE);
-      if (wantSq && foe.d > 1e-6) {
-        st.sqAxis.x += (foe.dx / foe.d - st.sqAxis.x) * kq;
-        st.sqAxis.y += (foe.dy / foe.d - st.sqAxis.y) * kq;
+      if (wantSq && near.d > 1e-6) {
+        st.sqAxis.x += (-near.dx / near.d - st.sqAxis.x) * kq;
+        st.sqAxis.y += (-near.dy / near.d - st.sqAxis.y) * kq;
         const al = Math.hypot(st.sqAxis.x, st.sqAxis.y) || 1;
         st.sqAxis.x /= al; st.sqAxis.y /= al;
       }
       st.sq += (wantSq - st.sq) * kq;
       if (Math.abs(wantSq - st.sq) > .01) dirty = true;
+      // 让开的距离（世界像素，只在 `sq` 淡入之后才生效）：贴到 1 格就该让满 SQ_DEPTH 格，
+      //   到 SQ_R 归零。写成 d 的连续函数而不是缓动，是因为 d 本来就是一格一格连续变的，
+      //   再套一层缓动只是把"两簇分开"这件事推迟半秒。
+      st.sqPush = wantSq
+        ? PARAMS.SQ_DEPTH * T * Math.min(1, 3 * (PARAMS.SQ_R - near.d) / PARAMS.SQ_R)
+        : 0;
 
       // ── 108：队形拉伸要的"实际速度"由 d 层给（`u.spd`，格/秒，含地形/姿态/转身折扣）──
       //   这里**不自己差分**：`u.cx` 只在 20Hz 步里更新，60fps 下差分是"三帧 0、一帧一大跳"，
@@ -625,17 +673,19 @@
       }
       // right = (-hy, hx) 与 forward = (hx, hy) 垂直（y 向下，北是 -y）
       let ox = (-hy) * lx + hx * ly, oy = hx * lx + hy * ly;
-      // ── 157：接敌压扁 ────────────────────────────────────────────
-      //   只压"朝敌方向"上的分量：d' = d − e·(d·e)·SQ_DEPTH·sq。
-      //   垂直方向不动——兵还是"一片人"，只是两队相接的那一面收了进去，
-      //   留出一条能看出"这是两支"的缝。
-      //   ⚠️ 只乘在这里（绘制），**不写回 st.men**：那是往模板逼近的过渡量，
-      //   把压扁混进去，换阵时会被当成"没站好"反复修正；footprint 更不受影响（它读模板）。
+      // ── 157／158 D2：整簇往远离对方那一侧让开 ──────────────────────
+      //   轴向由 update() 定（158：最近的其他部队，敌我都算，朝远离那一侧）。
+      //   ⚠️ 158 D3：**不再压兵位间距**（157 那条 cut 已删）——压兵心距会把
+      //   10.5px 挤到 5–6px，兵身还是 8px 就叠成一片。间距交给模板排距管，
+      //   这里只做整体平移：两簇各让一步，画面上留出一条能看出"这是两支"的缝。
+      //   ⚠️ 只加在这里（绘制），**不写回 st.men**：那是往模板逼近的过渡量，
+      //   把平移混进去，换阵时会被当成"没站好"反复修正；footprint 更不受影响（它读模板）。
       const sq = st.sq || 0;
       if (sq > 0) {
         const e = st.sqAxis || { x: 0, y: 0 };
-        const cut = (ox * e.x + oy * e.y) * PARAMS.SQ_DEPTH * sq;
-        ox -= e.x * cut; oy -= e.y * cut;
+        // 让开的距离（世界像素）：乘 sq 一起淡入淡出，不另开缓动。
+        const push = (st.sqPush || 0) * sq;
+        ox += e.x * push; oy += e.y * push;
       }
       const wx = ax + ox, wy = ay + oy;
       // 98（Q35）：**逐单位裁剪** —— 落在不可站格（水里）的兵不画。
@@ -660,7 +710,9 @@
   //   否则阵型一摊开，条子还在 28px 方块上方，和兵对不上。
   function troopBounds(u, ax, ay, view) {
     const a = anchorOf(u, ax, ay);
-    const B = PARAMS.BODY / 2 + .6;
+    // 158 D3：包围盒跟着**当下的**兵身走（挤压时 6.8px），否则兵缩了、框没缩，
+    //   血条会离兵一整圈空白。
+    const B = bodyOf(u) / 2 + .6;
     const men = menAt(u, a.x, a.y, view);
     if (!men.length) return { x0: a.x - B, y0: a.y - B, x1: a.x + B, y1: a.y + B };
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -807,8 +859,9 @@
     RATE_JIT: PARAMS.RATE_JIT, PUSH: PARAMS.PUSH, REST: PARAMS.REST, STRETCH: PARAMS.STRETCH,
     SQUEEZE: PARAMS.SQUEEZE, V_NORM: PARAMS.V_NORM, SPD_TAU: PARAMS.SPD_TAU,
     SEP_R: PARAMS.SEP_R, SEP_MIN: PARAMS.SEP_MIN, SEP_RATE: PARAMS.SEP_RATE,
-    // 157：接敌压扁的三个数（测试按名字盯它；只影响绘制，d 层一个都不读）
-    SQ_R: PARAMS.SQ_R, SQ_RATE: PARAMS.SQ_RATE, SQ_DEPTH: PARAMS.SQ_DEPTH,
+    // 157／158：挤压的三个数 + 兵身缩比（测试按名字盯它；只影响绘制，d 层一个都不读）
+    SQ_R: PARAMS.SQ_R, SQ_RATE: PARAMS.SQ_RATE, SQ_DEPTH: PARAMS.SQ_DEPTH, SQ_BODY: PARAMS.SQ_BODY,
+    bodyOf,
     FORMS: FORM_SLOTS,
     // 运行时
     update, troopMen, troopBounds, troopFill, formationLabel, pickFormation,
