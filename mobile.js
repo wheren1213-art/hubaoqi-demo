@@ -212,7 +212,9 @@
   function allLive(){ return SIM.units.filter(u => u.hp > 0 && !u.isRouted); }
   if (btnFollow) btnFollow.addEventListener('click', ev => {
     ev.preventDefault();
-    if (SIM.followToggle) SIM.followToggle(!(SIM.followState && SIM.followState().on));
+    // 161：与桌面同一个入口——按下是"跟我走"，不是把开关取反（理由见 sim.followPress）
+    if (SIM.followPress) SIM.followPress();
+    else if (SIM.followToggle) SIM.followToggle(!(SIM.followState && SIM.followState().on));
     paintSkills();
   });
   if (btnPosture) btnPosture.addEventListener('click', ev => {

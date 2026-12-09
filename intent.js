@@ -1032,6 +1032,9 @@
       items=segs.map(t=>({text:t}));
     }
     const cmds=[];let inherit=null;
+    // 161（③）：记下"每一段是不是自己点了名"——它决定这张计划是**并行的几道令**
+    //   还是"先做 A 再做 B"。见文件末尾 return 处的 `parallel`。
+    const ownSubject=[];
     for(let i=0;i<items.length;i++){
       // 115：带 chain 标志——组合句的成句性由下面的 inherit 补，b 层不单独判
       const parsed=U.parse(items[i].text,{chain:true});
@@ -1062,6 +1065,7 @@
       }
       const c=parsed.cmd;
       if(items[i].when)c.when=items[i].when;
+      ownSubject.push(!!(c.unitIds&&c.unitIds.length));   // 必须在继承之前读
       if(!c.unitIds.length&&inherit&&inherit.unitIds.length)c.unitIds=inherit.unitIds.slice();
       // 90：**打了谁就不继承地点**。「主将队去北桥，骑兵队去打敌弓兵队」的第二段
       //   若把前一段的 BR_N 继承过来，plan 里就成了"移动到敌人身上"那种自相矛盾的宾语组合：
@@ -1100,9 +1104,20 @@
       if(!CHAINABLE.includes(cmds[i].action))
         return {ok:false,seg:i+1,reason:`「${U.CMD_VERBS[cmds[i].action]||cmds[i].action}」不能用在组合句中间，只有移动/驻守/占领/集结可以排队`};
     }
-    return {ok:true,cmds,single:cmds.length===1};
+    // ── 161（③ 上司："一队去北营二队去西营三队去东北营，最后只有三队行动了"）──
+    // 三段各自带主语、各自带去处，这是**三支部队各干各的**，不是"一队先到北营，
+    //   再让二队去西营"。原来一律按"先X再Y"排队：只下发第一段，剩下两段等第一段
+    //   到位才发——于是玩家看到的就是"只有一支部队动了"，而"一队"到了北营之后，
+    //   队列里那两段又被继承逻辑补上主语（继承的是"一队"），越走越乱。
+    // 判据三条，缺一不可：
+    //   ① 每一段都自己点了名（没有一段靠继承拿主语）；
+    //   ② 没有一段带条件（带条件的必须等，那是真先后）；
+    //   ③ 至少两段。
+    // 满足就标成并行：三张令同一刻下发，谁都不等谁。任意一条不满足，保持排队。
+    const parallel = cmds.length>1 && ownSubject.every(Boolean) && cmds.every(c=>!c.when);
+    return {ok:true,cmds,single:cmds.length===1,parallel};
   }
-  function chainInterp(cmds){
+  function chainInterp(cmds,parallel){
     const arr=Array.isArray(cmds)?cmds:((cmds&&cmds.cmds)||[]);
     return arr.map(c=>{
       // 攻击段显示目标，不显示继承来的地点。
@@ -1121,7 +1136,9 @@
       if(c.locId===U.HERE)return `${verb}脚下`;
       const nm=c.locId?((U.landmarkById(c.locId)||{}).name||c.locId):'';
       return verb+nm;
-    }).join('，再');
+      // 161（③）：并行计划不是"先…再…"，拿"再"去连会把它说成排队。
+      //   各段互不相干，用分号断开，玩家一眼看出这是几件同时发生的事。
+    }).join(parallel?'；':'，再');
   }
   // ── 队列（78）：一个计划，逐段放行 ──────────────────────────────────────
   // 以前队列是"扁平 cmds[] + idx"，能不能进下一段只看**上一段到位没有**。
@@ -1360,6 +1377,25 @@
       tell(`${fb}。部队面板会显示在等什么、挂了多久；下一条命令会取消它。`);
       return {status:'QUEUED',interp:'',feedback:fb,armed:true,staged:0};
     }
+    // ── 161（③）：并行计划＝几道**互不相干**的令，同一刻全发出去 ──────────
+    // 只在 parseChain 判定"每段自带主语且无条件"时才会走到这里（见那边的三条判据）。
+    // 与下面的"拆"是两件事：拆是时间上的先后（先到位再守），并行是空间上的各干各的。
+    if (opt.parallel && steps.length > 1) {
+      let okN = 0, last = null;
+      const said = [];
+      for (const st of steps) {
+        // 每段都走 issueStep（它就是"带 cmd 的一段"的唯一发令口），
+        //   不在这里另开一条 issueCommand 直呼——执行入口只有一处，源码级判据盯着这条。
+        const o = issueStep(st, src);
+        if (okStatus(o.status)) okN++;
+        if (o && o.feedback) said.push(o.feedback);
+        last = o;
+      }
+      const stt = okN === steps.length ? 'EXECUTED' : (okN ? 'PARTIAL' : 'FAILED');
+      // 中文句子之间不留空格（每段 feedback 自己以句号收尾）；空格只在英文排版里有意义。
+      return { status: stt, interp: (last && last.interp) || '', feedback: said.join(''),
+        staged: 0, parallel: steps.length };
+    }
     // 不需要拆：一次下发，下发**最后一段**——它才是完整动作（前面几段是它的前置）
     //   `opt.explicit` ＝ 这张计划的每一段都是**玩家自己明说的几件事**（组合句），
     //   它们各自都要真发生一次，不能压成"最后那件事"。与 ops 那种"一句话隐含的阶段"
@@ -1486,18 +1522,19 @@
       // 96：整条链交 execPlan —— 与单段命令、与 b 层 ops 走的是**同一个执行入口**。
       //   78 那条"第一段自己带条件就不发令、整条挂起"搬进 execPlan，判据与文案一字未改；
       //   区别只在于：以前这里手写"发第一条 + 挂剩下的"，现在是把整张计划交出去。
-      const out=execPlan(planOfSteps(chain.cmds),src,{followUp:followUp,explicit:true});
+      const out=execPlan(planOfSteps(chain.cmds),src,
+        {followUp:followUp,explicit:true,parallel:!!chain.parallel});
       if(out.status==='CLARIFY'){
         cmdPending.chain=chain.cmds;   // 补全后连后面的段一起排队
-        cmdLogCommit({at:sim.simTime,text:src,status:'CLARIFY',interp:chainInterp(chain.cmds),feedback:out.feedback,followUp});
+        cmdLogCommit({at:sim.simTime,text:src,status:'CLARIFY',interp:chainInterp(chain.cmds,!!chain.parallel),feedback:out.feedback,followUp});
         api.ui.flush();return;
       }
       if(out.armed){
-        cmdLogCommit({at:sim.simTime,text:src,status:'QUEUED',interp:chainInterp(chain.cmds),feedback:out.feedback,followUp});
+        cmdLogCommit({at:sim.simTime,text:src,status:'QUEUED',interp:chainInterp(chain.cmds,!!chain.parallel),feedback:out.feedback,followUp});
         api.ui.flush();return;
       }
       if(okStatus(out.status)&&!(out.staged>0))dropQueue(null);
-      cmdLogCommit({at:sim.simTime,text:src,status:out.status,interp:chainInterp(chain.cmds),feedback:out.feedback,queued:out.staged||0,followUp});
+      cmdLogCommit({at:sim.simTime,text:src,status:out.status,interp:chainInterp(chain.cmds,!!chain.parallel),feedback:out.feedback,queued:out.staged||0,followUp});
       api.ui.flush();return;
     }
     const parsed=U.parse(src);
@@ -2453,7 +2490,7 @@
       const chain=parseChain(src);
       if(!chain)return null;
       if(!chain.ok)return {ok:false,reason:chain.reason,seg:chain.seg};
-      return {ok:true,cmds:chain.cmds,plan:planOfSteps(chain.cmds)};
+      return {ok:true,cmds:chain.cmds,plan:planOfSteps(chain.cmds),parallel:!!chain.parallel};
     },
     // 命令日志
     getLog:()=>CMD_LOG.slice(),counts:cmdLogCounts,exportLog:exportLog,clearLog:clearLog,

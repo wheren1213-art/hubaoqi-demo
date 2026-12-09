@@ -1600,6 +1600,15 @@
       //   再画 2 秒前的位置，就是这次 176 像素瞬移的来源。
       const v=lagView(u);
       const stale=!!v&&v.stale>0;
+      // 161（⑧）：旧情报的位置万一落在画面里，这一帧就不画。
+      //   那是一条"已经不在那儿"的影子：它会在画面里凭空出现、再以 2 秒的延迟往外滑。
+      //   `reported()` 现在把实时/旧的翻转点推到画面外 LAG_TRAVEL 格，正常情况下这里
+      //   一次都不会命中；留着是为了镜头被瞬间搬动（换图、复活、剧本）时也不出影子。
+      if(stale){
+        const r0=camRect();
+        const px=(v.x+.5)*S.TILE, py=(v.y+.5)*S.TILE;
+        if(px>r0.x&&px<r0.x+r0.w&&py>r0.y&&py<r0.y+r0.h) continue;
+      }
       const d=stale?v:u;
       // 位置取 SIM 的成像坐标（66）：20Hz 逻辑步 + 帧间插值，画面不会一格一格跳。
       //   滞后情报（stale）不插值——那份是 FOG.lag 秒前的快照，插值等于替它编造中间位置。
@@ -1997,9 +2006,19 @@
       mctx.fillRect(sys.x1*cw,sys.y1*ch,(sys.x2-sys.x1+1)*cw,(sys.y2-sys.y1+1)*ch);
       mctx.globalAlpha=1;
     }
+    // 161（① 上司："下属部队经常不在小地图上显示，永远都应该在小地图上有显示"）：
+    //   本营原来**实心**填 #7fb2dc——那是和己方部队（#478ac2）同一色系的浅蓝，
+    //   四支部队站在营里时整片糊成一块，看着就是"营里没人"。营地早在 158 就改成 35% 了，
+    //   本营漏了这一步。现在本营也只铺 35% + 一圈描边，"营"和"营里的兵"分开。
     for(const b of S.bases){
+      const bx=b.x1*cw,by=b.y1*ch,bw=(b.x2-b.x1+1)*cw,bh=(b.y2-b.y1+1)*ch;
+      mctx.globalAlpha=.35;
       mctx.fillStyle=b.owner==='blue'?'#7fb2dc':'#d68d7c';
-      mctx.fillRect(b.x1*cw,b.y1*ch,(b.x2-b.x1+1)*cw,(b.y2-b.y1+1)*ch);
+      mctx.fillRect(bx,by,bw,bh);
+      mctx.globalAlpha=1;
+      mctx.strokeStyle=b.owner==='blue'?'rgba(127,178,220,.85)':'rgba(214,141,124,.85)';
+      mctx.lineWidth=1;mctx.strokeRect(bx+.5,by+.5,Math.max(1,bw-1),Math.max(1,bh-1));
+      mctx.lineWidth=1;
     }
     // 关卡：敌军**刷出瞬间**的位置（地图给的一次性快照，不跟人走）。
     //   这里刻意不过迷雾：援军从哪个方向来，是这一关要告诉玩家的信息；
@@ -2014,24 +2033,33 @@
       mctx.lineWidth=1;
     }
     const fs=S.enemyFogState();
+    // 161（①）：点的尺寸跟着小地图的实际尺寸走。
+    //   手机上面板 CSS 是 96×72、后援缓冲仍是 240×180，写死 5px 的点落到屏上只有 2px，
+    //   压在林地/营地上就是"看不见"。这里按宽度取 4%~5%（桌面 240 → 9~10px，
+    //   手机屏上约 4px），并给一圈**亮色外描边**——深色描边在暗地形上成立，在亮地形上不成立，
+    //   所以深色内描边照留、外面再加一道浅色，两种地面都能读出来。
+    const dot=Math.max(4,Math.round(W*.042));
     for(const u of S.allUnits){
       if(u.hp<=0)continue;
       if(u.team!=='blue'){const st=fs.get(u.id);if(!st)continue;mctx.globalAlpha=st.mode==='live'?1:.6;mctx.fillStyle=u.color;
-        mctx.fillRect(st.x*cw-2,st.y*ch-2,4,4);mctx.globalAlpha=1;continue;}
+        mctx.fillRect(st.x*cw-dot/2,st.y*ch-dot/2,dot,dot);mctx.globalAlpha=1;continue;}
       // 160 U1：己军按**真位置**画实心点。自己的兵我知道在哪——原来读 lagView 的 2 秒前
       //   快照，刚进本营那一瞬真位置 0px、点落在 2 秒前待的地方，看起来就是"营里没人"。
       //   旧情报另画空心点，跟当前位置分开，不许冒充。
       //   158：点 5px 加 1px 深边（同色系靠描边分离，不换色，换色会撞敌军红）；整像素落笔。
       const v=lagView(u);
-      const bx=Math.round(u.x*cw)-2, by=Math.round(u.y*ch)-2;
+      const bx=Math.round(u.x*cw-dot/2), by=Math.round(u.y*ch-dot/2);
+      // 161：先浅后深两道边——先铺 1px 米白，再压 1px 深灰，任何底色上都有轮廓
+      mctx.strokeStyle='rgba(240,236,214,.75)';mctx.lineWidth=1;
+      mctx.strokeRect(bx-1.5,by-1.5,dot+3,dot+3);
       mctx.fillStyle=u.color;
-      mctx.fillRect(bx,by,5,5);
+      mctx.fillRect(bx,by,dot,dot);
       mctx.strokeStyle='rgba(12,16,14,.9)';mctx.lineWidth=1;
-      mctx.strokeRect(bx-.5,by-.5,6,6);          // 紧贴外沿的 1px 深框（落在格线上，不糊）
-      if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(bx-1.5,by-1.5,8,8);}
+      mctx.strokeRect(bx-.5,by-.5,dot+1,dot+1);   // 紧贴外沿的 1px 深框（落在格线上，不糊）
+      if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(bx-2,by-2,dot+4,dot+4);}
       if(v&&v.stale>0&&(Math.round(v.x)!==Math.round(u.x)||Math.round(v.y)!==Math.round(u.y))){
-        mctx.globalAlpha=.6;mctx.strokeStyle=u.color;mctx.lineWidth=1;
-        mctx.strokeRect(Math.round(v.x*cw)-2.5,Math.round(v.y*ch)-2.5,5,5);   // 信使旧点：空心
+        mctx.globalAlpha=.55;mctx.strokeStyle=u.color;mctx.lineWidth=1;
+        mctx.strokeRect(Math.round(v.x*cw-dot/2)-.5,Math.round(v.y*ch-dot/2)-.5,dot+1,dot+1);   // 信使旧点：空心
         mctx.globalAlpha=1;
       }
       mctx.lineWidth=1;
@@ -2572,13 +2600,17 @@
     const st=S.followState();
     followButton.classList.toggle('selected',!!st.on);
     followButton.textContent=st.on?(st.count?`领军中 ${st.count}`:'领军中'):'领军';
+    // 161：领军改成"全图"之后，半径是个哨兵值（1e6），不能原样念出来。
+    const scope = st.radius>=1e5 ? '所有部队' : `主将 ${st.radius} 格内的部队`;
     followButton.title=st.on
-      ? `领军开着：主将 ${st.radius} 格内的部队自动跟上，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离。再按一次关掉。`
-      : `领军（快捷键 F）：开启后主将 ${st.radius} 格内的部队自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
+      ? `领军开着：${scope}自动跟上，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离。身边都跟着时再按一次＝关掉。`
+      : `领军（快捷键 F）：开启后${scope}自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
   }
   if(followButton)followButton.addEventListener('click',()=>{
-    if(!S.followToggle)return;
-    S.followToggle(!(S.followState&&S.followState().on));
+    // 161：按下＝"从现在起跟我走"，不是"把开关取反"。取反的写法在"已经开着、
+    //   而玩家想把营地里的几支叫上"时会当场全员撒手——那是反直觉的（见 followPress）。
+    if(S.followPress)S.followPress();
+    else if(S.followToggle)S.followToggle(!(S.followState&&S.followState().on));
     flush();refresh();
   });
   // ── 133：坚守 / 出击（只管领军部队）──────────────────────────────

@@ -65,6 +65,7 @@
     SQUEEZE: .08,    // 108：全速时横向收窄的比例（细长＝走得快）
     V_NORM: 3.6,     // 速度归一化的分母（格/秒）：枪兵裸速算"全速"。127 底速 ×1.2 后随之 3→3.6，
                      //   否则"全速"这一档会在 3/3.6 处就提前封顶，拉伸与微摆跟着缩水。
+    SPD_TAU_DOWN: .07, // 161：降速单独一条更快的常数（见 update 里的说明）
     SPD_TAU: .3,     // 实际速度估计的平滑时间常数（秒）：cx 只在 20Hz 步里更新，
                      //   帧级位移一帧 0、一帧一大跳，不平滑就没法用
     SETTLE: 0.05,    // 与模板差小于这个值（世界像素）就算"站好了"——重绘不用再为它出帧
@@ -591,7 +592,23 @@
       //   107 立的规矩（朝向只能有一个账本）在这里同样成立，所以由积分器写、这里只读。
       //   剩下的台阶（20Hz 写 / 60fps 读）用 SPD_TAU 低通，仍是同一份数据。
       const rawSpd = Number.isFinite(u.spd) ? u.spd : 0;
-      st.spd += (rawSpd - st.spd) * (1 - Math.exp(-dt / PARAMS.SPD_TAU));
+      // 161：**涨得慢、收得快**。原来上下共用 0.3 秒：停步之后队形还要绷 0.3 秒才收回，
+      //   换图/搬兵/剧本落位之后更明显——那一瞬 `u.spd` 已经是 0，队形却还按上一处的
+      //   速度拉着，看起来就是"站定了还在跑"。降速走 0.07 秒，约 0.2 秒收干净。
+      //   `u.spd === 0` 是 d 层明说的"这一步没动"，不必等它低通——原地站着还绷着队形
+      //   就是"停下来了还在跑"（teleport 之后、换图之后最明显）。0 直接落，其余照旧低通。
+      if (rawSpd === 0) st.spd = 0;
+      else {
+        const tau = rawSpd < st.spd ? PARAMS.SPD_TAU_DOWN : PARAMS.SPD_TAU;
+        st.spd += (rawSpd - st.spd) * (1 - Math.exp(-dt / tau));
+      }
+      // 161：**搬兵不是走**。一次跨 3 格以上的位移只可能是 teleport（换图、复活、剧本），
+      //   这时候把速度与让位全部清零——否则新位置的头几帧还挂着上一处的"在跑"姿态。
+      const cx0 = Number.isFinite(u.cx) ? u.cx : u.x, cy0 = Number.isFinite(u.cy) ? u.cy : u.y;
+      if (st._lx != null && Math.hypot(cx0 - st._lx, cy0 - st._ly) > 3) {
+        st.spd = 0; st.sq = 0; st.sqPush = 0; st.sqOn = false;
+      }
+      st._lx = cx0; st._ly = cy0;
 
       // ── 108：起步的轻重 ──
       //   上司原话：「最前方的单位先动一点，后面的单位晚一点动」。
@@ -660,7 +677,6 @@
     const led = !!(v.leader && v.leader.alive);
     const n = fillCount(hp, maxHp, led);
     const fallback = cellsOf(u, v.formKey || st.formKey);
-    const moving = !!(u.path && u.path.length);
     // ── 108：队形随速度呼吸 ────────────────────────────────────────
     // v01 = 0（站着）→ 1（全速）。走的快时纵向拉开、横向收窄，整簇变成细长的一条；
     //   慢下来又鼓回原状。这是"流动感"里最容易被眼睛读出来的那一半——
@@ -668,8 +684,19 @@
     // ⚠️ 只乘在这里（绘制），**不要写回 st.men**：st.men 是往模板逼近的过渡量，
     //   把拉伸混进去，换阵时拉伸会被当成"没站好"反复修正。footprint 更不受影响（它读模板）。
     const v01 = Math.min(1, (st.spd || 0) / PARAMS.V_NORM);
-    const stY = moving ? 1 + PARAMS.STRETCH * v01 : 1;
-    const stX = moving ? 1 - PARAMS.SQUEEZE * v01 : 1;
+    // 161（第五轮 "敌人抽动"）：**"在不在走"只能看速度，不能看 path 空不空**。
+    //   原来的 `moving = path.length>0` 有两个后果，都是玩家眼里的一抽一抽：
+    //   ① `goalStep` 推进（方向推进／扫荡／集结）根本不给 path，它一步一步挪——
+    //      这些部队走的时候 `moving=false`，队形不拉伸、兵不迈步，看起来像被平移的棋块；
+    //      偶然重铺一次路径（跟随每 0.5 秒 refollow）`moving` 翻成 true，整簇一帧内
+    //      从"收"跳到"拉长 12%"，再走完三步又跳回来。实测一场近战 10 秒里，
+    //      我的枪兵队有 476 帧"路径为空但速度 0.35 格/秒以上"，也就是大半个整场都在跳。
+    //   ② 交战/驻守时 path 被清空，同一支部队每清一次路径就抖一下。
+    //   现在拉伸量与速度连续成正比（不再"有路径才乘"），只留一个极小的起步阈值决定
+    //   要不要迈步——阈值远低于肉眼能分辨的位移，所以看不到开关的那一下。
+    const moving = v01 > 0.02;
+    const stY = 1 + PARAMS.STRETCH * v01;
+    const stX = 1 - PARAMS.SQUEEZE * v01;
     const bobAmp = PARAMS.BOB * (.45 + .55 * v01);   // 站着也留四成：站桩时也有一点起伏
     const out = [];
     let kept = 0;

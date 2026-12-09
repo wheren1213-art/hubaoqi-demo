@@ -935,6 +935,11 @@
     //   5 这个数是按画面算的：一屏 20 格高、4:3 → 半宽 13.33、对角 16.67，视距 12 + 5 = 17 刚好盖住。
     liveMargin: 5
   };
+  // 161（⑧）：一次情报滞后里，最快的部队能走出多少格。
+  //   骑兵 5.4 格/秒 × lag 2 秒 ＝ 10.8，向上取 12。它的唯一用途是**把"实时/旧情报"的
+  //   翻转点推到画面外足够远**，让接缝落在看不见的地方（见 `reported()` 的视口判断）。
+  //   改 `FOG.lag` 或最快的兵速时这里要跟着改；两者都会让"旧位置落回画面里"重新发生。
+  const LAG_TRAVEL = 12;
   // 98（Q10）：四档 → 两档。`fogExplored` 只留作兼容读数（开局西岸那批格），
   //   UI 不再画"暗/未探索"：主视图与小地图都无黑雾，地形轮廓始终可见。
   //   `fogBright` 语义**不变**＝主将亲见，`reported()` 只读它，2 秒延迟不会被"任一单位看见"绕过。
@@ -1092,7 +1097,16 @@
     //     · 主将站林中：视距掉到 6.6 格，圆缩到 11.6，但画面还是 26.7×20——按圆判，屏内的兵会滞后。
     //   所以注入优先，圆只是兜底。
     if (viewport) {
-      if (ux >= viewport.x0 && ux <= viewport.x1 && uy >= viewport.y0 && uy <= viewport.y1) {
+      // 161（⑧ 上司："主视图边缘的部队还是有明显的滑动，彻底解决"）：
+      //   判"在不在画面里"时**往外放一圈 LAG_TRAVEL 格**（＝一次滞后最多能走多远）。
+      //   不放这一圈的后果是一道可算出来的接缝：一支骑兵在画面右边缘外 1 格被判"旧"，
+      //   于是画的是 2 秒前的位置——那在画面**里面** 10 格，于是它突然出现在屏幕中间，
+      //   再以 2 秒的延迟往前挪，出画那一瞬间又跳一次。玩家看到的就是"边缘部队在滑"。
+      //   放一圈之后，翻转点被推到画面外 12 格：那一刻它的旧位置仍在画面外，
+      //   所以**任何一次落位都不在可见区域里**，接缝就没有了（速度 5.4 格/秒的上限见注释）。
+      const M = LAG_TRAVEL;
+      if (ux >= viewport.x0 - M && ux <= viewport.x1 + M
+        && uy >= viewport.y0 - M && uy <= viewport.y1 + M) {
         fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });
         return liveView(u);
       }
@@ -2335,6 +2349,7 @@
     //   部队永远停在"领军待命"、也不再接受别的指令。
     const t=(u.goal&&u.goal.follow)?allUnits.find(o=>o.id===u.goal.follow&&o.hp>0):null;
     if(!t){finishGoal(u,'领军目标已阵亡');return;}
+    let pressing=false;    // 161：这一帧是"边走边打"（目标已锁，脚不能停）
     // 护卫：优先打接近被护卫者 3 格内的敌人（敌贴近到 2.2 就脱离判定会漏；3 格≈贴身威胁圈）
     if(u.goal.escort){
       const threat=enemies.find(x=>x.hp>0&&distance(x,t)<=3);
@@ -2343,10 +2358,28 @@
     } else {
       // 133：**接触即打**（坚守/出击都一样）。原来是"只在没走路时找射程内敌人"，
       //   于是领军途中被贴脸会一路走过去不还手——那条漏洞顺手堵上：射程内先停下打。
-      const near=enemies.find(x=>x.hp>0&&distance(u,x)<=u.range+RANGE_EPS+REACH2);
-      if(near){u.targetId=near.id;if(u.path.length)u.path=[];u.state='交战';return;}
+      //
+      // 161（④ 上司："第二阶段要求一队向我移动，一直没出现，遇敌后就不动了，再命令也不来"）：
+      //   上面这条"先停下打"原来是无条件的——只要射程内有人，就把 path 清空、原地打到天荒地老，
+      //   哪怕它离主将还有 60 格。真机复现：枪兵队与敌接触后收到「向我移动」→ order=FOLLOW、
+      //   state=交战、3 秒位移 0 格。领军是"跟着我走"，不是"站这儿打"。
+      //   现在分两段：**已经站在主将身边**（keep 圈内 + 1.5 格余量）才站住打；
+      //   还在路上就边走边打——targetId 照设（交火结算负责还手），脚不停。
+      //   这与 orderMove 的 breakout 是同一条判断（122 那次踩过同一个坑）。
+      // 161（⑦）：索敌同样只走 nearestFoe——跟随中的部队是主力，集火在它们身上最要紧。
+      //   原来这里是 enemies.find（按数组顺序取第一个够得着的），既不近也不集火。
+      const near=nearestFoe(u,x=>distance(u,x)<=u.range+RANGE_EPS+REACH2);
+      if(near){
+        u.targetId=near.id;
+        const dNow=distance(u,t), keepNow=u.goal.keepDist||FOLLOW.RING;
+        if(dNow<=keepNow+1.5){
+          if(u.path.length)u.path=[];u.state='交战';return;
+        }
+        u.state='接敌赶路';          // 还没到主将身边：边走边打，下面照常走
+        pressing=true;
+      }
       // 出击：射程内没有，就看**视野内**最近的敌人，看见了就压上去（上司：追到看不见为止）。
-      if(posture===POSTURE.SORTIE){
+      else if(posture===POSTURE.SORTIE){
         const foe=pickSortieFoe(u);
         if(foe){
           u.targetId=foe.id;
@@ -2358,7 +2391,7 @@
         u.goal.sortie=null;   // 视野里没人了：清目标，回去跟队
       }
     }
-    u.targetId=null;
+    if(!pressing)u.targetId=null;    // 161：接敌赶路时别把刚设的目标又抹掉
     const d=distance(u,t);
     const keep=u.goal.keepDist||FOLLOW.RING;
     const settled = stillFor(t) >= FOLLOW.SETTLE;
@@ -2634,14 +2667,59 @@
     return inside(x,y)&&Number.isFinite(tileCost(u,x,y))&&!occupied(x,y,u);
   }
   function foesOf(u){return u.team==='blue'?enemies:units;}
+  // ── 161（⑦）：集火 ────────────────────────────────────────────────
+  // 上司："我方几只部队在一起遇敌时，只要能够攻击到一支部队，应该默认攻击同一个敌人"。
+  //   原来每支各挑"离自己最近的"，一字排开时就会一人打一个——五个打五个，谁也打不死，
+  //   而正确打法是把第一个打崩、再转下一个。
+  //   做法：选目标只走 nearestFoe 一处，它从"打得到"的敌人里组一个候选池，
+  //   池子＝我锁的那支 ＋ 同片战场（R 格内）友军正在打的那支 ＋ 离我最近的那支，
+  //   再从池里挑**血最少**的（血一样挑 id 小的）。
+  //   判据刻意只加在"选目标"这一处：谁受令打谁（orderAttack）仍按玩家点名，不参与。
+  const FOCUS = {
+    R: 6,        // 同一片战场：这个距离内的友军算在一起打
+  };
+  // 这一支敌是不是"已经有同一片战场上的友军在打"。
+  //   队友取自己这一侧的编制（蓝看 units，红看 enemies）——写死 units 的话，
+  //   红方调用时扫的是敌人名单，永远返回 false，集火只在蓝方生效。
+  function focusBy(u, e) {
+    const mates = u.team === 'blue' ? units : enemies;
+    for (const o of mates) {
+      if (o === u || o.hp <= 0 || o.isRouted) continue;
+      if (o.targetId !== e.id) continue;
+      if (distance(u, o) <= FOCUS.R) return true;
+    }
+    return false;
+  }
   function nearestFoe(u,pred){
     let best=null,bestD=Infinity;
+    const list=[];
     for(const e of foesOf(u)){
       if(e.hp<=0||e.isRouted)continue;
       if(pred&&!pred(e))continue;
       const d=distance(u,e);
+      list.push([e,d]);
       if(d<bestD){bestD=d;best=e;}
     }
+    if(!best)return null;
+    // ① 候选池＝自己锁的那支 ＋ 同一片战场上友军正在打的那支 ＋ 离我最近的那支
+    //    （三者都已被 pred 筛成"打得到"）。从池里挑血最少的一支，血一样挑 id 小的。
+    //    为什么池里必须放"最近的那支"：只放队友的目标会对称地互相带跑——甲看乙打 E2 就转 E2，
+    //      乙看甲打 E1 就转 E1，下一帧再换回来，永远在换。放进来之后两边算的是同一个集合，
+    //      血和 id 是双方都能算出的同一把尺子，谁先看都得出同一个答案。
+    //    为什么用"血最少"而不是"离我最近"：上司要的就是几只部队打同一支，
+    //      按距离挑等于一字排开一人一个，五打五谁也打不死。
+    let fc=null,fcHp=Infinity,fcId='';
+    const pool=[best];
+    for(const [e] of list){
+      if(e===best)continue;
+      if(e.id===u.targetId||focusBy(u,e))pool.push(e);
+    }
+    for(const e of pool){
+      const id=String(e.id);
+      if(e.hp<fcHp||(e.hp===fcHp&&id<fcId)){fc=e;fcHp=e.hp;fcId=id;}
+    }
+    if(fc)return fc;
+    // ② 没有候选（不该发生：best 一定在池里，这里只是兜底）
     return best;
   }
   // 迎敌：往敌人挪一格，判据两条——离敌更近、且不出防区。
@@ -2939,7 +3017,12 @@
   //   本开关只是"按圈批量下同一条令"，复用同一套 followStep——不另写第二套跟随逻辑。
   //   所以跟随的手感（统一 2.5 格停距、只站主将的侧后方、射程内有敌就地还手）与点名跟随时一模一样。
   const FOLLOW = {
-    JOIN: 25,         // 开关一开，25 格内的同队都挂上（132）。原来 8 格，开局散在圈外的永远挂不上
+    // 161（② 上司："下属部队在营地里，我点领军没有识别到下属部队"）：
+    //   半径从 25 改成**整张图**。25 是 132 定的（"开局散在圈外的永远挂不上"），
+    //   可它把这条按键变成了"只有身边的兵听我的"——本营/营地离主将常常 60~120 格，
+    //   点下去一个都不动，玩家读到的就是"没识别到"。领军是玩家的明令：
+    //   按下去就是"全体跟我走"，远近不是它的条件。
+    JOIN: 1e6,
     RING: 2.5,        // 起始停距（第一环）。原先按加入顺序做 2.5/3.6/4.7 的阶梯，主将一停就拉成一列
     MIN_D: 2.0,       // 两支跟随者锚点的最小间距（132）。包围盒 1.81 格，留 0.19 格缝，画面不再压在一起
     MAX_R: 8,         // 围不下时半径往外试的上限；到 8 格还排不开就承认围不下，不无限外扩
@@ -2948,6 +3031,7 @@
     TICK: 0.3,        // 多久扫一次（与 A* 重算节奏同量级，不必每帧扫）
   };
   let followOn = false, followClock = 0;
+  let followSince = -1e9;   // 161：领军打开的时刻，见 followFree
   // ── 133：主将姿态 坚守 / 出击（2026-12-03 上司拍板）────────────────────
   // 只管**领军部队**：没挂 FOLLOW 的按自己的命令走（驻守、去某处、撤退），不受姿态影响。
   //   · 坚守：不主动向**视野内**敌人移动，只在射程内还击（＝132 及以前的行为）。
@@ -2988,6 +3072,10 @@
   // 摘出一个单位的跟随标记。**只清自己开的那道 FOLLOW 令**：
   //   如果它已经因为别的原因换了令（点名移动、驻守），把 order 清掉就是把它弄停了。
   function followDetach(u){
+    // 161：不管在不在跟随，**这是玩家亲自下的一道令**——记下时刻。
+    //   `followFree` 只认"领军打开之后还有没有新令"：打开之前的老令（营地里几十分钟前
+    //   那一道驻守）让位给领军；打开之后再点名的，跟随圈不许把它抓回来。
+    if(u)u._orderAt=simTime;
     if(!u || !u.following)return;
     u.following=false;
     if(u.order==='FOLLOW' && !u.charge){u.order=null;u.goal=null;u.path=[];u.targetId=null;u.state='待命';}
@@ -3007,34 +3095,49 @@
   // 谁会被圈进来：**手里没活的**才归队。正在执行点名命令（移动/进攻/驻守/撤退）的不抢——
   //   玩家刚说过话，跟随不该当场把它顶掉。
   function followFree(u){
-    if(!u.order || u.order==='FOLLOW')return true;
-    if(u.order==='MOVE' && !u.path.length && !u.hold)return true;   // 走到了、站在那儿
-    if(u.order==='ATTACK' && !u.path.length && !u.targetId)return true;
-    return false;
+    // 161（② 上司："下属部队在营地里，我点领军没有识别到下属部队"）：
+    //   原来的白名单只放行"没命令 / 走到了的 MOVE / 打完的 ATTACK"，于是驻守中的
+    //   （order=DEFEND，营地里的兵基本长这样）、集结中的、扫荡中的一个都不跟——
+    //   真机复现：两支部队站在主将旁 5 格、order=DEFEND，领军数 0。
+    //   现在的判据是**时间先后**，不是命令种类：
+    //     · 领军**打开之前**就挂着的令（营地驻守、很早以前那道移动）→ 让位，可以拉进来；
+    //     · 领军**打开之后**玩家再点名的 → 不许抓回来（"点名叫到谁谁就脱离领军"，124 定的）。
+    //   这条时间线也顺带回答了"命令种类"回答不了的问题：同样是 DEFEND，
+    //   十分钟前下的与刚下的，语义不一样。
+    return !(u._orderAt != null && u._orderAt > followSince + 1e-9);
   }
-  function followSync(dt){
-    if(!followOn)return;
+  // force ＝ 玩家**亲手按下**领军开关的那一下（见 followToggle）。默认 false＝每 0.3 秒的自动扫圈。
+  //   两者判据不同，这是有意的：自动扫圈要保守（刚被点名的部队不许被跟随偷偷顶掉），
+  //   玩家亲手按是人自己改主意，不存在"顶掉玩家的令"这回事。
+  //   返回值＝这一次真正新拉进来几支，调用方拿它报数，也拿它判"这一下是开还是关"。
+  function followSync(dt, force){
+    if(!followOn)return 0;
     // 主将没了，跟随就失去对象：整圈一起解除，不留一批 order=FOLLOW 的部队永远"跟随待命"。
-    if(!commander || commander.hp<=0 || commander.isRouted){followToggle(false, '主将已阵亡，领军自动解除');return;}
+    if(!commander || commander.hp<=0 || commander.isRouted){followToggle(false, '主将已阵亡，领军自动解除');return 0;}
     followClock += dt;
-    if(followClock < FOLLOW.TICK)return;
+    if(followClock < FOLLOW.TICK && !force)return 0;
     followClock = 0;
     // 2026-12-03 上司第 1 条更正：**不再按距离踢人**。原来的 EXIT=9.5 会在两种情况下散伙——
     //   ① 队伍拉长（第 8 支的停距 10.2 就大于 9.5，进圈当场被踢）；② 主将冲锋把后队甩开。
     //   现在圈只决定"谁能进来"，进来之后一直跟到：关掉开关 / 被点名 / 主将阵亡 / 自己没了。
+    let n = 0;
     for(const u of units){
       if(u===commander)continue;
       if(u.hp<=0 || u.isRouted){u.following=false;continue;}
-      if(!u.following && distance(u, commander) <= FOLLOW.JOIN && followFree(u)){
-        followAttach(u);
-      }
+      if(u.following)continue;
+      if(distance(u, commander) > FOLLOW.JOIN)continue;
+      if(!force && !followFree(u))continue;
+      if(followAttach(u))n++;
     }
+    return n;
   }
   // 开关。on 时说一句为什么；off 时把圈里的人都放下（不是杀掉它们，是撒手）。
+  // 这是**设值**，不猜意图：按一下到底是开还是关，由 followPress 判（见下面）。
   function followToggle(on, why){
     if(on && (!commander || commander.hp<=0)){toast('主将已阵亡，无法下达领军。');return false;}
     followOn = !!on;
     followClock = 0;
+    if(followOn)followSince = simTime;   // 分界点：此后**自动**扫圈仍按这条时间线判（124）
     if(!followOn){
       let n = 0;
       for(const u of units)if(u.following){followDetach(u);n++;}
@@ -3042,12 +3145,39 @@
       if(why)toast(why);
       return true;
     }
-    followSync(FOLLOW.TICK);   // 立刻扫一次，别等下一个 0.3 秒
+    followSync(FOLLOW.TICK, true);   // 玩家亲手按：强制把全体拉进来，别等下一个 0.3 秒
     const n = units.filter(u=>u.following).length;
     toast(n
       ? `${n} 支部队开始领军：跟着主将走，主将冲锋时一起冲；点名叫到谁，谁就脱离领军。`
-      : `已开启领军：主将 ${FOLLOW.JOIN} 格内的部队会自动跟上。现在身边没有可跟的部队。`);
+      : `已开启领军：所有部队都会跟上（不再按距离）。现在手头没有可跟的部队。`);
     return true;
+  }
+  // ── 161（② 上司："我站在北营边上点领军，在北营里的部队没反应，不跟着走"）──
+  //   上一版只改了"距离"（25 格→整图），可他说清了：人就站在营地边上。真因是这两条：
+  //   ① 按钮是"取反"的开关（`followToggle(!on)`）。**已经开着时再按一下＝当场全员撒手**——
+  //      他想的是"叫上营里这几支"，按下去的结果是所有部队都不动了；
+  //   ② 自动扫圈受 124 那条"点名叫到谁谁就脱离"限制：他先前说过「一队驻守北营」，
+  //      那道令比领军开关晚，于是这几支**永远不会**被自动拉进来——按多少次都一样。
+  //   玩家的意思只有一种："从现在起跟我走"。所以按一下的行为按"这一下能不能拉到人"定：
+  //     · 现在关着           → 开，并强制把全体拉进来（含正在驻守/移动的）；
+  //     · 现在开着、还有没跟的 → 不关，把那几支强制拉进来并报数；
+  //     · 现在开着、身边都跟着 → 这一下只能是"关掉"。
+  //   最后一条保住了"开关能关"：想关的时候，人都已经跟着了，一按就关。
+  function followPress(){
+    if(!followOn)return followToggle(true);
+    const grabbed = followSync(FOLLOW.TICK, true);
+    if(grabbed>0){
+      toast(`又拉进来 ${grabbed} 支部队：之前在驻守/移动的也一并跟我走。（身边都跟着时再按一次＝关掉领军）`);
+      return true;
+    }
+    // 拉不进来的只剩"冲锋中"（那是玩家自己的另一道令）与"溃散"的。这种时候按下去
+    //   不该被当成"关掉"——玩家按领军的本意不会是想解散全军，说清是谁没法跟就停在这里。
+    const pending = units.filter(u=>u!==commander && u.hp>0 && !u.isRouted && !u.following).length;
+    if(pending>0){
+      toast(`还有 ${pending} 支部队这会儿跟不了（正在冲锋）；身边都跟着时再按一次＝关掉领军。`);
+      return true;
+    }
+    return followToggle(false);
   }
   // ── 冲锋（124）：一个属性、两个入口 ─────────────────────────────────
   // 上司原话：「都是冲锋，是同一个属性，语音命令的是下属部队，自己操作是控制主将队」。
@@ -3670,7 +3800,9 @@
     if(u.order==='RALLY'){
       // 集结中的部队同样会就地还击，不会站着挨打
       if(u.path.length){u.state='集结';return;}
-      const t=enemies.filter(e=>e.hp>0&&distance(u,e)<=u.range+RANGE_EPS+REACH2).sort((a,b)=>distance(u,a)-distance(u,b))[0];
+      // 161：索敌统一走 nearestFoe（它带"锁定不换 + 同片战场集火"，见那边的注释）。
+      //   原来这里自己 sort 一遍，两处判据迟早分叉——集火就只在一半的路径上生效。
+      const t=nearestFoe(u,e=>distance(u,e)<=u.range+RANGE_EPS+REACH2);
       if(t){u.targetId=t.id;u.state='交战';}
       else {u.targetId=null;u.state='集结待命';}
       return;
@@ -3711,7 +3843,7 @@
       // 推进中"射程内有敌就站住打"上面已经拦掉了（行军接敌）；这里管的是没接敌的推进，
       //   以及停下时（推进结束/被地形卡住）就地还击——目标脱离射程就停火，交还给 goalStep。
       if(u.path.length){u.state='推进';return;}
-      const t=enemies.filter(e=>e.hp>0&&distance(u,e)<=u.range+RANGE_EPS+REACH2).sort((a,b)=>distance(u,a)-distance(u,b))[0];
+      const t=nearestFoe(u,e=>distance(u,e)<=u.range+RANGE_EPS+REACH2);   // 161：同上，索敌只此一处
       if(t){u.targetId=t.id;u.state='交战';}
       else {u.targetId=null;u.state='待命';}
       return;
@@ -4799,7 +4931,7 @@
     groupAssign,ringPositions,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
     driveStep,driveStop,            // 123：手机端摇杆直控（静默版移动，松手即停）
     // 124：主将状态技能键——跟随圈与方向冲锋（同一个冲锋属性，两个入口）
-    FOLLOW,CHARGE,followToggle,followState,followSync,detachFollow,
+    FOLLOW,CHARGE,followToggle,followPress,followState,followSync,detachFollow,
     POSTURE,setPosture,postureState,
     chargeStart,chargeSteer,chargeStop,chargeState,
     setRiverBan,setCapture,CAPTURE,resolveCapture,captureRoll,
