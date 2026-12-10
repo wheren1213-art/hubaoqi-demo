@@ -2033,37 +2033,72 @@
       mctx.lineWidth=1;
     }
     const fs=S.enemyFogState();
-    // 161（①）：点的尺寸跟着小地图的实际尺寸走。
-    //   手机上面板 CSS 是 96×72、后援缓冲仍是 240×180，写死 5px 的点落到屏上只有 2px，
-    //   压在林地/营地上就是"看不见"。这里按宽度取 4%~5%（桌面 240 → 9~10px，
-    //   手机屏上约 4px），并给一圈**亮色外描边**——深色描边在暗地形上成立，在亮地形上不成立，
-    //   所以深色内描边照留、外面再加一道浅色，两种地面都能读出来。
-    const dot=Math.max(4,Math.round(W*.042));
+    // 162 U1：己军点径按**格宽封顶**（≤2 格），不再是地图宽度的百分比。
+    //   这张图 224 格铺 240px，一格只有 1.071px；161 取的 10px 点＝9.3 格宽，
+    //   三支相隔 1 格的部队整块叠在一起，只有最后画的那支有像素。
+    //   下限按实际显示尺寸保底（屏上至少 3 CSS px）：桌面 240px 后援按 1:1 显示 → 3px，
+    //   手机 CSS 96px → 8px 后援（屏上仍是 3px）。手机上一个点仍会盖约 7 格，
+    //   那是物理分辨率所限，靠下面的"簇 + 数量"读，不靠逐支颜色。
+    const enemyDot=Math.max(4,Math.round(W*.042));
+    const showW=mini.clientWidth||W, scale=showW/W;
+    const dot=Math.max(Math.min(2,Math.floor(2*Math.min(cw,ch))),Math.ceil(3/Math.max(scale,.01)));
+    const mine=S.allUnits.filter(u=>u.hp>0&&u.team==='blue');
+    // 162 U1：按"同格或相邻 1 格"把己军聚成簇，簇内多于一支就在旁边标数量。
+    //   绘制分两层：先画所有描边、再画所有实心。否则邻支的描边会盖掉前一支的颜色像素。
+    const clusters=[];
+    for(const u of mine){
+      let hit=null;
+      for(const c of clusters){
+        if(c.some(v=>Math.max(Math.abs(v.x-u.x),Math.abs(v.y-u.y))<=1)){hit=c;break;}
+      }
+      if(!hit){hit=[];clusters.push(hit);}
+      hit.push(u);
+    }
     for(const u of S.allUnits){
-      if(u.hp<=0)continue;
-      if(u.team!=='blue'){const st=fs.get(u.id);if(!st)continue;mctx.globalAlpha=st.mode==='live'?1:.6;mctx.fillStyle=u.color;
-        mctx.fillRect(st.x*cw-dot/2,st.y*ch-dot/2,dot,dot);mctx.globalAlpha=1;continue;}
-      // 160 U1：己军按**真位置**画实心点。自己的兵我知道在哪——原来读 lagView 的 2 秒前
-      //   快照，刚进本营那一瞬真位置 0px、点落在 2 秒前待的地方，看起来就是"营里没人"。
-      //   旧情报另画空心点，跟当前位置分开，不许冒充。
-      //   158：点 5px 加 1px 深边（同色系靠描边分离，不换色，换色会撞敌军红）；整像素落笔。
+      if(u.hp<=0||u.team==='blue')continue;
+      const st=fs.get(u.id);if(!st)continue;
+      mctx.globalAlpha=st.mode==='live'?1:.6;mctx.fillStyle=u.color;
+      mctx.fillRect(st.x*cw-enemyDot/2,st.y*ch-enemyDot/2,enemyDot,enemyDot);
+      mctx.globalAlpha=1;
+    }
+    // 旧情报空心点画在实心之前：实心落笔会盖住它，它不冒充当前位置（160 U1 口径不变）
+    for(const u of mine){
       const v=lagView(u);
-      const bx=Math.round(u.x*cw-dot/2), by=Math.round(u.y*ch-dot/2);
-      // 161：先浅后深两道边——先铺 1px 米白，再压 1px 深灰，任何底色上都有轮廓
-      mctx.strokeStyle='rgba(240,236,214,.75)';mctx.lineWidth=1;
-      mctx.strokeRect(bx-1.5,by-1.5,dot+3,dot+3);
-      mctx.fillStyle=u.color;
-      mctx.fillRect(bx,by,dot,dot);
-      mctx.strokeStyle='rgba(12,16,14,.9)';mctx.lineWidth=1;
-      mctx.strokeRect(bx-.5,by-.5,dot+1,dot+1);   // 紧贴外沿的 1px 深框（落在格线上，不糊）
-      if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(bx-2,by-2,dot+4,dot+4);}
       if(v&&v.stale>0&&(Math.round(v.x)!==Math.round(u.x)||Math.round(v.y)!==Math.round(u.y))){
         mctx.globalAlpha=.55;mctx.strokeStyle=u.color;mctx.lineWidth=1;
-        mctx.strokeRect(Math.round(v.x*cw-dot/2)-.5,Math.round(v.y*ch-dot/2)-.5,dot+1,dot+1);   // 信使旧点：空心
+        mctx.strokeRect(Math.round(v.x*cw-dot/2)-.5,Math.round(v.y*ch-dot/2)-.5,dot+1,dot+1);
         mctx.globalAlpha=1;
       }
-      mctx.lineWidth=1;
     }
+    // 161 的两道描边（米白 + 深灰）照留，但整块画在填充之前、落在点外沿，
+    //   两条路径合成一处实现；主将的黄框也在这一层。
+    for(const u of mine){
+      const bx=Math.round(u.x*cw-dot/2), by=Math.round(u.y*ch-dot/2);
+      mctx.fillStyle='rgba(240,236,214,.85)';mctx.fillRect(bx-2,by-2,dot+4,dot+4);
+      mctx.fillStyle='rgba(12,16,14,.9)';mctx.fillRect(bx-1,by-1,dot+2,dot+2);
+      if(u===S.commander){mctx.strokeStyle='#f2d97a';mctx.lineWidth=1;mctx.strokeRect(bx-2.5,by-2.5,dot+5,dot+5);}
+    }
+    // 实心：己军按**真位置**画自己的颜色、整像素落笔。相邻 1 格的点会互相盖掉一部分，
+    //   但每支至少留一列，按颜色取点仍读得到是哪几支。
+    for(const u of mine){
+      const bx=Math.round(u.x*cw-dot/2), by=Math.round(u.y*ch-dot/2);
+      mctx.fillStyle=u.color;mctx.fillRect(bx,by,dot,dot);
+    }
+    // 簇数量：画在簇的右上方、点外侧。数字色 #f2d97a 与各队颜色相差很远，不干扰按色取点。
+    // 162 U1 补：字号必须按**屏上尺寸**反算。小地图后援是 240×180，手机 CSS 只有 94×70
+    //   （scale 0.39），写死 9px 落到屏上只有 3.5px——数字糊成一个黄点，手机上等于没有。
+    //   按 1/scale 反算成 10 CSS px，桌面仍是 9~10px。
+    const fpx=Math.max(9,Math.min(26,Math.round(10/Math.max(scale,.01))));
+    for(const c of clusters){
+      if(c.length<2)continue;
+      const cx=c.reduce((s,u)=>s+u.x*cw,0)/c.length, cy=c.reduce((s,u)=>s+u.y*ch,0)/c.length;
+      const lx=Math.round(cx+dot/2+3), ly=Math.round(cy-dot/2-fpx*0.25);
+      mctx.fillStyle='rgba(10,14,12,.9)';
+      mctx.fillRect(lx-2,ly-fpx,Math.round(fpx*0.72)+4,fpx+3);
+      mctx.font=`bold ${fpx}px "Microsoft YaHei UI",sans-serif`;mctx.textAlign='left';
+      mctx.fillStyle='#f2d97a';mctx.fillText(String(c.length),lx,ly);
+    }
+    mctx.lineWidth=1;
     const r=camRect();
     mctx.strokeStyle='#f0dc83';mctx.lineWidth=1.5;
     mctx.strokeRect(r.x/worldW()*W,r.y/worldH()*H,r.w/worldW()*W,r.h/worldH()*H);
@@ -2247,16 +2282,26 @@
         g.globalAlpha=1;
         continue;
       }
-      const v=lagView(u)||u;
-      g.globalAlpha=v.stale>0?.6:1;
-      g.fillStyle=u.color||'#478ac2';
-      g.beginPath();g.arc(mapOX+v.x*mapS,mapOY+v.y*mapS,3,0,Math.PI*2);g.fill();
-      if(u===S.commander){g.strokeStyle='#f2d97a';g.lineWidth=1.4;g.beginPath();g.arc(mapOX+v.x*mapS,mapOY+v.y*mapS,5.2,0,Math.PI*2);g.stroke();g.lineWidth=1;}
+      // 162 U2：全图己军一律用**真坐标**画实心点，自己的兵我知道在哪（160 U1 那条
+      //   只落到小地图，全图漏了）。原来读 lagView 的快照、画面外再降到 .6 透明，
+      //   压在营地底色上按严格色差（±6px、色差≤12）取点就是 0 像素——玩家看到的是
+      //   "全图上看不见营里的兵"。旧情报另画**空心虚线圈**，靠形状说"这是旧的"，
+      //   不靠把它压暗到读不出来。
+      const v=lagView(u);
+      const px=mapOX+u.x*mapS, py=mapOY+u.y*mapS;
       g.globalAlpha=1;
+      g.fillStyle=u.color||'#478ac2';
+      g.beginPath();g.arc(px,py,3,0,Math.PI*2);g.fill();
+      if(u===S.commander){g.strokeStyle='#f2d97a';g.lineWidth=1.4;g.beginPath();g.arc(px,py,5.2,0,Math.PI*2);g.stroke();g.lineWidth=1;}
+      if(v&&v.stale>0&&(Math.round(v.x)!==Math.round(u.x)||Math.round(v.y)!==Math.round(u.y))){
+        g.globalAlpha=.85;g.strokeStyle=u.color;g.lineWidth=1;g.setLineDash([2,2]);
+        g.beginPath();g.arc(mapOX+v.x*mapS,mapOY+v.y*mapS,4.2,0,Math.PI*2);g.stroke();
+        g.setLineDash([]);g.globalAlpha=1;
+      }
       // 名字挂在点的**右侧**（读起来是"这个点叫某某"）。开局八支挤在一处，
       //   与已画标签留 3px 余量，挨太近就跳过——否则八个名字会叠成一列黑条，
       //   反而看不清哪个名字对应哪个点（真机截图抓到的）。
-      const tx=mapOX+v.x*mapS, ty=mapOY+v.y*mapS;
+      const tx=px, ty=py;
       g.font='600 10px "Microsoft YaHei UI",sans-serif';g.textAlign='left';
       const tw=textWidth(g,u.name)+6;
       const box={x:tx+5,y:ty-6,w:tw,h:12};
@@ -2412,6 +2457,55 @@
     // 滚轮什么都不做，但必须**拦住**默认行为：不拦就会把整页滚走，玩家以为地图动了
     canvas.addEventListener('wheel',e=>{ if(e.preventDefault)e.preventDefault(); },{passive:false});
   }
+
+  // ── 162 U3：游戏表面不弹原生菜单、不产生文本选区 ────────────────────
+  // 现象（_probe162_ctrlmenu.js 实测）：画布右键／Ctrl+右键都弹原生菜单（defaultPrevented=false）；
+  //   Ctrl+拖选能选中页面文字（"冷兵器战术指"）——菜单里于是多了"复制"，手感就是
+  //   "按住 Ctrl 一动鼠标就弹菜单"。根因：全仓没有 contextmenu 拦截，页面文字可选。
+  // 判据：四种手势「未拦住的 contextmenu 0 处、产生文本选区 0 处」。
+  // 162 修：node 测试沙箱的 document 是**最小桩**（只有 addEventListener 等），没有
+  //   `querySelector`——U3 第一版直接调，六套（base/command/smoke/morale/tactic/aware）
+  //   在模块初始化时就抛 `document.querySelector is not a function`，一套都跑不起来。
+  //   界面接线一律先判能力再挂，这与下面 `if(document.addEventListener)` 是同一条规矩。
+  if(document&&document.querySelector){
+  const editableTarget=t=>{
+    for(let e=t;e&&e!==document;e=e.parentNode)
+      if(/^(INPUT|TEXTAREA|SELECT)$/.test((e&&e.tagName)||'')||e.isContentEditable)return true;
+    return false;
+  };
+  // 只拦游戏表面（.app 含 #map/#minimap，另有浮层 #mapOverlay），
+  // 说明弹窗、开屏这些不在作业单范围内，右键照旧能用。
+  const surfaces=[document.querySelector('.app'),document.getElementById('mapOverlay')].filter(Boolean);
+  for(const el of surfaces){
+    // 输入框放行（右键粘贴还要能用），其余一律拦。将来"右键下令"接在这一处。
+    el.addEventListener('contextmenu',e=>{
+      if(!editableTarget(e.target)&&e.preventDefault)e.preventDefault();
+    });
+    // 全时段禁选：判据要求 Ctrl+拖选也不产生选区，不只是 PTT 期间。
+    el.addEventListener('selectstart',e=>{
+      if(!editableTarget(e.target)&&e.preventDefault)e.preventDefault();
+    });
+  }
+  for(const el of [document.querySelector('.app'),document.getElementById('mapOverlay')]){
+    if(el&&el.style){el.style.webkitUserSelect='none';el.style.userSelect='none';}
+  }
+  if(cmdInput&&cmdInput.style){cmdInput.style.webkitUserSelect='text';cmdInput.style.userSelect='text';}
+  // PTT 期间给 body 挂 is-talking，按下那刻清一次选区。这里只管界面状态，
+  // 麦克风与播报互斥归 voice 线的 press/release，不碰。
+  const pttBtns=[document.getElementById('voiceBtn'),document.getElementById('mMic')].filter(Boolean);
+  const pttOn=()=>{
+    document.body.classList.add('is-talking');
+    try{const s=window.getSelection();if(s&&s.removeAllRanges)s.removeAllRanges();}catch(_){}
+  };
+  const pttOff=()=>document.body.classList.remove('is-talking');
+  for(const b of pttBtns){
+    b.addEventListener('pointerdown',pttOn);
+    ['pointerup','pointerleave','pointercancel','blur'].forEach(ev=>b.addEventListener(ev,pttOff));
+    b.addEventListener('keydown',e=>{if(e.key===' '||e.key==='Enter')pttOn();});
+    b.addEventListener('keyup',e=>{if(e.key===' '||e.key==='Enter')pttOff();});
+  }
+  }   // ← if(document&&document.querySelector) 的收尾（162 U3）
+
   if(document.addEventListener){
     document.addEventListener('keydown',e=>{
       const tag=(e.target&&e.target.tagName)||'';

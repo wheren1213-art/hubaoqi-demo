@@ -2229,11 +2229,26 @@
   function orderMove(unit,x,y){
     // 124：玩家点名要去某处＝脱离跟随（语音/打字都算）。
     followDetach(unit);
+    // 162（②）：玩家亲手下的移动令**就是取消冲锋**。原来不清 charge，`chargeTick` 每
+    //   `CHARGE.REPUSH` 秒用旧方向 `driveStep` 重铺一次路，把刚下的移动令顶掉——
+    //   实测「交战中还挂着冲锋 → 去北营」6 秒净走 **-10.4 格**（往敌人那边去了）。
+    if(unit.charge)chargeStop(unit,null);
     // 122：先记"下这道令的时候它是不是正被咬住"——下面几行会把 targetId/state 改掉。
     const engagedNow=willStand(unit);
-    const path=findPath(unit,sxOf(unit),syOf(unit),x,y);
+    const sx0=sxOf(unit), sy0=syOf(unit);
+    let path=findPath(unit,sx0,sy0,x,y);
+    let dstX=x, dstY=y;
     // 75：目标格有友军**不再**是拒绝的理由（同格上限 CAP，见 OVERLAP）；
     //   站不下的两种情形是：地形走不通、目标格有敌人或友军已站满。
+    // 162（②）：落点站不下时**不再判死**。混战里点地面，落点十有八九被某一支占着，
+    //   回一句「无法到达」然后什么都不做——玩家的读法就是"我叫它走，它不动"。
+    //   改成就地找最近的空格走过去，并说清改到哪一格（与 orderDefend 的"就地驻守"同一个道理）。
+    if(path===null){
+      const alt=nearFreeTile(unit,sx0,sy0,x,y,2);
+      if(alt){dstX=alt.x;dstY=alt.y;path=alt.path;
+        toast(`第 ${x+1} 列、第 ${y+1} 行站不下${inside(x,y)?`（${names[tileOf({x,y})]}）`:''}，改到第 ${dstX+1} 列、第 ${dstY+1} 行。`);
+      }
+    }
     if(path===null){toast(`无法到达（${inside(x,y)?names[tileOf({x,y})]:'地图外'}）：路径受地形限制，或目标格有敌军、友军已站满。`);return false;}
     unit.rallyId=null;unit.syncId=null;
     if(path.length===0){unit.path=[];unit.targetId=null;unit.order='MOVE';unit.hold=null;unit.state='待命';toast(`${unit.name}已在目标位置。`);return true;}
@@ -2246,15 +2261,35 @@
     //   只对 MOVE 开：ADVANCE（扫荡）与 DEFEND（驻守）站住打是本分，不动。
     unit.breakout=engagedNow;     // 每道移动令重新判，不吃上一道的旧标记
     toast(engagedNow
-      ?`${unit.name}脱离接触，强行前往第 ${x+1} 列、第 ${y+1} 行。`
-      :`${unit.name}正前往第 ${x+1} 列、第 ${y+1} 行。`);
+      ?`${unit.name}脱离接触，强行前往第 ${dstX+1} 列、第 ${dstY+1} 行。`
+      :`${unit.name}正前往第 ${dstX+1} 列、第 ${dstY+1} 行。`);
     return true;
+  }
+  // 162（②）：落点站不下（有敌军、友军站满、地形走不通）时，找最近的能站的一格。
+  //   半径 2 以内按距离由近到远试，第一次成功就停。只在失败时进入，正常下令一次 A* 都不多跑。
+  function nearFreeTile(unit,sx,sy,tx,ty,R){
+    const cand=[];
+    for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){
+      if(!dx&&!dy)continue;
+      const x=tx+dx,y=ty+dy;
+      if(!inside(x,y))continue;
+      if(x===sx&&y===sy)continue;          // 起点不算"改到别处"
+      cand.push([x,y,Math.hypot(dx,dy)]);
+    }
+    cand.sort((a,b)=>a[2]-b[2]);
+    for(const [x,y] of cand){
+      const p=findPath(unit,sx,sy,x,y);
+      if(p&&p.length)return {x,y,path:p};
+    }
+    return null;
   }
   function orderDefend(unit,x,y){
     // 目标就是脚下这一格：不必寻路。这不只是省一次 A*——"原地驻守"最常见的失败
     //   恰在这里：同格的另一支部队（或半格站位取整到同一格）会让 findPath 判"目标格被占"，
     //   于是"就地驻守"回一句"无法到达"，人被留在原来的命令里（73 探针实测）。
     const here=sxOf(unit)===x&&syOf(unit)===y;
+    // 162（②）：驻守也是玩家明令，同样取消冲锋——否则 chargeTick 会用旧方向把人推回敌群。
+    if(unit.charge)chargeStop(unit,null);
     const path=here?[]:findPath(unit,sxOf(unit),syOf(unit),x,y);
     if(path===null){toast(`无法到达（${inside(x,y)?names[tileOf({x,y})]:'地图外'}）：路径受地形限制或目标格被占用。`);return false;}
     unit.rallyId=null;unit.syncId=null;unit.goal=null;
@@ -2380,15 +2415,23 @@
       }
       // 出击：射程内没有，就看**视野内**最近的敌人，看见了就压上去（上司：追到看不见为止）。
       else if(posture===POSTURE.SORTIE){
-        const foe=pickSortieFoe(u);
+        // 162（②）：**落后太远先归队**。原来只要视野里有敌人就压上去，与离主将多远无关——
+        //   实测「枪兵队乙向我移动」在 67 格外被解析成 FOLLOW 之后，它盯住身边那支敌兵不放，
+        //   6 秒只往主将方向挪了 1.8 格。出击的本意是"主将带队压上去时别掉队"，
+        //   不是"落单 60 格也要先打完眼前这一支"。超过归队阈值就只归队、不看敌人。
+        const dLead=distance(u,t);
+        const canSortie=dLead <= (u.goal.keepDist||FOLLOW.RING)+FOLLOW.SORTIE_GAP;
+        const foe=canSortie?pickSortieFoe(u):null;
         if(foe){
           u.targetId=foe.id;
           if(u.goal.sortie!==foe.id){u.goal.sortie=foe.id;u.path=[];}   // 换了目标才重铺
           if(!u.path.length)sortieChase(u,foe);
-          u.state=u.path.length?'出击':'追击受阻';
-          return;
+          // 162（②）：铺不到路（`findAttackPath` 返回空——敌就贴着、已经在射程里）
+          //   **不 return**，让它掉到下面的归队分支去走。原来这里直接 return，
+          //   部队会钉在原地一直报"追击受阻"，玩家的每一道令都像没生效。
+          if(u.path.length){u.state='出击';return;}
         }
-        u.goal.sortie=null;   // 视野里没人了：清目标，回去跟队
+        u.goal.sortie=null;   // 追不上／视野里没人：清目标，回去跟队
       }
     }
     if(!pressing)u.targetId=null;    // 161：接敌赶路时别把刚设的目标又抹掉
@@ -2832,6 +2875,8 @@
     detachFollow(list);                                  // 124：群体命令同样优先于跟随
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     if(!live.length){toast('选中的部队已阵亡或正在溃退，无法受命。');return {n:0,failed:0};}
+    // 162（②）：群体命令同样取消冲锋（理由同 orderMove：chargeTick 会把新路径顶掉）
+    for(const u of live)if(u.charge)chargeStop(u,null);
     if(opts.strictSingle&&live.length===1){
       if(kind==='RALLY'){toast('集结需要至少两支可用部队；单独一支直接用移动即可。');return {n:0,failed:0};}
       const ok=kind==='DEFEND'?orderDefend(live[0],cx,cy):orderMove(live[0],cx,cy);
@@ -3029,6 +3074,10 @@
     SETTLE: 1.0,      // 主将连续静止超过这么久才收拢（免得他一步一停时部队来回抽动）
     LAG: 1.0,         // 主将还在走时，落后超过 keep+LAG 就重铺路径。松到 3 会走三步停一步
     TICK: 0.3,        // 多久扫一次（与 A* 重算节奏同量级，不必每帧扫）
+    // 162（②）：落后超过 keep+SORTIE_GAP 就不再"出击"，先归队。
+    //   出击是"主将带队压上去时别掉队"，不是"落单 60 格也要先打完眼前这一支"。
+    //   取 10 格：队形最外圈（MAX_R=8）之外才算掉队，正常行军不会被误判成掉队。
+    SORTIE_GAP: 10,
   };
   let followOn = false, followClock = 0;
   let followSince = -1e9;   // 161：领军打开的时刻，见 followFree
