@@ -28,9 +28,19 @@
   // recorder.js 本身不碰 SIM/UI，只收这里递过去的数据——分层照旧。
   let recHook = null;
   let recSettle = null;   // 68：到点把 post 快照贴回最后一条记录（由 tick 每帧问一次）
+  let recEnded = false;   // 166：胜负只判一次，交给记录器落盘（不下载、不弹窗）
   try {
-    if (globalThis.REC && REC.enabled()) {
-      REC.start({ build: BUILD, seed: SIM.SEED });
+    if (globalThis.REC) {
+      // 166：本机默认记、线上默认不记。口径与 voice_wire.js 的 LOCAL_HOSTS 一致，
+      //   这里只负责判定并传进去；?rec=0/1 在 recorder.js 里优先。
+      const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]'];
+      let host = '';
+      try { host = String(location.hostname || '').replace(/^\[|\]$/g, ''); } catch (_) { }
+      const local = LOCAL_HOSTS.some(h => h.replace(/^\[|\]$/g, '') === host);
+      const recOn = REC.start({ build: BUILD, seed: SIM.SEED, local });
+      if (recOn) {
+      // 三处装配点之一：页面关闭/刷新时把进行中的局标成"未完成"落盘。
+      try { window.addEventListener('beforeunload', () => { try { REC.unload(); } catch (_) { } }); } catch (_) { }
       const snap = () => {
         try {
           return {
@@ -77,6 +87,7 @@
           postAt = SIM.simTime; postDue = SIM.simTime + POST_AFTER;
         }
       };
+    }
     }
   } catch (_) { recHook = null; }   // 记录器出任何问题都不许影响下令
 
@@ -138,6 +149,10 @@
   CMD.wire({sim:SIM,ui:UI,rec:recHook});
   COMMANDER.wire(SIM);
   UI.boot();
+  // e″ 音效层（164，共用面唯一一处）：纯表现层，只读 SIM/SPEECH/CMD 不反写。
+  //   顶层零副作用，所有能力访问都在 SFX.attach() 里判过；沙箱里没 AudioContext 就静默无声。
+  //   放箭音由它读 d 线的 SIM.drainShotSounds()（只读第二队列），不碰 ui 在取的 drainShots()。
+  try { if (typeof SFX !== 'undefined' && SFX && typeof SFX.attach === 'function') SFX.attach({ SIM, SPEECH, CMD }); } catch (_) {}
 
   // ── b 层兜底的提示通道：semantic.js 不碰 UI，由装配层把它的说明接到界面 ──
   // 这个钩子必须在这里（同步）设好：semantic.js 是 ES module，一定在本文件之后执行；
@@ -337,6 +352,12 @@
     // 68：执行正确率的取证——到了"命令后 3 个模拟秒"就把战场真值贴回那条记录。
     //   放在这里是因为只有装配层知道"SIM 的钟走到哪了"，recorder 本身不认时间。
     if(recSettle)recSettle(false);
+    // 166 三处装配点之二：胜负判定那一刻只落盘，不下载、不弹窗。
+    //   SIM.result / resultWhy / simTime 都是现成只读 getter，不需要 sim.js 加出口。
+    if(!recEnded && SIM.result){
+      recEnded=true;
+      try { if(globalThis.REC) REC.finish({result:SIM.result,why:SIM.resultWhy,t:SIM.simTime}); } catch(_){}
+    }
     // 营地可以是 0 处（55：营地数是地图数据，不是常量）。这里原来直接读 `SIM.site.progress`，
     //   空营地地图上第一帧就 null.progress 抛异常，requestAnimationFrame 断掉 → 整局卡在开局。
     // 122：交战中要一直重画——呼吸框与掉血数字是帧动画，只靠 changed 会卡在半空。

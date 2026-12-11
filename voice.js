@@ -468,6 +468,29 @@
         return typeof env.getUserMedia === 'function' && typeof env.AudioContext === 'function';
       },
       status() { return state; },
+      // 162 V1：麦克风**实际生效**的参数。constraints 是我们"要"的，getSettings 是浏览器"给"的，
+      //   两者经常不一致——尤其 echoCancellation，手机端会悄悄按设备能力关掉。
+      //   软件层的互斥全建立在"对方的声音已经被 AEC 压下去"这个前提上，前提不成立就要换办法
+      //   （按下后固定丢弃前 N 毫秒）。所以真机取证必须能读到这个值，不能只报我们请求了什么。
+      micSettings() {
+        try {
+          if (!micStream || typeof micStream.getAudioTracks !== 'function') return null;
+          const t = micStream.getAudioTracks()[0];
+          if (!t || typeof t.getSettings !== 'function') return null;
+          const s = t.getSettings() || {};
+          const tri = v => (typeof v === 'boolean' ? v : null);   // 设备没报就记 null，别当成 false
+          return {
+            live: t.readyState === 'live',
+            label: t.label || '',
+            sampleRate: s.sampleRate || 0,
+            channelCount: s.channelCount || 0,
+            echoCancellation: tri(s.echoCancellation),
+            noiseSuppression: tri(s.noiseSuppression),
+            autoGainControl: tri(s.autoGainControl),
+            requested: Object.assign({}, opt.micConstraints),
+          };
+        } catch (_) { return null; }
+      },
       lastError() { return lastError; },
       lastText() { return lastText; },
       isRecording() { return collecting; },

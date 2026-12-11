@@ -35,6 +35,10 @@
   let current = null;            // 正在念的条目 {u, left, startedAt}
   let queue = [];                // 待念 [{u, at}]
   let watchdog = 0;              // 看门狗定时器（Chrome 的 TTS 有挂死 bug）
+  // 162 V1：起止事件的**旁听者**。只读——它不改队列、不改状态、抛错也被吞掉。
+  //   存在的理由：真机上要判「识别窗口 ∩ 播报窗口 = 0」，就必须有播报的真实起止时刻。
+  //   从外面轮询 speaking() 只能得到"某一刻在不在念"，拿不到区间，也算不出重叠多少毫秒。
+  let observe = null;
   let now = 0;                   // 本层自己的钟（毫秒），由 tick 累加
   let micOn = false;             // PTT 录音中
   let off = false;               // 玩家关了语音
@@ -227,11 +231,13 @@
     current = { u: u, startedAt: now, text: say };
     lastSaid.set(u.key || ('#' + u.id), now);
     log.spoken.push({ id: u.id, kind: u.kind, text: say, at: now });
+    if (observe) { try { observe({ type: 'speak-start', id: u.id, kind: u.kind, text: say }); } catch (_) { } }
     let settled = false;
     const settle = () => {
       if (settled) return;
       settled = true;
       current = null;
+      if (observe) { try { observe({ type: 'speak-end', id: u.id, kind: u.kind, text: say }); } catch (_) { } }
       if (u.needsAnswer) waitUntil = now + ANSWER_MS;   // 念完开麦等答
       // 立刻念下一句（不等下一帧，免得一句话之间空一拍）
       if (queue.length) pump();
@@ -297,6 +303,8 @@
       log.cut.push(cut);
       if (driver && driver.cancel) { try { driver.cancel(); } catch (_) {} }
       current = null;
+      // 被掐断的那一句同样要有"结束"事件，否则取证时看到的是一段永远不收口的播报窗口
+      if (observe) { try { observe({ type: 'speak-cut', id: cut.id, text: cut.text, why: why }); } catch (_) { } }
     }
     if (driver && driver.cancel) { try { driver.cancel(); } catch (_) {} }
     if (watchdog) { try { clearTimeout(watchdog); } catch (_) {} watchdog = 0; }
@@ -355,9 +363,15 @@
     // 测试用：直接读内部状态，不参与运行逻辑
     _now: function () { return now; },
     _setDriver: function (d) { driver = d; },
+    // 162 V1：旁听播报的起止（speak-start / speak-end / speak-cut）。只允许一个，传 null 取消。
+    //   返回上一任，便于探针在同一页面里换人而不丢原来的。
+    setObserver: function (fn) { const prev = observe; observe = typeof fn === 'function' ? fn : null; return prev; },
     _estimate: estimate,
     _cutAt: cutAt,
     __micOn: function () { return micOn; },
+    // 164：公开的只读别名。sfx 线与取证探针只问"手是否按着"，不该碰 __ 前缀的内部口。
+    //   行为与 __micOn 完全相同；测试仍用 __micOn，两者永远一致。
+    isMicOn: function () { return micOn; },
     ANSWER_MS: ANSWER_MS,
     QUEUE_CAP: QUEUE_CAP,
   };

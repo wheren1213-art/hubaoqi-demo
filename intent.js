@@ -1591,8 +1591,20 @@
   function commandableUnits(){
     return api.sim.units.filter(u=>u.hp>0&&!u.isRouted&&u!==api.sim.commander);
   }
-  function unitChoiceOptions(){return commandableUnits().map(u=>({id:u.id,label:u.name}));}
-  function unitChoiceText(){return U.numbered(commandableUnits().map(u=>u.name));}
+  // 166：新编成追问时按**武将**列（本部支 id → label 用武将名）；
+  //   选了本部支后 cmdResolveUnits 会给本部支，再由 expandGroups 展开整组。
+  function choiceGenerals(){
+    if(!newGroups())return null;
+    const out=[];
+    for(const u of commandableUnits()){
+      if(u.role!=='leader')continue;
+      if(isCommanderGroup(u.group))continue;
+      out.push({id:u.id,label:generalName(u)||String(u.name||'').replace(/部.*$/,'')});
+    }
+    return out.length?out:null;
+  }
+  function unitChoiceOptions(){return choiceGenerals()||commandableUnits().map(u=>({id:u.id,label:u.name}));}
+  function unitChoiceText(){const g=choiceGenerals();return g?U.numbered(g.map(x=>x.label)):U.numbered(commandableUnits().map(u=>u.name));}
   // 追问清单里主将队不在可选名单里（它只能手动控制），但要单独说明一句，
   // 免得玩家数着屏幕说"一队"却指不到那支看得见的队伍。
   function commanderOnlyNote(){
@@ -1601,6 +1613,92 @@
   }
   const CN_ORD=['零','一','二','三','四','五','六','七','八','九','十'];
   function cnOrdinal(n){return CN_ORD[n]!=null?CN_ORD[n]:String(n);}
+  // ── 166：武将组（新编成才有 group；旧 8 支数据一律不走下面这些路径）────────
+  // §0：每方三组、本部支 role='leader'、成员 u.group；主将组不受文字/语音命令。
+  // 全部判据都先问 hasGroups()——d 线编成没落地时，行为与 158 一字不差。
+  function hasGroups(){ return api.sim.units.some(u=>!!u.group); }
+  // 166：只有"组上有真武将"（名字＝`<武将名>部·<兵种>`）的图才走整组/追问/旧名拦截。
+  //   没有武将身份的图（`?map=gen` 的编成还是旧名）继续按单支走 158 的老路——
+  //   名字没换就把主语规则先换上去，玩家会连「枪兵队乙去北桥」都发不出去。
+  function newGroups(){ return hasGroups() && (!api.sim.hasNamedGenerals || api.sim.hasNamedGenerals()); }
+  function groupOf(u){ return u&&u.group?u.group:null; }
+  function groupMembers(gid){ return api.sim.units.filter(u=>u.group===gid); }
+  function groupLeader(gid){ return api.sim.units.find(u=>u.group===gid&&u.role==='leader')||null; }
+  function isCommanderGroup(gid){ const c=api.sim.commander; return !!(c&&gid===c.group); }
+  function generalName(u){
+    const gid=groupOf(u); if(!gid)return null;
+    const L=groupLeader(gid); if(!L)return null;
+    return L.person||String(L.name||'').replace(/部.*$/,'')||null;
+  }
+  // 点名武将（或组内任一支）→ 展开成整组三支；溃退的剔除，并写进回执说明。
+  function expandGroups(list,cmd){
+    if(!newGroups())return list;
+    const out=[],skipped=[],seen=new Set();
+    for(const u of list){
+      const gid=groupOf(u);
+      if(!gid||isCommanderGroup(gid)){ if(!seen.has(u)){seen.add(u);out.push(u);} continue; }
+      for(const m of groupMembers(gid)){
+        if(seen.has(m)||m.hp<=0)continue;
+        seen.add(m);
+        if(m.isRouted){skipped.push(m);continue;}
+        out.push(m);
+      }
+    }
+    if(skipped.length){
+      cmd.__groupSkipped=skipped;
+      const notes=[];
+      for(const s of skipped){
+        const g=generalName(s)||'将军';
+        const n=`${g}部的${s.type||'部队'}还在溃散，没跟上`;
+        if(notes.indexOf(n)<0)notes.push(n);
+      }
+      for(const n of notes)if(cmd.unsupported.indexOf(n)<0)cmd.unsupported.push(n);
+    }
+    return out;
+  }
+  // 旧部队名（枪兵队乙/二队/#N）→ §0：不执行，提示点将军名字。
+  function legacyNameCheck(cmd,src){
+    if(!newGroups())return null;
+    const ids=cmd.unitIds||[];
+    const seq=ids.some(x=>typeof x==='string'&&/^#\d+$/.test(x));
+    const old=/[枪弓骑]兵队[乙丙丁]|[乙丙丁]队|[一二三四五六七八九]队|第[一二三四五六七八九][队支]/.test(src);
+    if(!seq&&!old)return null;
+    const msg='请点将军的名字，比如「张飞去北桥」。旧的部队名和编号这一版不认了。';
+    emit(src,msg);
+    return {status:'FAILED',interp:'',feedback:msg};
+  }
+  // 武将本部阵亡 → 不能再被点名（§5），他的两队由 d 层处理，这里只回执。
+  function deadGeneralCheck(cmd,src){
+    if(!newGroups())return null;
+    for(const id of cmd.unitIds||[]){
+      const u=api.sim.units.find(x=>x.id===id);
+      if(!u||u.role!=='leader'||u.hp>0)continue;
+      if(groupOf(u)&&isCommanderGroup(u.group))continue;   // 主将阵亡照旧终局，不走这条
+      const g=u.person||String(u.name||'').replace(/部.*$/,'');
+      const msg=`${g}没了，他的两队往回跑了。`;
+      emit(src,msg);
+      return {status:'FAILED',interp:'',feedback:msg};
+    }
+    return null;
+  }
+  // 兵种词主语（骑兵/弓兵/枪兵，b 层展开成多支跨组同兵种）→ 追问"哪位将军的X？"
+  function groupWordClarify(cmd,raw,src){
+    if(!newGroups()||!raw.length||(cmd.unitIds||[]).indexOf('ALL')>=0)return null;
+    const gs=new Set(raw.map(u=>u.group).filter(g=>g&&!isCommanderGroup(g)));
+    if(gs.size<2)return null;
+    const types=[...new Set(raw.map(u=>u.type).filter(Boolean))];
+    if(types.length!==1)return null;
+    const type=types[0],opts=[];
+    for(const g of gs){
+      const L=groupLeader(g);
+      if(L&&groupMembers(g).some(m=>m.type===type&&m.hp>0&&!m.isRouted))
+        opts.push({id:L.id,label:`${generalName(L)||'将军'}部的${type}`});
+    }
+    if(opts.length<2)return null;
+    const q=`哪位将军的${type}？当前可选：${U.numbered(opts.map(o=>o.label))}。`;
+    cmdClarify(cmd,q,src,opts);
+    return {status:'CLARIFY',interp:'',feedback:q};
+  }
   function cmdResolveUnits(cmd){
     if(cmd.unitIds.includes('ALL'))return api.sim.units.filter(u=>u.hp>0);
     const pool=commandableUnits();
@@ -1649,6 +1747,22 @@
       emit(src,msg);
       return {status:'FAILED',interp:'',feedback:msg,violation:bad};
     }
+    // 166：b 只交「哪位将」（`leaderId`）与「全部副将」（`allDeputies`），**不认识部队结构**；
+    //   把它翻成执行主语是 c 的唯一接口。合并当天实测：这一段原来不存在——b 给了 leaderId、
+    //   c 只读 unitIds（而 b 已经清空它），于是「张飞去北桥」按"画面内全部"执行成 8 支。
+    //   参数也各写各的：两条线的探针都绿，因为各自造了各自形状的数据。
+    //   放在 cmdValidate 之后：上面那道只管"id 在不在表里"，主语归一属于执行层的事。
+    if(cmd.leaderId && !(cmd.unitIds||[]).length){
+      // 「全军跟着张飞」这类：真正的宾语是**那位将**（b 只交了 leaderId，被跟随者字段空着），
+      //   执行者是"全军"（两员副将）。不补这一条，FOLLOW 会退化成"只点名了被跟随者"，
+      //   回一句「护卫这事得说两头」——而玩家明明说了两头。
+      //   「张飞跟着我」不带这一条：锚点是主将本人（followAnchor），主语才是那位将。
+      if(cmd.action==='FOLLOW' && !cmd.followAnchor){
+        cmd.followId=cmd.leaderId;
+        cmd.unitIds = cmd.allDeputies ? ['ALL'] : [cmd.leaderId];
+      } else cmd.unitIds=[cmd.leaderId];
+    }
+    if(cmd.allDeputies && !(cmd.unitIds||[]).length) cmd.unitIds=['ALL'];
     // 战术词判定（70）：b 层只标了"玩家说了什么"，"现在做不做得到"在这里判。
     //   必须在任何执行器调用之前——capture 放过去就是把活人打死，
     //   这不是"执行得不够好"，是执行结果和玩家说的那句话相反。
@@ -1674,7 +1788,17 @@
       }
     }
     // 缺件校验，一次只问一件，按 部队 → 地点 → 目标 的顺序
-    let list=cmdResolveUnits(cmd);
+    // 166：武将组三道检查放在主语解析之后、画面回退之前——
+    //   旧名/阵亡直接挡回，兵种词按武将追问；都只对有 group 的新编成生效。
+    if(newGroups()){
+      const dead=deadGeneralCheck(cmd,src); if(dead)return dead;
+      const old=legacyNameCheck(cmd,src);  if(old)return old;
+    }
+    const rawSubject=cmdResolveUnits(cmd);
+    if(newGroups()){
+      const ask=groupWordClarify(cmd,rawSubject,src); if(ask)return ask;
+    }
+    let list=expandGroups(newGroups()?rawSubject:cmdResolveUnits(cmd),cmd);
     // ── 短令的作用范围（62 定规矩、63 扩到全部动作）──────────────────────
     // 「放箭」「冲锋」「往前走」「原地驻守」「撤」「戒备」这种**没点名**的口令，
     //   是对**画面里的部队**喊的；画面外的部队听不见，要调它必须报名字（"弓兵队放箭"）。
@@ -1753,8 +1877,12 @@
     //   **必须放在这里**，不能放在 `cmdResolveUnits` 那一步：上面几条回退
     //   （分兵取全部、战斗口令取画面内全部、沿用的上一条、选中）会重新把部队填满，
     //   早剔等于白剔——「全军去北桥」正好走的就是"画面内全部"这条回退。
-    if(sim.commander && list.indexOf(sim.commander)>=0){
-      list=list.filter(u=>u!==sim.commander);
+    // 166：新编成下剔除**整个主将组**（本部＋他带的两支，§0 主将组不受文字/语音命令）；
+    //   旧数据没有 group，仍只剔主将队那一支，158 行为不变。
+    const cg=newGroups()?groupOf(sim.commander):null;
+    const inCommandGroup=u=>u===sim.commander||(cg&&u.group===cg);
+    if(sim.commander && list.some(inCommandGroup)){
+      list=list.filter(u=>!inCommandGroup(u));
       // 158：回执要说清实际受令的是谁——主将队没算在内，副将据此在称呼后标一句。
       list.__excludedCommander=true;
       if(!list.length){
@@ -2093,6 +2221,13 @@
         //   走射程分支的话，身边没敌人就回"视野里没有敌军"，而玩家说的是"去北桥打"。
         //   交给下面 `!foe&&lm` 那条（到点即战：沿途接敌、到点打射程内、无敌则驻守）。
         if(!foe&&cmd.arrow&&!lm){
+          // 166 §3.3：武将组里没有弓兵却喊"放箭"，明说放不了，不静默跳过。
+          if(hasGroups()&&!list.some(u=>u.type==='弓兵')){
+            const g=generalName(list[0]);
+            const msg=`${g?`${g}部`:'这一组'}没有弓兵，放不了箭。`;
+            emit(src,msg);
+            return {status:'FAILED',interp:'',feedback:msg};
+          }
           // 102：只射**迷雾里认得的**敌人。以前只判距离，弓兵能隔着山脊打一支
           //   玩家看不见的敌人，回执还把它的名字和距离念出来（审查实测：迷雾 0 条仍报"197.2 格"）。
           const known=knownFoes();
@@ -2395,6 +2530,28 @@
       units:handles.sim.units.map(u=>({id:u.id,name:u.name,aliases:(u.aliases||[]).slice(),
         role:u.role||null,person:u.person||null,type:u.type||null})),
       enemies:handles.sim.enemies.map(e=>({id:e.id,name:e.name,role:e.role||null,person:e.person||null})),
+      // 166：武将表——b 层「只认这是哪位将」的唯一来源。**这里现取、不另建别名表**：
+      //   组的本部支就是武将本人（`leader` 挂在它身上），称呼四字段照 83 的生成规则带过去。
+      //   合并当天实测：这张表原来根本没注入，于是 REG.leaders 恒空、b 的主语改写整段不生效，
+      //   「张飞去北桥」被当成"画面内全部"执行了 8 支（b 的探针自己注入了一份表，所以是绿的）。
+      //   **只在"名字已经换成 `<武将名>部·<兵种>`"的图上开**：166 的主语规则与本单的命名词是一套，
+      //   一半一半会出事——`?map=gen` 的编成还是「枪兵队乙」这种旧名，却按"旧名不认"去拒，
+      //   玩家说什么都不动。核对的依据就是名字本身，不再另加开关（加开关就会两处各说一次）。
+      leaders:(function(){
+        if(typeof handles.sim.groupsOf!=='function')return [];
+        const all=Array.isArray(handles.sim.allUnits)?handles.sim.allUnits
+          :handles.sim.units.concat(handles.sim.enemies);
+        const heads=handles.sim.groupsOf().map(g=>{
+          const u=(g.leaderUnit&&all.find(x=>x.id===g.leaderUnit))||null;   // 敌方本部支在 enemies 里
+          return u&&u.leader&&u.leader.alive!==false?u:null;
+        }).filter(Boolean);
+        if(!heads.length||!heads.every(u=>/部·/.test(u.name||'')))return [];
+        return heads.map(u=>{
+          const L=u.leader;
+          return {id:u.id, name:L.name||null, courtesy:L.style||null,
+                  rank:L.rank||null, title:L.title||null, side:u.team, group:u.group||null};
+        });
+      })(),
       // 83：主将画面（`viewTiles()` 折出来的格范围）+ 友军此刻的站位。地名分不开时按这两样收窄——
       //   62 定的"短令只对画面内部队有效"用的是同一个矩形，这里只是让地名也认同一套坐标。
       //   **两样都必须传函数**：相机每帧在跟主将、部队每帧在走，快照会在玩家转头的瞬间过期。

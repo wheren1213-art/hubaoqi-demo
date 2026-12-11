@@ -159,10 +159,75 @@
     }
     return s;
   }
-  const HIT_LIFE = 210;       // 毫秒：弧线 120ms 扫完，之后淡出，210ms 收干净
+  // 163：展示层的确定性哈希（照 troop.js 的 hash01 口径），不碰 Math.random，
+  //   同一支部队同一帧永远得到同一相位，?seed= 回放不会漂。
+  function hash01(s){
+    let h=2166136261;
+    for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619);}
+    return ((h>>>0)/4294967296);
+  }
+  const HIT_LIFE = 140;       // 毫秒：163 ② 命中动作收得更快（原来是 210）
   const foeOf = u => (u.lastHitBy ? S.targetById(u.lastHitBy) : null);
-  let fxT0 = 0;               // 本帧时钟（draw 开头写）；drawUnitTag 里的呼吸用得到
+  // 163 ②：接触线＝"我这侧最靠前的兵"与"对面最靠前的兵"之间的中点，
+  //   不再用两簇中心的连线中点（探针对比过，中心中点与接触点差 0.21 格，
+  //   但一格 28px、兵身 8px，画在中心就是踩在一整队上，读不出哪两个兵在碰）。
+  function contactPoint(u, ax, ay, foe, px, py){
+    let base={x:ax,y:ay};
+    if(!foe||foe.hp<=0)return base;
+    const mine=TROOP.troopMen(u,ax,ay,u).filter(m=>!m.leader);
+    const theirs=TROOP.troopMen(foe,px,py,foe).filter(m=>!m.leader);
+    if(!mine.length||!theirs.length)return base;
+    const near=(list,tx,ty)=>list.reduce((best,m)=>{
+      const d=Math.hypot(m.x-tx,m.y-ty);return (!best||d<best.d)?{m,d}:best;
+    },null).m;
+    const a=near(mine,px,py), b=near(theirs,ax,ay);
+    return {x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+  }
+  let fxT0 = 0;               // 本帧时钟（draw 开头写）
   let lastMarks = [];         // 上一帧的刀光位置（只给测试看：钉住"打起来真画了刀光"）
+
+  // ── 163 ①：兵倒下留尸体。只在渲染层记账，不写回 sim ─────────────────
+  //   一个兵 200 血、一刀 10 点：掉 20 次才少一个兵，飘 '-10' 比兵消失快 20 倍，
+  //   所以飘字默认关，改成地上留一条灰影，读"谁在掉兵"不用看数字。
+  //   兵位顺序由 troop.js 的 cellsOf 固定，减员是尾部消失（已实测 3200→2600）；
+  //   万一哪天变成重排，这里也只按"上一帧这几处没人了"记，不会读错字段。
+  const CORPSE_TTL = 30000, CORPSE_MAX = 200;
+  const corpses = [];         // {x,y,t0,unitId,menIndex} 世界像素，位置冻结
+  const menPrev = new Map();  // u.id → [{x,y}...] 上一帧这一个簇的兵位
+  const routSeen = new Map(); // u.id → 第一次看到溃退的模拟时刻（散开幅度随时间涨）
+  const lastDrawn = new Map(); // u.id → 这一帧实际画出的兵位（只给验收读，不进 sim）
+  function trackMen(u, men, record){
+    if(!record||!u||u.hp<=0){ menPrev.delete(u&&u.id); return; }
+    const was=menPrev.get(u.id);
+    if(was&&men.length<was.length){
+      for(let i=men.length;i<was.length;i++){
+        corpses.push({x:was[i].x,y:was[i].y,t0:fxT0,unitId:u.id,menIndex:i});
+      }
+      if(corpses.length>CORPSE_MAX)corpses.splice(0,corpses.length-CORPSE_MAX);
+    }
+    menPrev.set(u.id,men.map(m=>({x:m.x,y:m.y})));
+  }
+  function drawCorpses(){
+    if(!corpses.length)return;
+    const B=TROOP.bodyOf?TROOP.bodyOf(S.commander||{}):TROOP.BODY;
+    const w=B*.9,h=Math.max(1.4,B*.24);
+    for(let i=corpses.length-1;i>=0;i--){
+      const c=corpses[i], age=fxT0-c.t0;
+      if(age>CORPSE_TTL){corpses.splice(i,1);continue;}
+      // 减少动态效果时留着倒地本身，但不再淡出（"只留倒地与静态剪影"）
+      ctx.globalAlpha=reducedMotion?.55:.55*(1-age/CORPSE_TTL);
+      ctx.fillStyle='#535a55';
+      ctx.fillRect(c.x-w/2,c.y-h/2,w,h);
+      ctx.fillStyle='#8c918a';
+      ctx.fillRect(c.x-w/2-1,c.y-h/2,1.4,h);
+      ctx.globalAlpha=1;
+    }
+  }
+  // 调试口：默认没有飘字；设 window.__FLOATERS__=true 或 localStorage.hbq.floaters='1' 才恢复
+  function floatersOn(){
+    if(typeof window!=='undefined'&&window.__FLOATERS__)return true;
+    try{return typeof localStorage!=='undefined'&&localStorage.getItem('hbq.floaters')==='1';}catch(_){return false;}
+  }
 
   // ── 156：把"实时坐标"与"滞后快照"这两套坐标接起来（只修接缝，不动机制）──────────
   //   画面里的友军画 `S.renderPos`（20Hz 步进＋帧间插值），走出画面改画 `S.reported()`
@@ -190,15 +255,43 @@
   //   每帧 drain 一次取走——d 那边也在攒（上限 32），两边都不会无界增长。
   //   **这里不读 anything 的判定字段**：箭飞多久、飞成什么样，都不影响命中与否，
   //   命中与否是 pushShot 那笔的 hit，原样传过来。
-  const SHOT_SPEED = 28;      // 格/秒：只影响"看起来有多快"，不是规则参数
-  const SHOT_MS = { min: 140, max: 260 };
   const SHOT_HIT_FLASH = 120; // 命中后目标处短闪的时长（毫秒）
   const ARROWS_MAX = 64;      // 界面侧队列上限（防"一帧没画"时攒爆）
-  const arrows = [];          // {x0,y0,x1,y1,team,hit,t0,dur}（世界像素 + 帧时钟）
+  const STUCK_TTL = 2000;     // 163 ④：没射中的箭插地 2 秒
+  const arrows = [];          // 世界像素 + 帧时钟；一条 pushShot 展开成一支齐射
+  const stuckArrows = [];     // 163 ④：没射中的箭插在地上
   const rmQuery = (typeof matchMedia === 'function') ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   let reducedMotion = false;  // 每帧重读一次：系统设置随时会改，缓存住就会一直错
 
-  // 取走这一帧的射击，转成"飞行中的箭"。没有 drainShots 就一帧都不取（旧版行为不变）。
+  // 按坐标找回发出这一箭的部队（pushShot 只带 from/to，没带 id）。
+  //   找回只为取兵位画齐射；命中与否仍只看 pushShot 传来的 hit，这里不判任何东西。
+  function unitNear(pt, team){
+    let best=null,bd=Infinity;
+    for(const u of S.allUnits){
+      if(team&&u.team!==team)continue;
+      const d=Math.hypot((u.cx==null?u.x:u.cx)-pt.x,(u.cy==null?u.y:u.cy)-pt.y);
+      if(d<bd){bd=d;best=u;}
+    }
+    return bd<=2?best:null;
+  }
+  function volleyEnds(target,cx,cy,n){
+    const T=S.TILE;
+    let bb=null;
+    if(target)bb=TROOP.troopBounds(target,cx,cy,target);
+    const out=[];
+    for(let i=0;i<n;i++){
+      const a=hash01(`shot#${cx}|${cy}|${i}|a`)*Math.PI*2;
+      const r=hash01(`shot#${cx}|${cy}|${i}|r`);
+      if(bb){
+        out.push({x:bb.x0+(bb.x1-bb.x0)*hash01(`shot#${cx}|${cy}|${i}|x`),
+                  y:bb.y0+(bb.y1-bb.y0)*hash01(`shot#${cx}|${cy}|${i}|y`)});
+      }else{
+        out.push({x:cx+Math.cos(a)*r*T*.75,y:cy+Math.sin(a)*r*T*.75});
+      }
+    }
+    return out;
+  }
+  // 取走这一帧的射击，展开成齐射。没有 drainShots 就一帧都不取（旧版行为不变）。
   function collectShots(){
     if(!S.drainShots) return;
     const bat=S.drainShots();
@@ -206,12 +299,34 @@
     const T=S.TILE;
     for(const s of bat){
       if(!s||!s.from||!s.to) continue;
-      const x0=(s.from.x+.5)*T, y0=(s.from.y+.5)*T, x1=(s.to.x+.5)*T, y1=(s.to.y+.5)*T;
-      const tiles=Math.hypot(x1-x0,y1-y0)/T;
-      const dur=Math.min(SHOT_MS.max,Math.max(SHOT_MS.min, tiles/SHOT_SPEED*1000));
-      arrows.push({x0,y0,x1,y1,team:s.team,hit:!!s.hit,t0:fxT0,dur});
+      const fromX=(s.from.x+.5)*T, fromY=(s.from.y+.5)*T;
+      const toX=(s.to.x+.5)*T, toY=(s.to.y+.5)*T;
+      const dist=Math.hypot(toX-fromX,toY-fromY);
+      const key=`${s.from.x},${s.from.y}>${s.to.x},${s.to.y},${s.team}`;
+      const n=5+Math.floor(hash01(key+'#n')*4);   // 5~8 支，一支也不掷骰子
+      const shooter=unitNear(s.from,s.team), target=unitNear(s.to);
+      let starts=[];
+      if(shooter){
+        // 弓兵队的后排兵位：按世界 y 倒序取后一半（阵型朝哪个方向都通用）
+        const men=TROOP.troopMen(shooter,fromX,fromY,shooter).filter(m=>!m.leader).sort((a,b)=>b.y-a.y);
+        starts=men.slice(Math.floor(men.length/2));
+      }
+      const ends=volleyEnds(target,toX,toY,n);
+      for(let i=0;i<n;i++){
+        const st=starts.length?starts[i%starts.length]:null;
+        const en=ends[i];
+        const x0=st?st.x:fromX+(hash01(key+'#x'+i)-.5)*T;
+        const y0=st?st.y:fromY+(hash01(key+'#y'+i)-.5)*T;
+        const dur=400+hash01(key+'#d'+i)*300;      // 400~700ms
+        arrows.push({x0,y0,x1:en.x,y1:en.y,team:s.team,hit:!!s.hit,t0:fxT0,dur,
+                     arc:Math.min(T*2.2,dist*.16),stuck:false});
+      }
     }
     if(arrows.length>ARROWS_MAX) arrows.splice(0,arrows.length-ARROWS_MAX);
+  }
+  function arrowPos(a,k){
+    return {x:a.x0+(a.x1-a.x0)*k,
+            y:a.y0+(a.y1-a.y0)*k-a.arc*4*k*(1-k)};   // 抛物线：两端贴地，中点最高
   }
 
   function centerOn(wx, wy){ cam.x = wx - canvas.width / cam.zoom / 2; cam.y = wy - canvas.height / cam.zoom / 2; clampCam(); }
@@ -579,10 +694,33 @@
   //   阵型会跨出本格（线阵约 1.4 格宽），按左上角锚定会让整队偏向左上。
   // 将领（含主将）占模板的第 4 号位，比兵大一圈、带金/银边——**部队没全灭它就一直在**。
   // 67：编制/队形整块归 troop.js（e1），本文件只读它，不再碰任何 `u.men / u.head`。
-  function drawCluster(u, ax, ay, d) {
+  function drawCluster(u, ax, ay, d, record) {
     // 158 D3：兵身随挤压同比缩（d 线提供的 bodyOf，8 → 6.8px）。d 线未合入时回退常量，
     //   两条线谁先合都不影响运行；兵心距由 troop.js 的模板管，这里只管画多大。
     const B = TROOP.bodyOf ? TROOP.bodyOf(u) : TROOP.BODY, men = TROOP.troopMen(u, ax, ay, d);
+    trackMen(u, men, record);
+    // 163 ⑤：溃退散跑与行军步伐只叠在**画出来的兵位**上，不写回 troopMen 的结果。
+    //   sim 里仍是一点一条记录。相位用 id+兵位号的哈希，不用 Math.random。
+    const routed=!!(d&&d.isRouted)&&!reducedMotion;
+    if(routed&&!routSeen.has(u.id))routSeen.set(u.id,S.simTime);
+    const march=!reducedMotion&&!routed&&!!(u&&u.path&&u.path.length);
+    const gait=(u&&u.type==='骑兵')?1.6:1;
+    const hd=(TROOP.headOf&&TROOP.headOf(u))||{x:1,y:0};
+    const ha=Math.atan2(hd.y,hd.x);
+    const drawn=men.map((m,i)=>{
+      let x=m.x,y=m.y;
+      if(routed){
+        const h=hash01(u.id+'#r'+i), t=Math.max(0,S.simTime-(routSeen.get(u.id)||S.simTime));
+        const amp=Math.min(1,t/3)*S.TILE*2;
+        const ang=ha+Math.PI+(h-.5)*2.4;   // 背向正面，各兵方向略不同
+        const rad=amp*(.5+h*.5);
+        x+=Math.cos(ang)*rad; y+=Math.sin(ang)*rad;
+      }else if(march){
+        y+=Math.sin(S.simTime*8+hash01(u.id+'#g'+i)*Math.PI*2)*.5*gait;
+      }
+      return {x,y,leader:m.leader,kind:m.kind};
+    });
+    if(record)lastDrawn.set(u.id,drawn.map(m=>({x:m.x,y:m.y})));
     // 不画底衬：试过一层半透明暗底，结果整个簇立刻又变成一个"棋子方块"，
     //   多单位的意义就没了。现在只靠兵自己的深描边把队形和地面分开。
     // 105：兵从正方形改成**竖条 + 头**。铺开之后每个兵 8px、间距 11.8px，
@@ -590,24 +728,53 @@
     //   第一眼就是"站着的人"；宽度收 22% 也让缝看起来比实际宽一点，不必再缩间距。
     //   宽度/头高都是 BODY 的比例，不写死像素 —— 改兵身时比例不变。
     const W = B * .78, H = B;
-    for (const m of men) {
+    for (const m of drawn) {
       if (m.leader) continue;
       ctx.fillStyle = '#10171a'; ctx.fillRect(m.x - W / 2 - .45, m.y - H / 2 - .45, W + .9, H + .9);
-      ctx.fillStyle = (u && u.color) || '#8a8f8a'; ctx.fillRect(m.x - W / 2, m.y - H / 2, W, H);
+      ctx.fillStyle = routed?'#78847f':((u && u.color) || '#8a8f8a'); ctx.fillRect(m.x - W / 2, m.y - H / 2, W, H);
       ctx.fillStyle = 'rgba(255,255,255,.34)';
       ctx.fillRect(m.x - W * .22, m.y - H / 2 + H * .10, W * .44, H * .26);
+      drawSilhouette(u, m, B, ha);
     }
     // 将只比兵大一圈（+0.6），靠颜色区分而不是靠尺寸：做太大就会压到相邻兵位，
     //   整簇糊成一团，多单位反而看不出来（实机截图后定的尺寸）
-    for (const m of men) {
+    for (const m of drawn) {
       if (!m.leader) continue;
       const L = B + .6, isC = m.kind === 'commander';
       ctx.fillStyle = '#141108'; ctx.fillRect(m.x - L / 2 - .9, m.y - L / 2 - .9, L + 1.8, L + 1.8);
-      ctx.fillStyle = isC ? '#e8c65a' : '#b9c6cd'; ctx.fillRect(m.x - L / 2, m.y - L / 2, L, L);
+      ctx.fillStyle = routed?'#8b9590':(isC ? '#e8c65a' : '#b9c6cd'); ctx.fillRect(m.x - L / 2, m.y - L / 2, L, L);
       ctx.fillStyle = isC ? '#4a3a12' : '#31403f'; ctx.fillRect(m.x - L / 2 + 1.2, m.y - L / 2 + 1.2, L - 2.4, L - 2.4);
       ctx.fillStyle = isC ? '#f8ea9f' : '#eef4f6';
       ctx.fillRect(m.x - .9, m.y - .9, 1.8, 1.8);
     }
+  }
+  // 163 ③：兵种剪影。笔画全部按 B（随挤压缩的兵身）算，不写死像素。
+  function drawSilhouette(u, m, B, ha){
+    const type=(u&&u.type)||'枪兵';
+    ctx.strokeStyle='rgba(16,24,22,.9)';ctx.fillStyle='rgba(16,24,22,.85)';
+    ctx.lineWidth=Math.max(.8,B*.16);
+    if(type==='枪兵'){
+      const ca=Math.cos(ha),sa=Math.sin(ha);
+      ctx.beginPath();
+      ctx.moveTo(m.x-ca*B*.42-sa*B*.10,m.y-sa*B*.42+ca*B*.10);
+      ctx.lineTo(m.x+ca*B*.72,m.y+sa*B*.72);
+      ctx.stroke();
+    }else if(type==='弓兵'){
+      ctx.beginPath();
+      ctx.arc(m.x,m.y,B*.46,ha-.95,ha+.95);
+      ctx.stroke();
+      // 弓弦：一条短直线，和弧一起才读成"弓"
+      ctx.beginPath();
+      const ax=m.x+Math.cos(ha-.95)*B*.46, ay=m.y+Math.sin(ha-.95)*B*.46;
+      const bx=m.x+Math.cos(ha+.95)*B*.46, by=m.y+Math.sin(ha+.95)*B*.46;
+      ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();
+    }else if(type==='骑兵'){
+      // 马身横向画宽，朝向由 ha 的正负决定左右，不随镜头转
+      const w=B*1.5,h=B*.42;
+      ctx.fillRect(m.x-w/2,m.y+h*.1,w,h);
+      ctx.fillRect(m.x+(Math.cos(ha)>=0?w*.32:-w*.46),m.y-h*.5,B*.22,h*.75);
+    }
+    ctx.lineWidth=1;
   }
 
   // 每格地面的填充矩形。**故意比格子大一圈**（左右各 0.5 世界像素）：
@@ -1396,11 +1563,12 @@
     const x=ax-w/2, y=by-h-1.6/cam.zoom;
     // 122：交战中名牌换成暗红底 + 橙边。混战里"哪几支在打"最先读到的是这块牌，
     //   比在兵堆里找火花快得多（真机截图：两队同格叠在一起，火花被后画的队列盖掉）。
-    const pl=.5+.5*Math.sin(fxT0*0.011);
-    ctx.fillStyle=eng?'rgba(96,26,18,.88)':'rgba(14,19,17,.8)';
+    // 163 ②：原来这里跟着正弦闪，整场交战一直在动。改成固定配色——
+    //   交战时名牌暗红底＋橙边，一眼读出"在打"，但不再有呼吸动画。
+    ctx.fillStyle=eng?'rgba(112,32,22,.92)':'rgba(14,19,17,.8)';
     roundRectPath(ctx,x,y,w,h,2.6/cam.zoom);ctx.fill();
     if(eng){
-      ctx.strokeStyle=`rgba(255,142,80,${(.5+.4*pl).toFixed(3)})`;
+      ctx.strokeStyle='rgba(255,142,80,.85)';
       ctx.lineWidth=1.1/cam.zoom;ctx.stroke();ctx.lineWidth=1;
     }
     // 图标底色用部队自己的颜色（和列表里的色块、小地图上的点同源）
@@ -1450,7 +1618,7 @@
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
-      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); }
+      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); corpses.length = 0; arrows.length = 0; }
     }
     // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
@@ -1461,6 +1629,7 @@
     reducedMotion = !!(rmQuery && rmQuery.matches);
     collectShots();
     for(let i=arrows.length-1;i>=0;i--) if(fxT-arrows[i].t0>arrows[i].dur+SHOT_HIT_FLASH) arrows.splice(i,1);
+    for(let i=stuckArrows.length-1;i>=0;i--) if(fxT-stuckArrows[i].t0>STUCK_TTL) stuckArrows.splice(i,1);
     followCommander();     // 62：画面就是主将的视野，每帧先把他摆在中间（验收模式除外）
     clampCam();
     // 156b：把这一帧的画面格范围交给 sim——`reported()` 拿它当「实时／滞后」的边界。
@@ -1516,6 +1685,7 @@
         }
       }
     }
+    drawCorpses();   // 163 ①：倒地兵画在地面之上、部队之下，世界坐标冻结
     const fogState=S.enemyFogState();   // 提前算：悬停高亮要判断"这一格上是不是敌军"
     // 悬停格高亮：格线拿掉之后，玩家得靠这个知道自己指在哪一格（否则点哪打哪全靠猜）。
     // 颜色就是"点下去会发生什么"：金框＝过去，红框＝打它。不需要先切模式才敢点。
@@ -1635,8 +1805,8 @@
         drawnAt.set(u.id,{x:ax,y:ay});
       }
       // 溃退单位整体减淡，一眼就能看出哪支已经不受控；滞后单位也减淡
-      ctx.globalAlpha=(d.isRouted?.5:1)*(stale?.75:1);
-      drawCluster(u,ax,ay,d);
+      ctx.globalAlpha=(d.isRouted?.62:1)*(stale?.75:1);
+      drawCluster(u,ax,ay,d,!stale);
       // 状态三条全部让到簇**外面**（实机截图后改的）：原来生命/士气条压在兵身上，
       //   主将框又占满中央，整簇糊成一团色块，多单位白做。
       // ⑸9 起一律按**编队包围盒**定位：方阵 0.65 格宽、线阵 1.4 格宽，写死 20px 就会条子飘在兵外面。
@@ -1661,15 +1831,7 @@
       // 122：交战表现。判据用 S.isEngaged（与伤害结算同源：最近 3 秒内真的挨过打），
       //   **不用 targetId**——刚下令"去追"那一刻就赋 targetId，拿它判会把行军画成交战。
       const engNow=!stale&&S.isEngaged(u);
-      if(engNow){
-        // 呼吸框：0.3~0.75 之间来回。画在选中角标**里侧**（-2.4→-1.2），
-        //   否则两者重合，看起来像加粗的选中框，读不出"在打"。
-        const pl=.5+.5*Math.sin(fxT*0.011);
-        ctx.strokeStyle=`rgba(255,138,74,${(.30+.45*pl).toFixed(3)})`;
-        ctx.lineWidth=1.6/cam.zoom;
-        ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);
-        ctx.lineWidth=1;
-      }
+      // 163 ②：整场常驻的橙色呼吸框删掉。"在打"改由名牌配色与接触线的小火星表达。
       // 157：命中动作——**只由真实命中触发**（lastHitAt 变了才补一下）。
       //   157 之前这里是一条常驻交叉线、120ms 换一次相，等于"不管有没有打都在动"，
       //   而且只有 6 像素，压在 59×52 的兵簇上根本看不见。
@@ -1682,25 +1844,33 @@
         if(foe&&foe.hp>0&&!S.isStale(foe)){
           const fp=S.renderPos(foe);
           const px=(fp.x+.5)*S.TILE, py=(fp.y+.5)*S.TILE;
-          hx=(ax+px)/2; hy=(ay+py)/2; ang=Math.atan2(py-ay,px-ax);
+          const ct=contactPoint(u,ax,ay,foe,px,py);
+          hx=ct.x; hy=ct.y; ang=Math.atan2(py-ay,px-ax);
         } else {
           // 对手已经不在（阵亡/撤退/信息太旧）：画在自己簇朝敌的那一侧，别画在簇心
-          hx=ax+Math.cos(ang)*S.TILE*.5; hy=ay+Math.sin(ang)*S.TILE*.5;
+          const ct=contactPoint(u,ax,ay,null,ax+Math.cos(ang)*S.TILE,ay+Math.sin(ang)*S.TILE);
+          hx=ct.x; hy=ct.y;
         }
-        // 沿接触线抖一下：两簇的接触面有两格宽，命中点永远钉在中点会读成"同一处在闪"。
-        //   抖动只由 (id, 这一刀的时刻) 决定——同一刀每帧都在同一处，不是随机跳。
-        //   **id 是字符串**（E_INF 这种），必须先折成数字，否则 Math.sin('E_INF'…) = NaN，
-        //   命中点会画到画布外（157 第一次跑就是这个坑）。
-        const jit=Math.sin(seedOf(u)*0.0173+u.lastHitAt*0.3117)*S.TILE*0.42;
+        // 沿接触线抖一下：只由 (id, 这一刀的时刻) 决定，同一刀每帧都在同一处。
+        //   id 是字符串（E_INF 这种），先折成数字，否则 Math.sin('E_INF'…) = NaN。
+        const jit=Math.sin(seedOf(u)*0.0173+u.lastHitAt*0.3117)*S.TILE*0.4;
         hx+=Math.cos(ang+Math.PI/2)*jit; hy+=Math.sin(ang+Math.PI/2)*jit;
-        sparks.push({x:hx,y:hy,ang,dmg:(u.lastHitDmg||0),t0:fxT,
-                     bb:{x0:bb.x0,y0:bb.y0,x1:bb.x1,y1:bb.y1}});
+        // 一刀 1~2 处小火星，第二处的位置也由同一把哈希决定，不掷骰子
+        const two=hash01(u.id+'@'+u.lastHitAt)>0.5?2:1;
+        for(let k=0;k<two;k++){
+          const off=k?jit*.55:0;
+          sparks.push({x:hx+Math.cos(ang)*off,y:hy+Math.sin(ang)*off,ang,dmg:(u.lastHitDmg||0),t0:fxT,
+                       bb:{x0:bb.x0,y0:bb.y0,x1:bb.x1,y1:bb.y1}});
+        }
         if(sparks.length>24) sparks.splice(0,sparks.length-24);
       }
       // 122：这一刀掉了多少——红色数字上浮淡出。同一刀只飘一次（按 lastHitAt 去重）。
       if(!stale&&u.lastHitAt>=0&&hitSeen.get(u.id)!==u.lastHitAt){
         hitSeen.set(u.id,u.lastHitAt);
-        if(u.lastHitDmg>0)floaters.push({x:bb.x1+4.5,y:bb.y0-3,txt:'-'+u.lastHitDmg,t0:fxT});
+        // 163 ①：一个兵要挨 20 刀才倒，每刀飘 -10 反而盖住"兵没了"这件事。
+        //   默认只在玩家正看着这支时飘；调试开关可恢复全量。
+        if(u.lastHitDmg>0&&(selected===u||selection.includes(u)||floatersOn()))
+          floaters.push({x:bb.x1+4.5,y:bb.y0-3,txt:'-'+u.lastHitDmg,t0:fxT});
       }
       // 121：头顶标识。画在状态条之上、且**不吃减淡 alpha**——溃退/滞后的部队可以画淡，
       //   但"这是哪一支"必须一直读得清。
@@ -1722,8 +1892,13 @@
       }
       if(u===S.commander&&u.hp>0){
         // 将旗：小旗杆 + 旗面，画在簇右上（认知角标在左上，两者不撞）
-        ctx.fillStyle='#f2d97a';ctx.fillRect(bb.x1+1.4,by-6.4,1.4,4.5);
-        ctx.fillStyle='#e8b93f';ctx.fillRect(bb.x1+2.4,by-6.4,4,3.2);
+        // 163 ⑤：溃退时旗歪倒、颜色发灰——整队不受控这件事在旗上也能读出来
+        const fx=bb.x1+2.1,fy=by-2;
+        ctx.save();ctx.translate(fx,fy);
+        if(d.isRouted&&!reducedMotion)ctx.rotate(.62);
+        ctx.fillStyle=d.isRouted?'#9a9a8f':'#f2d97a';ctx.fillRect(-.7,-4.5,1.4,4.5);
+        ctx.fillStyle=d.isRouted?'#858b80':'#e8b93f';ctx.fillRect(.3,-4.5,4,3.2);
+        ctx.restore();
       }
       // 选中框画四个角标而不是整框：整框会把一簇兵重新框成"一个方块"，
       //   和"多单位"的设定打架。角标只标范围，不封口。
@@ -1818,13 +1993,21 @@
           }
           continue;
         }
-        const hx=a.x0+(a.x1-a.x0)*k, hy=a.y0+(a.y1-a.y0)*k;
+        // 163 ④：抛物线飞，位置从弧线上取；切线角取 k 与 k+.02 两点，箭头才顺着弧走
+        const p=arrowPos(a,k), pn=arrowPos(a,Math.min(1,k+.02));
+        const hx=p.x, hy=p.y;
         // 尾迹只留最后 35% 一段：整条线拉满会读成激光，不像箭
         const kt=Math.max(0,k-.35);
-        const tx=a.x0+(a.x1-a.x0)*kt, ty=a.y0+(a.y1-a.y0)*kt;
-        const ang=Math.atan2(a.y1-a.y0,a.x1-a.x0);
-        // 命中后多留 120ms 收尾，未命中飞完即消——这条只影响观感，不影响 hit
+        const tail=arrowPos(a,kt);
+        const tx=tail.x, ty=tail.y;
+        const ang=Math.atan2(pn.y-p.y,pn.x-p.x);
+        // 命中后多留 120ms 收尾；未命中飞完就插地，插地记录只画不动
         const fade=a.hit?Math.max(0,1-(age-a.dur)/SHOT_HIT_FLASH):1;
+        if(age>=a.dur&&!a.hit&&!a.stuck){
+          a.stuck=true;
+          stuckArrows.push({x:a.x1,y:a.y1,t0:fxT,team:a.team});
+          if(stuckArrows.length>ARROWS_MAX)stuckArrows.splice(0,stuckArrows.length-ARROWS_MAX);
+        }
         if(age<a.dur){
           for(const pass of [0,1]){
             ctx.strokeStyle=pass?col:'rgba(24,18,12,.55)';
@@ -1849,6 +2032,20 @@
       }
       ctx.globalAlpha=1;ctx.lineWidth=1;
     }
+    // 163 ④：落空的箭插在地上 2 秒——它是"这一箭没中"的唯一可见证据。
+    //   命中与否只认 pushShot 的 hit，这里不重算，也不改任何 sim 字段。
+    if(stuckArrows.length){
+      for(let i=stuckArrows.length-1;i>=0;i--){
+        const a=stuckArrows[i], age=fxT-a.t0;
+        if(age>STUCK_TTL){stuckArrows.splice(i,1);continue;}
+        ctx.globalAlpha=.75*(1-age/STUCK_TTL);
+        ctx.strokeStyle='rgba(24,20,14,.85)';ctx.lineWidth=2.2/cam.zoom;
+        ctx.beginPath();ctx.moveTo(a.x-2/cam.zoom,a.y-5/cam.zoom);ctx.lineTo(a.x+1/cam.zoom,a.y+2/cam.zoom);ctx.stroke();
+        ctx.strokeStyle=a.team==='blue'?'#fff2cf':'#ffb9a0';ctx.lineWidth=1/cam.zoom;
+        ctx.beginPath();ctx.moveTo(a.x-2/cam.zoom,a.y-5/cam.zoom);ctx.lineTo(a.x,a.y-1/cam.zoom);ctx.stroke();
+      }
+      ctx.globalAlpha=1;ctx.lineWidth=1;
+    }
     // 157：命中动作最后画（所有单位都画完了）。三样东西按时间铺开：
     //   ① 0–70ms　被砍那簇描一圈 1px 白边——"这一下打在身上"，过了就收；
     //   ② 0–120ms 一道弧线从我这侧扫过去，扫完淡出（不是常驻一条线）；
@@ -1858,7 +2055,9 @@
       for(const s of sparks){
         const age=fxT-s.t0;
         if(age>HIT_LIFE) continue;
-        const r=(10+Math.min(6,(s.dmg||0)/4))/cam.zoom;
+        // 163 ②：半径跟兵身走（1~1.5 倍），不再按伤害放大到 16px 的簇级符号
+        const body=TROOP.bodyOf?TROOP.bodyOf(S.commander||{}):TROOP.BODY;
+        const r=body*1.2/cam.zoom;
         const fade=age<=90?1:Math.max(0,1-(age-90)/(HIT_LIFE-90));
         if(age<90&&s.bb){          // ① 白边：约 5 帧
           ctx.globalAlpha=.95*(1-age/90);
@@ -2915,7 +3114,13 @@
     // 122：还有没有在飘的数字 / 交战中该呼吸的框。主循环只在这几样或 sim 变了时才重画，
     //   不返回它，飘字会卡在半空、呼吸框会冻住（重绘是按 dirty 标志来的）。
     // 160 U3：箭在飞也算"还有东西在动"，否则两帧之间箭会冻在半空（同一个坑，见 README ⑤）。
-    fxBusy:()=>floaters.length>0||arrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    fxBusy:()=>floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    // 163 ①：只给验收读的展示账（世界坐标、生成时刻），不参与任何判定
+    corpses:()=>corpses.map(c=>({x:Math.round(c.x),y:Math.round(c.y),t:Math.round(c.t0),unitId:c.unitId,menIndex:c.menIndex})),
+    floaterCount:()=>floaters.length,
+    stuckArrows:()=>stuckArrows.map(a=>({x:Math.round(a.x),y:Math.round(a.y),t:Math.round(a.t0)})),
+    // 163 ⑤：这一帧实际画出的兵位，与 TROOP.troopMen 原值对照量散开/步伐
+    drawnMen:u=>{const a=u&&lastDrawn.get(u.id);return a?a.map(p=>({x:Math.round(p.x*100)/100,y:Math.round(p.y*100)/100})):null;},
     // 122：这一刀掉了多少（测试用）。只读展示字段，不进任何判定。
     lastHit:u=>u?{dmg:u.lastHitDmg|0,at:u.lastHitAt}:null,
     breakoutOf:u=>!!(u&&u.breakout),

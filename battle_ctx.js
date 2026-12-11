@@ -25,7 +25,9 @@
 (function () {
   const NEAR_R = 6;        // "身边"的半径，与 d 层 foesWithin 的口径一致
   const LANDMARK_R = 20;   // 装配地标时的默认半径（够覆盖一张图的营地/桥/林）
-  const MAX_UNITS = 8;     // 81 定的编制上限；超了截断，不静默扩容
+  // 166（2026-12-11）：编制 8→9 支（三组）。这个上限跟着编成走——写 8 会把第 9 支
+  //   从 own 里悄悄截掉，而 own 是 b 层判「我军还有几支」的唯一来源（合并当天实测 own=8、部队=9）。
+  const MAX_UNITS = 9;     // 现行编制上限；超了截断，不静默扩容
 
   function num(v) { return typeof v === 'number' && isFinite(v) ? v : null; }
 

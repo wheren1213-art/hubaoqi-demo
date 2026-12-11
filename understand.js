@@ -214,6 +214,8 @@
     // 敌我后方
     '敌营', '本营',
   ];
+  // 166：注入武将前的基表快照。initRegistry 每次以它为基础重拼，避免换图后残留旧称呼。
+  const BASE_ASR_HOTWORDS=ASR_HOTWORDS.slice();
 
   // 实体别名：语言知识留在 b 层；id 与坐标等地图知识由模拟层经 initRegistry 注入。
   const UNIT_ALIASES={
@@ -282,6 +284,9 @@
   //   61 之前"我带骑兵绕后，你们正面压上"被读成"全军向主将靠拢"（FOLLOW），
   //   命令从"进攻"变成了"跟随"，是最典型的"主语当成宾语"。
   const SELF_SUBJECT=/(我带|我率|我领|我亲率|我命|我令|我让|我去|我来|我叫|等我|等我一下)/;
+  // 166：主语位置判据——兵种词前面只剩引导词（"让枪兵队去北桥"算主语，
+  //   "全军跟着弓兵队"里的弓兵队是宾语）。空串＝句首，也算主语。
+  const SUBJ_LEAD=/^\s*(让|叫|命令|命|请|着|麻烦|给我|令|所有|全部|全体)?\s*$/;
 
   // 注册表：{units:[{id,name}],enemies:[{id,name}],landmarks:[{id,name,x,y}]}
   let REG={units:[],enemies:[],landmarks:[]};
@@ -290,6 +295,9 @@
       units:reg.units||[],
       enemies:reg.enemies||[],
       landmarks:reg.landmarks||[],
+      // 166：武将表。必须逐字段写进白名单——87 的教训是"注释里说收下"不算收下。
+      //   b 只从这里认"这是哪位将"，产出 leaderId；部队结构（哪三支一组）不归 b。
+      leaders:reg.leaders||[],
       // 87：地标**事实表**。83 写在这里的注释说"`places` 是函数、每次现取"，
       //   但赋值清单里漏了这一行 —— 于是 placeList() 一路回落到 landmarks，
       //   而那张表没有 `d`、没有营地归属、也没滤掉 hidden：
@@ -304,12 +312,26 @@
       view:reg.view||null,
       where:reg.where||null
     };
+    // 166：六位武将的姓名/字/排行/职衔进 HOT 热词段（141 的表）。
+    // 只给识别层、不参与判定——判定走上面的 leaderWords()，两者不是一张表。
+    // 每次重注先摘掉上一次注入的武将词，再按当前 leaders 生成，避免改名/换图后残留。
+    const BASE_HOT=BASE_ASR_HOTWORDS.slice();
+    for(const L of reg.leaders||[]){
+      if(!L)continue;
+      for(const k of ['name','courtesy','rank','title']){
+        const w=L[k];
+        if(w&&BASE_HOT.indexOf(w)<0)BASE_HOT.push(w);
+      }
+    }
+    ASR_HOTWORDS.length=0;
+    for(const w of BASE_HOT)ASR_HOTWORDS.push(w);
   }
   // 注册表只读出口：同层的语义兜底（semantic.js）要靠它建实体语料，
   // 不许它反过来直接读 SIM——那是 d 层的东西，b 层只认这份注入表。
   // 返回浅拷贝数组，调用方改不动内部状态。
   function registry(){
-    return {units:REG.units.slice(),enemies:REG.enemies.slice(),landmarks:REG.landmarks.slice()};
+    return {units:REG.units.slice(),enemies:REG.enemies.slice(),landmarks:REG.landmarks.slice(),
+      leaders:(REG.leaders||[]).slice()};
   }
   // 只用来"文本里是否原样出现了某个地名"——不做同义扩展，同义走 placeQuery。
   function landmarkWords(){const t={};for(const l of REG.landmarks)if(l.name)t[l.id]=[l.name];return t;}
@@ -346,6 +368,25 @@
       t['#'+n]=[cn+'队',`第${cn}队`,`第${n}队`,`第${cn}支`,`第${n}支`,`第${cn}个`,`第${n}个`];
     }
     if(REG.units.length)t.ALL=UNIT_ALIASES.ALL;
+    return t;
+  }
+  // ── 166：武将称呼（走 83 的生成规则，不建别名表）────────────────────
+  // 83 那条路的做法：词表不是手写的名字清单，而是从注入的数据字段按规则生成。
+  //   主将当时的字段是 role/person，这里换成武将表 leader 的 name/courtesy/rank/title。
+  //   四类称呼各生成一条，全部指向同一个 leaderId；哪几支属于这位将由 c 层按 group 展开。
+  // **b 不认识部队结构**：这里一个 unit id 都不产，只产 leaderId。
+  // 老图没有 leaders 表 → 返回空表，行为与本轮之前逐字一致。
+  function leaderWords(){
+    const t={};
+    for(const L of (REG.leaders||[])){
+      if(!L||!L.id)continue;
+      const w=[];
+      if(L.name)w.push(L.name);           // 姓名：张飞、赵云
+      if(L.courtesy)w.push(L.courtesy);   // 字：翼德、子龙、云长
+      if(L.rank)w.push(L.rank);           // 排行：三将军、二将军
+      if(L.title)w.push(L.title);         // 职衔：车骑将军、前将军
+      if(w.length)t[L.id]=w;
+    }
     return t;
   }
   function foeWords(){const t={};for(const e of REG.enemies)t[e.id]=[e.name,...(FOE_ALIASES[e.id]||[])];return t;}
@@ -761,7 +802,9 @@
   const MAP_CROSS_RE = /(怎么过河|从哪过河|哪儿过河|哪里过河|在哪过河|哪个桥|哪座桥|最近的桥|过河点在哪|渡口在哪|哪儿能过河|哪能过河|能过河吗|过得了河|能不能过河)/;
   const MAP_SIDE_RE = /(在河的?哪边|哪一岸|哪边岸|东岸还是西岸|河的那边|在河哪边)/;
   const MAP_REACH_RE = /(走得到|到得了|能不能过去|能过去吗|通不通|走得通|路通不通|路好走|能不能到|能到吗|多久能到)/;
-  const TERRAIN_CN = { plain: '平原', forest: '林地', hill: '高地', marsh: '河滩', river: '河面', bridge: '桥面', ford: '浅滩', shallow: '浅水', water: '水面' };
+  // 2026-12-11 合并时补 `road`：地图里有 road 地形（worldgen 的土路/桥头引道），词表漏了它，
+  //   副将就照原样念出英文 "road"（实测 seed B 主将站在路上：「脚下是road，在西岸。」）。
+  const TERRAIN_CN = { plain: '平原', road: '道路', forest: '林地', hill: '高地', marsh: '河滩', river: '河面', bridge: '桥面', ford: '浅滩', shallow: '浅水', water: '水面' };
   const SIDE_CN = { west: '西岸', east: '东岸' };
   // 95：三类"说得出口的替代"。判据一律收成**明确的问法／限定语**，不收宽词（58 的教训）。
   const MAP_SIGHT_RE = /(哪处高地视野好|哪座高地视野好|哪处高地看得远|哪处高地能看到|高地视野最好|哪处能看到桥|哪处高地有利|视野最好的高地)/;
@@ -2873,6 +2916,39 @@
     const rawUnitIds=[...new Set(friendSpans.flatMap(s=>armIdsOfWord(s.w)||[s.id]))];
     const unitIds=rawUnitIds.includes('ALL')?['ALL']:rawUnitIds;
     const foeIds=[...new Set(foeSpans.map(s=>s.id))];
+    // ── 166：主语改写（只在注入了 leaders 的图上生效；老图逐字不变）──────────
+    // 老部队名（枪兵队乙／一队／二队）已不是合法主语：它们命中了 unitWords 里的旧词，
+    // 但 166 只认武将。兵种词单独做主语也不落命令，要追问是哪位将军的。
+    // 这些都在 cmd 上留标记，由 parse 导出层在 guardOut 之前转成追问——
+    // 放在这里是因为只有这一处同时握着 friendSpans（命中了哪些词）与 unitIds。
+    if((REG.leaders||[]).length){
+      const leaderMap=leaderWords();
+      const leaderSpans=cmdFindSpans(text,leaderMap)
+        .filter(s=>!foeSpans.some(f=>s.start<f.end&&f.start<s.end)&&text[s.start-1]!=='敌');
+      if(leaderSpans.length){
+        // 一个武将称呼＝整组；取第一个（多将并令由 c 层处理），unitIds 清空，只交 leaderId。
+        cmd.leaderId=leaderSpans[0].id;
+        cmd.unitIds=[];
+      } else if(unitIds.length){
+        // 没点将、却点了部队/兵种/旧名：按 §3.1 分两类追问，不落命令。
+        const words=friendSpans.map(s=>s.w);
+        // 旧名优先于兵种词：「枪兵队乙」里含"枪兵"，但它是旧部队名，该说"请点将军的名字"。
+        // 序号主语（一队/二队 → #N）同属旧口径，一并拦下。
+        const isOldName=unitIds.some(id=>/^#\d+$/.test(id))
+          ||words.some(w=>/队[乙丙丁]$/.test(w)||/[乙丙丁]队$/.test(w)||w.indexOf('部·')>=0);
+        // 兵种词只有**做主语**才追问；做宾语的不算（「全军跟着弓兵队」是跟随那支弓兵，
+        //   合并当天实测：这里只看"出现了没有"，于是宾语也判成主语，整条命令被清成空、
+        //   玩家说了话却什么都不发生）。主语位置＝它前面只剩"让/叫/命令/所有"这类引导词。
+        const subjSpans=friendSpans.filter(s=>SUBJ_LEAD.test(text.slice(0,s.start)));
+        const arm=isOldName?null:Object.keys(TYPE_WORDS)
+          .find(t=>subjSpans.some(s=>TYPE_WORDS[t].indexOf(s.w)>=0));
+        if(arm)cmd.armSubject=arm;
+        else if(isOldName||unitIds.some(id=>id!=='ALL'))cmd.oldNameSubject=true;
+        if(cmd.armSubject||cmd.oldNameSubject)cmd.unitIds=[];
+      }
+      // 「全军」不再展开成 8/9 支：ALL 原样交给 c，标成"全部副将组"。
+      if(rawUnitIds.includes('ALL'))cmd.allDeputies=true;
+    }
     const lmC=landmarkCandidates(text);
     const lmIds=lmC.ids;
     // 95① 替玩家挑了哪处高地，**必须明说理由**（91：不许静默改写）。
@@ -3448,6 +3524,21 @@
     parse:(raw,opt)=>{
       const r=parseCommand(raw,opt);
       inferVerbFromSound(raw,r);
+      // 166：主语不合法时产出追问，不落命令。放在导出层而不是 parseCommand 里，
+      //   因为那里 action 还没识别完（在主语收集之后才赋值），提前清会被重新填上。
+      // 追问文案归 c 层口径，这里只给问题和标记；missing:'leader' 让 c 层知道缺的是主语。
+      if(r.cmd.armSubject||r.cmd.oldNameSubject){
+        r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];
+        r.clarification_required=true;r.missing='leader';
+        r.assistantQuestion=r.cmd.armSubject
+          ?`哪位将军的${r.cmd.armSubject}？先说将军的名字，再说兵种。`
+          :'请点将军的名字——比如「张飞去北桥」。';
+        return r;
+      }
+      // 点了武将就只交 leaderId：后面的跟随/放箭/群体词逻辑会按老口径重填 unitIds
+      //   （「张飞的骑兵去北桥」会被补成 CAV2），那等于 b 层偷偷认了部队结构。
+      // 在唯一出口统一收口，c 层按 group 展开整组。
+      if(r.cmd.leaderId)r.cmd.unitIds=[];
       return guardOut(r);
     },
     parseCommand:parseCommand,guard:guardOut,

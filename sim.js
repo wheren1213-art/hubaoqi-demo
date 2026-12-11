@@ -128,6 +128,18 @@
       带将范围: null,              // 未定
       敌我同一套: true,            // 问 8 已定：双方共用同一套将领数值规则。
       //                            结构上已保证：蓝红由同一张 ARMY 表与同一个 NUMBERS 生成。
+      // 166（2026-12-11）：三员武将各一个特性，**只作用本部支**（成员支没有 leader，traitOf 返回 null）。
+      //   六个键全部是暂定值，试玩后调；数值只改一个现有参数，不新增机制。
+      //   五项在生成时折进本部支字段（applyTraitStats），溃退线／驻守减伤／士气稳态在结算点读。
+      特性: {
+        勇猛: { 近战伤害: .15 },   // damage ×1.15
+        沉稳: { 溃退线: 15 },      // ROUT_AT 25 → 15
+        善射: { 射程: 1 },         // 限弓兵本部，range +1
+        迅捷: { 移动速度: .10 },   // speed ×1.10
+        坚守: { 驻守减伤: .15 },   // 驻守时挨打 ×0.85
+        鼓舞: { 士气稳态: 5 },     // 身边友军 target +5
+      },
+      阵亡成员士气: -30,           // 本部归零时成员扣点（任务书 §5，参数位）
     },
     伤兵: {
       // 第五条：上司 2026-11-12 已拍板问 13~17，五条口径先固定；数值仍待填。
@@ -344,16 +356,89 @@
   //   乘以编成表的 speed 列，**不动各处乘子**——戒备 ×0.8、冲锋 ×1.5、加速行军 ×1.2、
   //   地形与林中系数照旧叠在上面，所以彼此的相对快慢一点没变，变的只是所有人共同的底速。
   //   speed 就是真速（格/秒）：积分器直接读它，右栏也直接显示它，两处不用各算一遍。
+  // 166（2026-12-11）：8 支扩成 **9 支 3 组**，敌我同构（蓝红都由这张表生成）。
+  //   顺序硬约束仍在：index0 主将（commander）、index2 骑兵（worldgen 拿 spawns[2] 当骑兵样本）。
+  //   老三位 INF/ARC/CAV 留原位；新增的第 9 支放末尾，插中间会让序号外溢到 UI 与断言。
+  // `group` = 组 id；`isLeader` = 本部支（每组有且只有一支）。称呼/特性进 `leaderCfg`，
+  //   `u.name` 保持现有值不动——改名是 world 线在地图数据里按 83 生成规则注入的活，
+  //   d 线改它会撞 b/c 的名字断言，也不改主语解析。leader 对象字段在 1371 那段统一扩写。
+  // 随机图的默认称呼用泛称（关羽/张飞/赵云那套由汝南图数据注入）；trait 六键暂定值见 NUMBERS.将领.特性。
   const ARMY_ALL = [
-    { id:'INF',  name:'主将队',   type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1, role:'commander', person:null },
-    { id:'ARC',  name:'弓兵队',   type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5 },
-    { id:'CAV',  name:'骑兵队',   type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2 },
-    { id:'INF2', name:'枪兵队乙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1   },
-    { id:'INF3', name:'枪兵队丙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1   },
-    { id:'ARC2', name:'弓兵队乙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5 },
-    { id:'CAV2', name:'骑兵队乙', type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2 },
-    { id:'INF4', name:'枪兵队丁', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1   },
+    { id:'INF',  name:'主将队',   type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1, role:'commander', person:null, group:'G1', isLeader:true,  leaderCfg:{ name:'主将', rank:'主将', trait:'沉稳' } },
+    { id:'ARC',  name:'弓兵队',   type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5,                        group:'G1' },
+    { id:'CAV',  name:'骑兵队',   type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2,                       group:'G1' },
+    { id:'INF2', name:'枪兵队乙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1,                         group:'G2', isLeader:true,  leaderCfg:{ name:'副将甲', rank:'副将', trait:'勇猛' } },
+    { id:'CAV2', name:'骑兵队乙', type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2,                       group:'G2' },
+    { id:'INF3', name:'枪兵队丙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1,                         group:'G2' },
+    { id:'ARC2', name:'弓兵队乙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5,                        group:'G3', isLeader:true,  leaderCfg:{ name:'副将乙', rank:'副将', trait:'迅捷' } },
+    { id:'INF4', name:'枪兵队丁', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1,                         group:'G3' },
+    { id:'ARC3', name:'弓兵队丙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5,                        group:'G3' },
   ];
+  // GROUPS：一组一份 `{ id, leaderUnit, members:[2], side }`。leaderUnit / members 存单位 id，
+  //   在编成生成后由 buildGroups() 解析成引用（构建一次，之后只读）。
+  const GROUPS = [];
+  function buildGroups(side, list){
+    const ids = [...new Set(list.map(u => u.group).filter(Boolean))];
+    for(const gid of ids){
+      const members = list.filter(u => u.group === gid);
+      const head = members.find(u => u.isLeader) || members[0];
+      GROUPS.push({ id: gid + '_' + side, side, leaderUnit: head ? head.id : null,
+                    members: members.filter(u => u !== head).map(u => u.id) });
+    }
+  }
+  // 166：四个只读出口的实现（b/c/ui 都从这里取，别各自遍历 allUnits）。
+  //   GROUPS 在编成生成后构建一次；这里全是查询，不写任何字段。
+  const unitById = id => allUnits.find(u => u.id === id) || null;
+  function groupsOf(side){ return side ? GROUPS.filter(g => g.side === side) : GROUPS.slice(); }
+  function groupOf(unit){
+    if(!unit || !unit.group) return null;                 // 旧剧本无 group：按单支处理
+    return GROUPS.find(g => g.id === unit.group + '_' + unit.team) || null;
+  }
+  // 166：「这张图上的组有没有真武将」——名字已经是 `<武将名>部·<兵种>` 才算数。
+  //   c 层的整组展开、兵种追问、旧名拦截都靠它开关：`?map=gen` 的编成还是旧名
+  //   （`u.name` 由 sim 的 ARMY 表给，worldgen 的将名还没接过来），届时按 166 的规矩去拒
+  //   「枪兵队乙」就成了"玩家说什么都不动"。名字与主语是一套，按名字本身判，不另加开关。
+  function hasNamedGenerals(){
+    if(!GROUPS.length)return false;
+    return GROUPS.every(g=>{
+      const u=unitById(g.leaderUnit);
+      return !!(u&&/部·/.test(u.name||''));
+    });
+  }
+  function groupLeaderAlive(unit){
+    const g=groupOf(unit); if(!g||!g.leaderUnit)return true;   // 无组/无本部 → 不拦（旧写法）
+    const head=unitById(g.leaderUnit);
+    return !head || (head.hp>0 && !(head.leader && head.leader.alive===false)); // 本部阵亡才算"组已散"
+  }
+  function leaderOf(unit){
+    if(!unit)return null;
+    if(unit.leader)return unit.leader;                     // 本部支自己的将
+    const g=groupOf(unit); if(!g||!g.leaderUnit)return null;
+    const head=unitById(g.leaderUnit);
+    return head ? head.leader||null : null;               // 成员支 → 本部支的将
+  }
+  // 含各称呼：name / style / rank / title 任一命中即返回；敌我的称呼都认（"敌主将"亦解析）。
+  function unitByName(name){
+    if(!name)return null;
+    return allUnits.find(u=>{
+      const L=u.leader; if(!L)return false;
+      return [L.name,L.style,L.rank,L.title,u.person].some(w=>!!w&&w===name);
+    })||null;
+  }
+  // 166：特性唯一入口。只读 u.leader.trait，取 NUMBERS.将领.特性 的对应键；
+  //   成员支没有 leader → 返回 null → 六个字段一处不生效。数值暂定、试玩后只改 NUMBERS。
+  function traitOf(u){
+    if(!u || !u.leader || !u.leader.alive || !u.leader.trait)return null;
+    return NUMBERS.将领.特性[u.leader.trait] || null;
+  }
+  // 生成时把「damage/range/speed」三项折进本部支字段（一次性，不进 step、不碰成员支）。
+  //   溃退线/驻守减伤/士气稳态是结算期读，不折字段——见 changeMorale/attack/updateMorale。
+  function applyTraitStats(u){
+    const T=traitOf(u); if(!T)return;
+    if(T.近战伤害)u.damage=Math.round(u.damage*(1+T.近战伤害));
+    if(T.移动速度)u.speed=u.speed*(1+T.移动速度);
+    if(T.射程&&u.type==='弓兵')u.range=u.range+T.射程;   // 善射限弓兵本部
+  }
   const ARMY = (globalThis.__SIM_CFG__ && globalThis.__SIM_CFG__.perSide)
     ? ARMY_ALL.slice(0, Math.max(1, Math.min(ARMY_ALL.length, globalThis.__SIM_CFG__.perSide)))
     : ARMY_ALL;
@@ -879,6 +964,18 @@
     u.leader.alive=false;
     if(how==='captured')u.leader.captured=true;
   }
+  // 166 阵亡后果（任务书 §5）：副将本部归零 → 同组两支成员士气 −30，按现有门槛
+  //   自然进入溃退（changeMorale 内部判 ROUT_AT → startRout），未溃的转撤退到就近依托点。
+  //   主将阵亡不走这条（立即终局）。groupAssign 的前置判据靠 head.leader.alive=false 拦点名。
+  function leaderDownMembers(head){
+    const g=groupOf(head); if(!g)return;
+    for(const id of g.members){
+      const m=unitById(id);
+      if(!m||m.hp<=0)continue;
+      changeMorale(m, NUMBERS.将领.阵亡成员士气);   // 可能就地 startRout（内部判门槛）
+      if(!m.isRouted&&m.hp>0)orderRetreat(m,true); // 未溃 → 撤退（silent：toast 已由本段给）
+    }
+  }
   // 给非主将部队配将（需求 4 的接口）。将领不可控、只加参数——
   //   参数加成同样等机制，先只挂名字与存亡，别在别处读它做数值。
   function attachLeader(u, cfg) {
@@ -1287,13 +1384,35 @@
   // 关卡编成（地图自带）：按兵种从 ARMY_ALL 取数值，只换 id、名字与顺序。
   //   为什么不再按 `perSide` 裁：关卡数据是"这一关有几支、叫什么、什么兵种"的**唯一事实源**，
   //   再让 sim 自己裁一遍就成了两处说法（顺序与名字都会对不上，而命令层认名字）。
+  // 166 合并时补：world 线按作业单 §0 出的是 `role:'leader'` ＋ `leader:{kind,name,trait,…}`
+  //   ＋ `general`；d 线内部用的是 `isLeader` ＋ `leaderCfg`。两套写法**在这里一次性对齐**，
+  //   否则汝南图上 9 支全都挂不上将（合并当天实测：leader 全 null、unitByName 查不到任何武将名，
+  //   而 b/c/d 三条线各自的探针都绿——各自造的数据都自己那套形状）。
+  //   对齐后的唯一写法：本部支 `isLeader=true`；`role` 主将那支是 'commander'（懂「本将」的层靠它），
+  //   其余本部支是 'leader'（c 线的整组展开、adjutant 的组锚点都按这个取）；称呼一律走 `leaderCfg`。
+  const normLeaderCfg = (a) => {
+    const lc = a.leaderCfg || a.leader || null;
+    if (!lc) return null;
+    return {
+      kind: a.commander ? 'commander' : 'deputy',
+      name: lc.name || null, style: lc.style || null, rank: lc.rank || null,
+      title: lc.title || null, trait: lc.trait || null,
+    };
+  };
   const ARMY_SCN = (SCN && Array.isArray(SCN.army) && SCN.army.length)
     ? SCN.army.map(a => {
         const t = ARMY_ALL.find(x => x.type === a.type) || ARMY_ALL[0];
+        const head = !!(a.isLeader || a.role === 'leader');
         return {
           id: a.id, name: a.name, type: a.type, speed: t.speed, 上限键: t.上限键,
           range: t.range, damage: t.damage, cooldown: t.cooldown,
-          role: a.id === 'INF' ? 'commander' : null, person: null,
+          role: (a.commander || a.id === 'INF') ? 'commander' : (head ? 'leader' : null),
+          person: a.person || a.general || null,
+          // 166：汝南图数据可自带 group/isLeader/leaderCfg（名单与称呼由 world 线按 83 注入）；
+          //   没带就回落按 ARMY_ALL 同兵种的那条填，保证关卡模式也有组结构。
+          group: a.group || (ARMY_ALL.find(x => x.type === a.type) || {}).group || null,
+          isLeader: head,
+          leaderCfg: normLeaderCfg(a),
         };
       })
     : null;
@@ -1308,7 +1427,14 @@
     //   不列就**不会**从 ARMY 表带过来（第一版漏了这两个字段，b 层拿到的全是 null，
     //   于是 normalizeRoles 一行都不生效，"敌主将"照旧点不到）。
     role:a.role||null, person:a.person||null,
+    // 166：组归属随编成生成写一次（不另起一份）。旧剧本/夹具没有 group 列时全为 null，
+    //   groupOf() 返回 null、按单支处理——旧写法照旧可用。
+    group:a.group||null, isLeader:!!a.isLeader, leaderCfg:a.leaderCfg||null,
   }));
+  // 166：本部支的 `role` 在这里补一次（编成表里只写了 `isLeader`，而 c 线的整组展开、
+  //   adjutant 的组锚点都按 `role==='leader'` 取，见作业单 §0）。主将那支保持 'commander'
+  //   ——「本将／我」的自我指代与界面上的「· 主将」都靠它。
+  for(const u of units) if(u.isLeader && u.role !== 'commander') u.role = 'leader';
   // 敌方由**同一张 ARMY 表**生成（id 加 `E_` 前缀、名字加"敌"），所以"双方同构"只有一份编成可改。
   // `E_INF` 仍是 enemies[0]：敌主将挂在它身上（见下方 leader 赋值）。
   // **关卡模式下一支都不在场上**：第一阶段地图上不放敌军，五支在阶段 1 达成那一刻才刷（见 spawnWave）。
@@ -1318,20 +1444,41 @@
   //   视野、伤害里全是隐形的。那种 bug 只在真机上"敌人站着不还手"时才暴露，单测很难抓到。
   //   兵力 0 的部队在所有判据里就等于"不在场"（cellState / countIn / 目标筛选一律看 hp>0）。
   const WAVE = (SCN && SCN.wave && Array.isArray(SCN.wave.groups))
-    ? SCN.wave.groups.reduce((acc, g) => acc.concat(g.at.map(p => ({ x: p.x, y: p.y, group: g.key, camp: g.camp }))), [])
+    ? SCN.wave.groups.reduce((acc, g) => acc.concat(g.at.map(p => ({
+        x: p.x, y: p.y,
+        // `group` 仍是**这一波走哪一路**（north／west／east）——c′ 的"先压向最近营地"按它分波，
+        //   166 的武将组另走 `unitGroup`。两者混成一份，c′ 的 legion 会按武将组重新分波。
+        group: g.key, camp: g.camp,
+        // 166：wave 数据开始自带 id／name／兵种／组／本部标记与将领（世界与 d 的 9 支 3 组要靠它）。
+        //   合并当天实测：这一段原来只搬 `x/y/group/camp`，于是 9 支敌全叫「敌军undefined队」——
+        //   `'甲乙丙丁戊'[i]` 只有 5 个字，第 6 支起是 undefined；名字、将领、组全丢。
+        unitGroup: p.group || null,
+        id: p.id || null, name: p.name || null, type: p.type || SCN.wave.type,
+        isLeader: !!(p.isLeader || p.role === 'leader'), commander: !!p.commander,
+        leaderCfg: p.leaderCfg || p.leader || null,
+      }))), [])
     : [];
   const enemies = ARMY_SCN
     ? WAVE.map((p, i) => {
-        const t = ARMY_ALL.find(a => a.type === SCN.wave.type) || ARMY_ALL[0];
+        const type = p.type || SCN.wave.type;
+        const t = ARMY_ALL.find(a => a.type === type) || ARMY_ALL[0];
+        const lc = p.leaderCfg ? normLeaderCfg(p) : null;
         const u = base(p.x, p.y, {
-          id: 'E' + (i + 1), name: '敌军' + '甲乙丙丁戊'[i] + '队', type: SCN.wave.type, team: 'red',
+          // 166：id／名字／兵种一律取 wave 数据（敌我同构：`<武将名>部·<兵种>`）。
+          //   名字缺省才退回旧口径「敌军甲队」——所以字母表补到九位，第 6 支不会再是 undefined。
+          id: p.id || ('E' + (i + 1)),
+          name: p.name || ('敌军' + '甲乙丙丁戊己庚辛壬'[i] + '队'),
+          type, team: 'red',
           color: RED_INK[i % RED_INK.length], speed: t.speed,
           // morale 必须显式给：base() 的默认值里没有它，漏了就是 undefined，
           //   士气结算一旦做加减就成了 NaN（第一版实测：刷出 7 秒后这支部队 hp 变 NaN）。
           hp: 0, maxHp: 兵力上限(t.上限键, null) * (SCN.wave.hpScale || 1),
           morale: 开局士气(),
           上限键: t.上限键, facing: 6, range: t.range, damage: t.damage, cooldown: t.cooldown,
-          state: '待发', role: null, person: null,
+          state: '待发',
+          person: lc ? lc.name : null,
+          role: p.commander ? 'commander' : (p.isLeader ? 'leader' : null),
+          group: p.unitGroup || null, isLeader: p.isLeader, leaderCfg: lc,
         });
         u.spawnAt = { x: p.x, y: p.y };
         // `auto` 是 c′ 自主档的开关与记忆。camp 在刷出时定死（"先压向最近的营地"是开局那一刻的最近）。
@@ -1344,7 +1491,12 @@
     上限键:a.上限键,
     facing:6, range:a.range, damage:a.damage, cooldown:a.cooldown, state:'驻守',
     role:a.role||null, person:a.person||null,
+    // 166：组归属随编成生成写一次（不另起一份）。旧剧本/夹具没有 group 列时全为 null，
+    //   groupOf() 返回 null、按单支处理——旧写法照旧可用。
+    group:a.group||null, isLeader:!!a.isLeader, leaderCfg:a.leaderCfg||null,
   }));
+  // 166：与蓝方同一句（见上）——本部支的 role 在生成后补一次，敌我对称。
+  for(const u of enemies) if(u.isLeader && u.role !== 'commander') u.role = 'leader';
   // 后方点（溃退跑这里）= **本方本营的营心**，不写坐标。
   //   55 修：原来写的是 x=5 / x=120，等于把 BASES 的坐标又抄了一遍。
   //   抄一遍的代价是"挪一下本营，溃退的部队还跑回原来那块空地"——那地方不会回血，
@@ -1368,12 +1520,31 @@
   // 主将不单独持有血量，部队没全灭它就不死——见 leaderFalls()。
   // 83：`name` 走 `person || 角色名`。填了人名之后**人名叫得响、角色名也照旧叫得响**
   //   （"主将"永远是身份，人名是称呼），两者都在 b 层的别名里，见 understand.js。
-  units[0].leader={kind:'commander',name:ARMY_ALL[0].person||'主将',alive:true};
-  // 敌军也有主将（㊺）：主将战败＝本局结束，两边对称。
-  //   挂在主将队（`enemies[0]`）上——它因此**不再巡逻**，改坐镇本营（c′ 的"将不离营"，见 enemy_commander.js）。
-  //   不这么做的话，胜负就被"谁先撞见谁"决定，玩家会觉得赢得莫名其妙、输得也莫名其妙。
-  //   关卡模式的敌军没有主将队（上司定），这里就没有可挂的部队——胜负交给关卡裁决。
-  if (enemies[0] && !SCN) enemies[0].leader={kind:'commander',name:ARMY_ALL[0].person?'敌'+ARMY_ALL[0].person:'敌主将',alive:true};
+  // 166：这一段从"只给主将挂将"扩写成"给每支本部支挂将"，不另起一份。
+  //   主将那支 kind='commander'、其余本部支 kind='deputy'；称呼四字段（name/style/rank/title）
+  //   走 leaderCfg（world 线按 83 生成规则注入），缺省回落泛称，旧写法（只有主将有将）照旧可用。
+  //   敌军同样挂（㊺ 敌我同构）：主将战败＝本局结束，副将本部归零走 166 阵亡后果。
+  //   关卡模式敌军没有主将队，leaderCfg 由关卡数据带；没有就不挂——胜负交给关卡裁决。
+  function makeLeaderOf(u, side){
+    const cfg=u.leaderCfg||{};
+    const isCmd=!!(cfg.kind==='commander'||(side==='blue'&&u===units[0])||(side==='red'&&u===enemies[0]&&!SCN));
+    const fallback=isCmd?(side==='red'?'敌主将':'主将'):(side==='red'?'敌副将':'副将');
+    return {
+      kind: isCmd?'commander':'deputy',
+      name: cfg.name || (u.person?(side==='red'?'敌'+u.person:u.person):fallback),
+      style: cfg.style||null, rank: cfg.rank||null, title: cfg.title||null,
+      trait: cfg.trait||null, alive:true,
+    };
+  }
+  for(const u of units)  if(u.isLeader) u.leader=makeLeaderOf(u,'blue');
+  for(const u of enemies)if(u.isLeader) u.leader=makeLeaderOf(u,'red');
+  // 敌军主将即便关卡模式没有 isLeader 标记，也要按旧的 ㊺ 规则挂上（除非已有）；
+  //   这里保住旧行为：原代码在 !SCN 时给 enemies[0] 挂 commander。
+  if (enemies[0] && !SCN && !enemies[0].leader)
+    enemies[0].leader={kind:'commander',name:ARMY_ALL[0].person?'敌'+ARMY_ALL[0].person:'敌主将',alive:true};
+  // 特性折进本部支（生成时一次）；buildGroups 在两类单位都挂好 leader 后构建。
+  for(const u of allUnits) if(u.isLeader&&u.leader) applyTraitStats(u);
+  buildGroups('blue',units); buildGroups('red',enemies);
   // 2026-11-12 拍板：上面两份「差额兵力」不再写在上限表里，改由将领加成通道给。
   //   开局按带将后的上限满编（此时未损失，不涉及回血）；**不走 重算上限()**，
   //   那条路径是给中途挂将用的，语义不同，别混用。蓝红同一行代码，敌我对称。
@@ -1445,15 +1616,22 @@
   //   上限 32：同屏 30 支以上不掉帧是 ui 的判据，攒太多只会让队列无界增长。
   const SHOTS_MAX = 32;
   let shots = [];
+  // 164 d：给 sfx 的第二份只读队列。ui 取 drainShots、sfx 取 drainShotSounds，
+  // 两边各取各的、条数同源；同步 push/裁剪，不碰 shots 本身的存取与结算。
+  let shotSounds = [];
   function pushShot(attacker, target, hit) {
-    shots.push({
+    const s = {
       from: { x: attacker.cx == null ? attacker.x : attacker.cx, y: attacker.cy == null ? attacker.y : attacker.cy },
       to:   { x: target.x, y: target.y },
       team: attacker.team, hit: !!hit
-    });
+    };
+    shots.push(s);
+    shotSounds.push(s);
     if (shots.length > SHOTS_MAX) shots.splice(0, shots.length - SHOTS_MAX);  // 丢最旧的
+    if (shotSounds.length > SHOTS_MAX) shotSounds.splice(0, shotSounds.length - SHOTS_MAX);
   }
   function drainShots() { const out = shots; shots = []; return out; }
+  function drainShotSounds(){ const out = shotSounds; shotSounds = []; return out; }
 
   // ── 160 D2：画面外军情通报 ──────────────────────────────────────────
   //   画面里的事 toast 已经够了；画面外的己方四件事（遇敌/接战/溃退/阵亡）玩家看不见，
@@ -1937,7 +2115,9 @@
     if(unit.hp<=0)return;
     unit.morale=Math.max(0,Math.min(100,unit.morale+amount));
     if(unit.isRouted){if(unit.morale>=MORALE.RALLY_AT)rallyUnit(unit);return;}
-    if(unit.morale<=MORALE.ROUT_AT)startRout(unit);
+    // 166 沉稳：本部支溃退线 25→15（traitOf 只读本部，成员支返回 null 走原门槛）。
+    const T=traitOf(unit), line=(T&&T.溃退线!=null)?T.溃退线:MORALE.ROUT_AT;
+    if(unit.morale<=line)startRout(unit);
   }
   // 伤害系数（士气唯一的战力出口）：0.55（崩溃）→ 1.15（满士气）。
   //   **全库只有这一个口径**——attack() 与 ui 面板都从这里取。两处各写一遍公式，
@@ -2640,6 +2820,38 @@
     }
     return out;
   }
+  // 166（任务书 §3.2）：一组三支到点后按兵种分配方位——枪朝敌、弓在后、骑在侧翼。
+  //   复用 collectSlots 的同一套落点/寻路判据（cellFreeFootprint + taken + findPath），
+  //   只是把"候选中心"从同一个目标格换成三个方位格；不新建寻路、不新建落点规则。
+  //   朝向取"本部→目标"方向；无敌情时由调用方给的行进方向兜底（这里目标点即方向来源）。
+  //   每支在自己的方位格邻域找最近可站可达格，taken 保证三支不挤同一格。
+  function groupArmSlots(list,cx,cy){
+    const taken=[],out=[];
+    const head=list.find(u=>u.isLeader)||list[0];
+    // 朝向：本部当前位置指向目标点；零向量时朝东（与开局蓝方 facing=2 同源）。
+    let dx=cx-head.cx, dy=cy-head.cy;
+    const L=Math.hypot(dx,dy)||1; dx/=L; dy/=L;
+    // 三兵种的方位偏移（沿朝向的单位向量旋转）：枪朝敌 +前、弓 −后、骑 ±侧翼。
+    const OFF={ '枪兵':[dx*2,dy*2], '弓兵':[-dx*2,-dy*2], '骑兵':[-dy*2,dx*2] };
+    const sorted=list.slice();   // 保持调用方顺序；taken 决定具体格，顺序只影响先后挑格
+    for(const u of sorted){
+      const o=OFF[u.type]||[0,0];
+      const ax=Math.round(cx+o[0]), ay=Math.round(cy+o[1]);
+      const cands=[];
+      for(let y=ay-3;y<=ay+3;y++)for(let x=ax-3;x<=ax+3;x++){
+        if(!inside(x,y)||tileBase(x,y)==='river')continue;
+        if(!cellFreeFootprint(u,x,y))continue;
+        if(taken.some(t=>t.x===x&&t.y===y))continue;
+        cands.push({x,y,d:Math.hypot(x-ax,y-ay)});
+      }
+      cands.sort((a,b)=>a.d-b.d);
+      for(const c of cands){
+        const path=findPath(u,sxOf(u),syOf(u),c.x,c.y);
+        if(path!==null){taken.push({x:c.x,y:c.y});out.push({unit:u,x:c.x,y:c.y,path});break;}
+      }
+    }
+    return out;
+  }
   // ── 合围的围位（72）────────────────────────────────────────────────────
   // 一个目标、多支部队、各自一个方位：这是"一条指令里多个同步主谓宾"落到地面上的样子。
   //   · 八支部队以内就站**周围八格**（步战射程 1 格，贴上去就能打），
@@ -2873,7 +3085,12 @@
   function groupAssign(list,cx,cy,kind,opts){
     opts=opts||{};
     detachFollow(list);                                  // 124：群体命令同样优先于跟随
-    const live=list.filter(u=>u.hp>0&&!u.isRouted);
+    // 166：本部已阵亡（leader.alive=false）的组此后拒绝任何点名命令——成员支本身还活着，
+    //   但没有将了。b/c 展开整组后传进来的 list 里，本部支的 leader 就是判据；旧剧本无 group/leader
+    //   时 groupDead() 恒 false，行为一字不变。被拒的支从名单剔除，不到达、不改名。
+    const groupDead=u=>!!(u.group && !groupLeaderAlive(u));
+    const refused=list.filter(groupDead), live=list.filter(u=>u.hp>0&&!u.isRouted&&!groupDead(u));
+    if(refused.length&&!live.length){toast('这几支的将军已经阵亡，队伍散了，叫不应了。');return {n:0,failed:refused.length};}
     if(!live.length){toast('选中的部队已阵亡或正在溃退，无法受命。');return {n:0,failed:0};}
     // 162（②）：群体命令同样取消冲锋（理由同 orderMove：chargeTick 会把新路径顶掉）
     for(const u of live)if(u.charge)chargeStop(u,null);
@@ -2883,7 +3100,10 @@
       return {n:ok?1:0,failed:ok?0:1};
     }
     if(kind==='RALLY'&&live.length<2){toast('集结需要至少两支可用部队；单独一支直接用移动即可。');return {n:0,failed:0};}
-    const assigned=collectSlots(live,cx,cy);
+    // 166：整组到点按兵种分方位。判据：恰好一组（含本部）的 3 支；旧调用/半组/多组仍走 collectSlots。
+    const oneGroup = live.length===3 && !!live[0].group && live.every(u=>u.group===live[0].group)
+                     && live.some(u=>u.isLeader);
+    const assigned = (oneGroup && kind!=='RALLY') ? groupArmSlots(live,cx,cy) : collectSlots(live,cx,cy);
     if(!assigned.length){
       // 目标整个落在禁区里时，把真实原因说出来，不甩锅给"地形限制"
       const blocked=live.every(u=>inAvoid(u.avoid,cx,cy));
@@ -3062,12 +3282,18 @@
   //   本开关只是"按圈批量下同一条令"，复用同一套 followStep——不另写第二套跟随逻辑。
   //   所以跟随的手感（统一 2.5 格停距、只站主将的侧后方、射程内有敌就地还手）与点名跟随时一模一样。
   const FOLLOW = {
-    // 161（② 上司："下属部队在营地里，我点领军没有识别到下属部队"）：
-    //   半径从 25 改成**整张图**。25 是 132 定的（"开局散在圈外的永远挂不上"），
-    //   可它把这条按键变成了"只有身边的兵听我的"——本营/营地离主将常常 60~120 格，
-    //   点下去一个都不动，玩家读到的就是"没识别到"。领军是玩家的明令：
-    //   按下去就是"全体跟我走"，远近不是它的条件。
-    JOIN: 1e6,
+    // 163（上司 2026-12-10："范围改成只在主地图生效"）：
+    //   "主地图"＝主将眼前那一屏（ui 的 viewTiles），与"小地图/全图"（整张 224×168）相对。
+    //   161 把进圈线放到 1e6（全图），解决的是"营地的兵点领军没反应"；但那把这条键
+    //   变成了全图号令。现在收回画面范围：屏内的兵（含屏内的营地）跟随，屏外不跟随。
+    //   进圈判据已是矩形（下面 `inFollowView`），`JOIN` 不再参与进圈；留 16（≈屏对角 16.7）
+    //   只为 `followState().radius` 的老调用方——ui 玩具数显示"主将 16 格内"，真口径见 scope。
+    JOIN: 16,
+    // 一屏的兜底半宽／半高（格），与 ui.js 的 VIEW_TILES=20、4:3 同一套数。
+    //   视口缺席（探针/剧本/未接线的 ui）时用主将居中的这个矩形，判据形状与真机一致——
+    //   用圆会放掉斜角上 3 格的兵，而真实画面是矩形。
+    VIEW_HALF_W: 13.3,
+    VIEW_HALF_H: 10,
     RING: 2.5,        // 起始停距（第一环）。原先按加入顺序做 2.5/3.6/4.7 的阶梯，主将一停就拉成一列
     MIN_D: 2.0,       // 两支跟随者锚点的最小间距（132）。包围盒 1.81 格，留 0.19 格缝，画面不再压在一起
     MAX_R: 8,         // 围不下时半径往外试的上限；到 8 格还排不开就承认围不下，不无限外扩
@@ -3159,6 +3385,21 @@
   //   两者判据不同，这是有意的：自动扫圈要保守（刚被点名的部队不许被跟随偷偷顶掉），
   //   玩家亲手按是人自己改主意，不存在"顶掉玩家的令"这回事。
   //   返回值＝这一次真正新拉进来几支，调用方拿它报数，也拿它判"这一下是开还是关"。
+  // 163：在主地图（主将眼前一屏）里吗——领军进圈的唯一判据。
+  //   有视口（ui 每帧写 viewTiles）→ 用矩形；屏内一律跟随，包括屏里的营地。
+  //   没视口（探针/剧本/未接线）→ 主将居中的兜底矩形，数与 ui 的 20 格高、4:3 同源。
+  //   形状必须是矩形：一屏 26.7×20 格，用半径会放掉斜角上的兵，且圆半径取 16 会误放
+  //   正东 16 格（真机屏外）。屏外就是屏外，不按距离放宽。
+  function inFollowView(u){
+    if(!u)return false;
+    const ux = u.cx == null ? u.x : u.cx, uy = u.cy == null ? u.y : u.cy;
+    if (viewport) {
+      return ux >= viewport.x0 && ux <= viewport.x1 && uy >= viewport.y0 && uy <= viewport.y1;
+    }
+    if (!commander) return false;
+    return Math.abs(ux - commander.x) <= FOLLOW.VIEW_HALF_W
+        && Math.abs(uy - commander.y) <= FOLLOW.VIEW_HALF_H;
+  }
   function followSync(dt, force){
     if(!followOn)return 0;
     // 主将没了，跟随就失去对象：整圈一起解除，不留一批 order=FOLLOW 的部队永远"跟随待命"。
@@ -3174,7 +3415,9 @@
       if(u===commander)continue;
       if(u.hp<=0 || u.isRouted){u.following=false;continue;}
       if(u.following)continue;
-      if(distance(u, commander) > FOLLOW.JOIN)continue;
+      // 163：进圈＝在主地图一屏内（含屏内营地）；屏外不拉。已在圈里的照 132 的规矩，
+      //   出屏也不脱队——这里只管"谁能进来"，出屏脱队会把主将冲锋甩开的后队全放掉。
+      if(!inFollowView(u))continue;
       if(!force && !followFree(u))continue;
       if(followAttach(u))n++;
     }
@@ -3198,7 +3441,7 @@
     const n = units.filter(u=>u.following).length;
     toast(n
       ? `${n} 支部队开始领军：跟着主将走，主将冲锋时一起冲；点名叫到谁，谁就脱离领军。`
-      : `已开启领军：所有部队都会跟上（不再按距离）。现在手头没有可跟的部队。`);
+      : `已开启领军：主地图这一屏里的部队都会跟上（屏外的不跟）。现在画面里没有可跟的部队。`);
     return true;
   }
   // ── 161（② 上司："我站在北营边上点领军，在北营里的部队没反应，不跟着走"）──
@@ -3317,7 +3560,10 @@
       u.breakout = true;                                // driveStep 会按 willStand 重算，这里盖回去
     }
   }
-  function followState(){return {on:followOn, radius:FOLLOW.JOIN, count:units.filter(u=>u.following).length};}
+  // 163：radius 保留为数值（老调用方照旧读），另给 scope 说明范围口径。
+  //   ui.js 的文案 `radius>=1e5 ? '所有部队'` 已过时——JOIN 从 1e6 收到 16，
+  //   ui 会显示"主将 16 格内"，只对了一半（真口径是矩形画面）。ui 线接线挂账，我没改 ui.js。
+  function followState(){return {on:followOn, radius:FOLLOW.JOIN, scope:'主地图一屏', count:units.filter(u=>u.following).length};}
   function chargeState(){
     const c = commander;
     if(!c || !c.charge)return null;
@@ -3429,6 +3675,10 @@
     //   放在封顶之前，探针记录的「封顶前理论值」口径不变。
     const 残兵减伤=残兵减伤比例(target);
     if(残兵减伤>0)damage=Math.round(damage*(1-残兵减伤));
+    // 166 坚守：本部支驻守（hold 存在、state 驻守）时挨打 −15%；只作用本部（traitOf 只读本部）。
+    const Tdef=traitOf(target);
+    if(Tdef&&Tdef.驻守减伤!=null&&target.hold&&target.order==='DEFEND')
+      damage=Math.round(damage*(1-Tdef.驻守减伤));
     // 单次伤害封顶：背面 × 克制 × 迂回能到 3 倍以上，不封顶就会一击秒杀，士气系统直接架空
     damage=Math.max(1,Math.min(damage,Math.round(target.maxHp*AWARE.MAX_HIT)));
     扣减兵力(target,damage);attacker.attackTimer=attacker.cooldown;target.lastHitBy=attacker.id;
@@ -3529,6 +3779,8 @@
         let note='';
         if(target.leader&&target.leader.alive&&leaderFalls(target,{cause:'annihilated',attacker})){
           retireLeader(target,capHow);
+          // 166：只有本部支（副将）归零才连坐同组两支；普通支即使有将也不触发。
+          if(target.isLeader)leaderDownMembers(target);
           note=capHow?`${target.leader.name}被生擒。`:`${target.leader.name}同时战死。`;
           // 2026-11-13 拍板：将领被击破都会影响士气，不只主将。
           //   主将阵亡那两条不用报（我方主将＝终局，敌方主将也＝终局，扣了看不见）；
@@ -4068,7 +4320,8 @@
             const before=u.morale;
             u.morale=Math.max(0,u.morale-MORALE.SIEGE_RATE*(faces-1)*dt);
             if(u.morale!==before)dirty=true;
-            if(u.morale<=MORALE.ROUT_AT)startRout(u);
+            const Tr=traitOf(u), lr=(Tr&&Tr.溃退线!=null)?Tr.溃退线:MORALE.ROUT_AT;
+            if(u.morale<=lr)startRout(u);
           }
         }
         continue;
@@ -4086,6 +4339,15 @@
       let aura=0;
       const boss=commanderOf(u.team);
       if(boss&&boss.hp>0&&!boss.isRouted&&boss!==u&&distance(u,boss)<=MORALE.AURA_RADIUS)aura=MORALE.AURA;
+      // 166 鼓舞：身边（同 RADIUS）友军本部支带鼓舞 → 稳态 +5；由"别人"提供，自己不叠自己。
+      //   只读 traitOf，成员支没有该特性，所以只有带鼓舞的将本部才给周围加。
+      let traitAura=0;
+      for(const o of allUnits){
+        if(o===u||o.team!==u.team||o.hp<=0||o.isRouted)continue;
+        const To=traitOf(o);
+        if(To&&To.士气稳态!=null&&distance(u,o)<=MORALE.RADIUS)traitAura+=To.士气稳态;
+      }
+      aura+=traitAura;
       // 营地：控住那一处、人在营内 → 稳态抬一档（2026-10-28 ㊺，54 改为逐营地判定）
       // 本营：自己家营内也给同样的加成（54 新增——本营从"命门"升级成"补给点"）
       const inCamp = campAt(u) || ((hb=>hb && u.team===hb.side && inRect(u,hb,0))(baseOf(u.team)));
@@ -4103,7 +4365,8 @@
       if(u.morale<target)u.morale=Math.min(target,u.morale+MORALE.UP*dt);
       else if(u.morale>target)u.morale=Math.max(target,u.morale-MORALE.UP*dt);
       if(u.morale!==before)dirty=true;
-      if(u.morale<=MORALE.ROUT_AT)startRout(u);
+      const Tu=traitOf(u), lu=(Tu&&Tu.溃退线!=null)?Tu.溃退线:MORALE.ROUT_AT;
+      if(u.morale<=lu)startRout(u);
     }
     checkRally();
     return dirty;
@@ -4964,8 +5227,8 @@
     // 时间纪律（66）：STEP＝固定逻辑步长；alpha＝当前帧在两步之间的插值位置（0~1）
     get alpha(){return _alpha},
     drainToasts,drainEvents,logEvent,toast,peekLastToast,
-    // 160 D2/D3：画面外军情与箭矢出口（都是只读出口，不参与任何判定）
-    drainShots,drainReports,
+    // 160 D2/D3 + 164 d：画面外军情、箭矢出口、放箭音只读出口（都不参与任何判定）
+    drainShots,drainReports,drainShotSounds,
     // 认知与状态更新（aware_test 探针直接调用）
     updateAwareness,directionTo,turnToward,attack,
     enemyThink,patrolStep,clampToZone,findBackoffCell,unitThink,
@@ -4978,6 +5241,11 @@
     //   setHoldFire/exposed 是"伏着不动"的唯一开关，setArmed 是把"在等什么"挂到部队上。
     condMet,setHoldFire,exposed,setArmed,foeMatchesKind,watchersOf,
     groupAssign,ringPositions,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
+    // 166：武将指挥结构的四个只读出口（b/c/ui 都从这里取，别各自遍历 allUnits）。
+    //   groupsOf(side) → GROUPS[]；groupOf(unit) → {id,side,leaderUnit,members:[id]} | null；
+    //   leaderOf(unit) → {kind,name,style,rank,title,trait,alive} | null；unitByName(name) → unit | null。
+    //   旧剧本无 group/leader 时前三个返回 null、unitByName 返回 null，单支行为不变。
+    groupsOf,groupOf,leaderOf,unitByName,GROUPS,traitOf,groupArmSlots,hasNamedGenerals,
     driveStep,driveStop,            // 123：手机端摇杆直控（静默版移动，松手即停）
     // 124：主将状态技能键——跟随圈与方向冲锋（同一个冲锋属性，两个入口）
     FOLLOW,CHARGE,followToggle,followPress,followState,followSync,detachFollow,

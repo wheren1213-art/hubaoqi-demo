@@ -42,6 +42,63 @@
 
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
+  // ── 166：武将编成（9 支 3 组，敌我同构）─────────────────────────────────
+  // 名单按种子生成，但**走独立 rng**：地形/河/桥/营地的 rng 消耗顺序是 ?seed= 复现的硬约束，
+  // 多消耗一次就把整张图换掉。只有 perSide===9（166 起的生产编成）才挂这份表，
+  // 老的单测默认 5 支保持原样，不必改断言。
+  const GENERAL_SURNAMES = ['关','张','赵','马','黄','夏侯','诸葛','姜','魏','徐','曹','孙','周','陆','吕','袁'];
+  const GENERAL_GIVEN = ['羽','飞','云','龙','超','忠','惇','郃','览','延','福','苞','统','盖','蒙','肃'];
+  const GENERAL_TRAITS = ['勇猛', '沉稳', '迅捷', '坚守'];
+  const ROSTER_TYPES = ['枪兵', '弓兵', '骑兵'];
+  const ROSTER_MEMBERS = { '枪兵': ['弓兵', '骑兵'], '骑兵': ['枪兵', '弓兵'], '弓兵': ['枪兵', '骑兵'] };
+
+  function makeRoster(sd) {
+    const r = mulberry32((sd ^ 0x16616616) >>> 0);
+    const pick = arr => arr[Math.floor(r() * arr.length) % arr.length];
+    const used = new Set(), names = [];
+    while (names.length < 6) {
+      const nm = pick(GENERAL_SURNAMES) + pick(GENERAL_GIVEN);
+      if (used.has(nm)) continue;
+      used.add(nm); names.push(nm);
+    }
+    const shift = Math.floor(r() * 3) % 3;
+    const out = { blue: [], red: [] };
+    for (let side = 0; side < 2; side++) {
+      const team = side === 0 ? 'blue' : 'red';
+      for (let g = 0; g < 3; g++) {
+        const name = names[side * 3 + g];
+        const main = ROSTER_TYPES[(shift + g) % 3];
+        const trait = GENERAL_TRAITS[(shift + g) % GENERAL_TRAITS.length];
+        const types = [main].concat(ROSTER_MEMBERS[main]);
+        for (let i = 0; i < 3; i++) {
+          const leader = i === 0;
+          out[team].push({
+            id: (team === 'blue' ? 'B' : 'R') + 'G' + (g + 1) + '_' + (i + 1),
+            name: name + '部·' + types[i],
+            type: types[i],
+            group: 'G' + (g + 1),
+            role: leader ? 'leader' : null,
+            leader: leader ? { kind: 'general', name, trait, alive: true } : null,
+            trait: leader ? trait : null,
+            commander: !!(leader && g === 0),
+            general: name,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  function attachRoster(w, sd) {
+    const r = makeRoster(sd);
+    w.roster = r;
+    for (const side of ['blue', 'red']) {
+      const sp = w.spawns[side];
+      r[side].forEach((u, i) => { if (sp[i]) Object.assign(sp[i], u); });
+    }
+    return w;
+  }
+
   const KIND_NAME = { forest: '树林', hill: '高地', marsh: '洼地', camp: '营地', base: '本营', bridge: '桥' };
 
   function build(seed, opt) {
@@ -66,6 +123,7 @@
         delete w.fail;
         w.attempt = i + 1;
         w.seed = sd;
+        if (perSide === 9) attachRoster(w, sd);
         return w;
       }
     }
@@ -76,6 +134,7 @@
     last.degraded = why || '重试 40 次仍不满足约束';
     last.attempt = 40;
     last.seed = sd;
+    if (perSide === 9) attachRoster(last, sd);
     return last;
   }
 
@@ -437,21 +496,36 @@
     }
 
     // ── ⑨ 出生点 ────────────────────────────────────────────
-    // 本营内/营侧一字排开（y 间距 4）。落在营外朝河那一侧，开局第一屏就能看到部队。
+    // 本营内/营侧排开。落在营外朝河那一侧，开局第一屏就能看到部队。
+    // 166：9 支走「三组×连续三格」，组间纵向 4 格；其余人数走下面 81 的老布局。
     const spawns = { blue: [], red: [] };
     // 81：6 支以上改**两排**。一屏只有 26.7 格宽（`VIEW_TILES = 20`），8 支一字排开要 28 格，
     //   最远的两支开局就落在画面外——「全军」这类短令按 62 的规矩只喊给画面内的部队，
     //   于是"喊了全军、有一半没动"。两排之后阵线宽 16 格，一屏装得下。
     //   没有兵的格子留在第二排末尾，不影响"每支都有出生点"。
-    const twoRows = perSide > 5;
-    const cols2 = twoRows ? Math.ceil(perSide / 2) : perSide;
-    for (let i = 0; i < perSide; i++) {
-      const row = twoRows ? i % 2 : 0;
-      const col = twoRows ? Math.floor(i / 2) : i;
-      const dy = Math.round((col - (cols2 - 1) / 2) * 4);
-      const dx = row * 3;                       // 第二排离本营再远 3 格（仍在出生保护区里）
-      spawns.blue.push({ x: blueBase.x2 + 3 + dx, y: bc + dy });
-      spawns.red.push({ x: redBase.x1 - 3 - dx, y: rc + dy });
+    if (perSide === 9) {
+      // 166：三组×三支。组内三格连续（相邻），组间纵向隔 4；仍在本营出生保护区内。
+      //   顺序即 roster 顺序：第 0~2 支是第一组，3~5 第二组，6~8 第三组。
+      for (let g = 0; g < 3; g++) {
+        const dy = (g - 1) * 4;
+        for (let i = 0; i < 3; i++) {
+          const dx = i;
+          spawns.blue.push({ x: blueBase.x2 + 3 + dx, y: bc + dy });
+          spawns.red.push({ x: redBase.x1 - 3 - dx, y: rc + dy });
+        }
+      }
+    } else {
+      // 81：6 支以上改两排，老人数路径保持逐字不变（老测试钉着 5 个出生点与 4 格间距）。
+      const twoRows = perSide > 5;
+      const cols2 = twoRows ? Math.ceil(perSide / 2) : perSide;
+      for (let i = 0; i < perSide; i++) {
+        const row = twoRows ? i % 2 : 0;
+        const col = twoRows ? Math.floor(i / 2) : i;
+        const dy = Math.round((col - (cols2 - 1) / 2) * 4);
+        const dx = row * 3;                     // 第二排离本营再远 3 格（仍在出生保护区里）
+        spawns.blue.push({ x: blueBase.x2 + 3 + dx, y: bc + dy });
+        spawns.red.push({ x: redBase.x1 - 3 - dx, y: rc + dy });
+      }
     }
 
     // ── ⑩ 巡逻区与路线 ──────────────────────────────────────

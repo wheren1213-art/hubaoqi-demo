@@ -238,6 +238,49 @@
     blue: { x1: 8, y1: 140, x2: 23, y2: 155, side: 'blue', name: '我军本营' },
   };
 
+  // ── 166：武将编成（9 支 3 组，敌我同构）─────────────────────────────────
+  // 名单、本部兵种与特性取自任务书 §4；字段形状取自作业单 §0。
+  //   本部支 role:'leader'，另两支只有 group；leader:{kind,name,trait,alive}。
+  //   u.name = '<武将名>部·<兵种>'（三组各凑齐枪/弓/骑，d 层按兵种布阵）。
+  const GENERALS = {
+    blue: [
+      { id: 'GUANYU',   name: '关羽',   trait: '沉稳', main: '枪兵', commander: true },
+      { id: 'ZHANGFEI', name: '张飞',   trait: '勇猛', main: '枪兵', commander: false },
+      { id: 'ZHAOYUN',  name: '赵云',   trait: '迅捷', main: '骑兵', commander: false },
+    ],
+    red: [
+      { id: 'XIAHOUDUN', name: '夏侯惇', trait: '勇猛', main: '枪兵', commander: true },
+      { id: 'ZHANGHE',   name: '张郃',   trait: '迅捷', main: '骑兵', commander: false },
+      { id: 'GAOLAN',    name: '高览',   trait: '坚守', main: '枪兵', commander: false },
+    ],
+  };
+  // 本部之外补两支：本部枪 → 弓+骑；本部骑 → 枪+弓。三组都是枪弓骑各一。
+  const MEMBER_TYPES = { '枪兵': ['弓兵', '骑兵'], '骑兵': ['枪兵', '弓兵'], '弓兵': ['枪兵', '骑兵'] };
+  // 我方三组列阵锚点：组内三支占连续三格，组间至少隔 4。
+  //   坐标在营北平地，地形逐格验过（check 里每次都重验）。
+  const DEPLOY_ANCHORS = [{ x: 12, y: 136 }, { x: 18, y: 136 }, { x: 12, y: 132 }];
+
+  function unitOf(g, i) {
+    const type = [g.main].concat(MEMBER_TYPES[g.main])[i];
+    const leader = i === 0;
+    return {
+      id: g.id + '_' + (i + 1),
+      name: g.name + '部·' + type,
+      type,
+      group: g.id,
+      role: leader ? 'leader' : null,
+      leader: leader ? { kind: 'general', name: g.name, trait: g.trait, alive: true } : null,
+      trait: leader ? g.trait : null,
+      commander: !!(leader && g.commander),
+      general: g.name,
+    };
+  }
+  function rosterOf(side) {
+    const out = [];
+    for (const g of GENERALS[side]) for (let i = 0; i < 3; i++) out.push(unitOf(g, i));
+    return out;
+  }
+
   // 河带子：每条链是一串 {x,y,w}（游戏格坐标、段中心、段宽）。
   //   逐行取段 → 跨行按中心最近贪心配对，一条臂一条链；分叉处允许断，视觉上重叠即连通。
   const BANDS = [
@@ -364,31 +407,15 @@
     if (BASE_DEF.red) out.red = mk(BASE_DEF.red);
     return out;
   }
-  // 出生点：本营外侧一圈里的平地，离本营近、彼此不挨着。给 8 个槽，用几支取前几个。
+  // 出生点：166 起按组排——每组三支 x 间隔 2（组内相邻），组间 y/x 至少隔 4。
+  //   九个槽的顺序与 SCENARIO.army 一致：三组依次各三支。
+  //   这张图没有敌方本营，红方出生槽仍为空；敌军落点由 SCENARIO.wave 给。
   function spawns() {
-    const pick = base => {
-      const cx = (base.x1 + base.x2) / 2, cy = (base.y1 + base.y2) / 2;
-      const cand = [];
-      for (let y = base.y1 - 14; y <= base.y2 + 14; y++) {
-        for (let x = base.x1 - 14; x <= base.x2 + 14; x++) {
-          if (x < 1 || y < 1 || x > COLS - 2 || y > ROWS - 2) continue;
-          if (x >= base.x1 && x <= base.x2 && y >= base.y1 && y <= base.y2) continue;
-          if (at(x, y) !== '.') continue;
-          cand.push({ x, y, d: Math.hypot(x - cx, (y - cy) * 1.7) });
-        }
-      }
-      cand.sort((a, b) => a.d - b.d || a.y - b.y || a.x - b.x);
-      const got = [];
-      for (const c of cand) {
-        if (got.some(p => Math.max(Math.abs(p.x - c.x), Math.abs(p.y - c.y)) < 3)) continue;
-        got.push(c);
-        if (got.length >= 8) break;
-      }
-      return got.map(c => ({ x: c.x * K + (K >> 1), y: c.y * K + (K >> 1) }));
-    };
-    const out = { blue: pick(BASE_DEF.blue), red: [] };
-    if (BASE_DEF.red) out.red = pick(BASE_DEF.red);   // 没有敌营就没有敌方出生槽
-    return out;
+    const blue = [];
+    for (const a of DEPLOY_ANCHORS) for (let i = 0; i < 3; i++) {
+      blue.push({ x: (a.x + i) * K + (K >> 1), y: a.y * K + (K >> 1) });
+    }
+    return { blue, red: [] };
   }
 
   // ── 陆地连通块 ────────────────────────────────────────────────────────────
@@ -443,35 +470,31 @@
       {
         id: 2,
         title: '歼灭援军',
-        goal: '全歼五支敌军，且我方无部队阵亡',
-        detail: '敌军五支从三个方向压上：北营方向两支、西营方向两支、东北营方向一支。全是步战，没有主将队。',
+        goal: '全歼九支敌军，且我方无部队阵亡',
+        detail: '敌军三员将领各带三支，从北营、西营、东北营三个方向压上；我方同样九支三组。',
         camps: [],
-        enemy: { count: 5, type: '枪兵', commander: false },
+        enemy: { count: 9, type: '枪兵', commander: true },
       },
     ],
-    // 我方四支。**顺序有语义**：第 0 支是主将队（引擎按 units[0] 认主将）。
-    //   `slot` 是 spawns().blue 的下标，只在没有 deploy 时用。
-    //   `deploy` 是这张图自己的列阵：本营北侧一字排开（y=136，间距 8 格）。
-    //   为什么不直接用出生槽：槽是按"离营心最近"排的，四支会挤在营门外 17×4 的一小块里，
-    //   既看不出队形，开局第一道令就得先拆队。列阵是关卡设计的一部分，写在关卡数据里。
-    army: [
-      { id: 'INF',  name: '主将队', type: '枪兵', slot: 0, deploy: { x: 14, y: 136 } },
-      { id: 'INF2', name: '枪兵队', type: '枪兵', slot: 1, deploy: { x: 6,  y: 136 } },
-      { id: 'ARC',  name: '弓兵队', type: '弓兵', slot: 2, deploy: { x: 22, y: 136 } },
-      { id: 'CAV',  name: '骑兵队', type: '骑兵', slot: 3, deploy: { x: 30, y: 136 } },
-    ],
-    // 第二阶段敌军：三个方向、2/2/1。落点写死坐标（原图上挑的：靠营地、贴地图边、能展开）。
-    //   `camp` 只用来在标注与日志里说清"从哪边来"，不参与判据。
+    // 我方九支、三组，顺序即 spawns().blue 的槽位顺序（组内三支相邻）。
+    //   `slot` 是出生槽下标；没有 deploy 时直接用槽位坐标——166 起列阵本身就是按组排的，
+    //   不再需要另写一套"离营最近"的坐标。三组分别是关羽（主将）、张飞、赵云。
+    army: rosterOf('blue').map((u, i) => Object.assign(u, { slot: i })),
+    // 第二阶段敌军：三个方向 ×3 支，三个方向各挂一员将（夏侯惇／张郃／高览）。
+    //   落点写死坐标，组内占连续三格（相邻），方向之间彼此隔开。
+    //   `camp` 只用来在标注与日志里说清"从哪边来"，不参与判据；`key` 给 c′ 的自主档。
     wave: {
       at: 2,
-      // 敌军兵种。**必须写在这里**：`sim` 建这五支时要按兵种取数值与克制关系，
-      //   只写在 phases[1].enemy 里会让 wave 那一层读不到（第一版就漏了，type 是 undefined，
-      //   士气结算按兵种算权重时算出 NaN，只在这一支身上看得出来）。
+      // 旧引擎只认单一 type；166 起每支的真实兵种写在各自 at[i].type 上。
+      //   保留这个字段是为了让还没跟上 166 的装配层仍能建出九支，不至于 undefined。
       type: '枪兵',
       groups: [
-        { key: 'north', label: '北营方向', camp: 'CAMP_1', at: [{ x: 80, y: 5 }, { x: 76, y: 5 }] },
-        { key: 'west',  label: '西营方向', camp: 'CAMP_2', at: [{ x: 8, y: 83 }, { x: 8, y: 87 }] },
-        { key: 'east',  label: '东北营方向', camp: 'CAMP_3', at: [{ x: 176, y: 8 }] },
+        { key: 'north', label: '北营方向', camp: 'CAMP_1', general: 'XIAHOUDUN',
+          at: [[76, 5], [77, 5], [78, 5]].map((p, i) => Object.assign({ x: p[0], y: p[1] }, unitOf(GENERALS.red[0], i))) },
+        { key: 'west', label: '西营方向', camp: 'CAMP_2', general: 'ZHANGHE',
+          at: [[8, 83], [8, 84], [8, 85]].map((p, i) => Object.assign({ x: p[0], y: p[1] }, unitOf(GENERALS.red[1], i))) },
+        { key: 'east', label: '东北营方向', camp: 'CAMP_3', general: 'GAOLAN',
+          at: [[172, 8], [173, 8], [174, 8]].map((p, i) => Object.assign({ x: p[0], y: p[1] }, unitOf(GENERALS.red[2], i))) },
       ],
       // 敌军兵力倍率。1 ＝ 与我方同等编制。等接引擎实测手感之后再定要不要调。
       hpScale: 1,
@@ -494,11 +517,14 @@
     });
   }
 
-  // 敌军落点摊平：五个 {x,y,group,label}，顺序固定（先在组内、再按组的声明顺序）。
+  // 敌军落点摊平：九个 {x,y,id,name,type,group,role,leader,...}，顺序固定（先组内、再按组声明顺序）。
+  //   `group` 是武将组 id（作业单 §0），`front` 保留方向（c′ 的自主档读它）。
   function enemySlots() {
     const out = [];
     for (const g of SCENARIO.wave.groups) {
-      for (const p of g.at) out.push({ x: p.x, y: p.y, group: g.key, label: g.label, camp: g.camp });
+      for (const p of g.at) out.push(Object.assign({}, p, {
+        front: g.key, label: g.label, camp: g.camp,
+      }));
     }
     return out;
   }
@@ -539,7 +565,7 @@
       return { phase: 2, result: 'LOSE', why: '我方有部队被歼', event: null };
     }
     if (s.redAlive <= 0) {
-      return { phase: 2, result: 'WIN', why: '五支敌军全歼，我方无部队阵亡', event: null };
+      return { phase: 2, result: 'WIN', why: '九支敌军全歼，我方无部队阵亡', event: null };
     }
     return { phase: 2, result: null, why: null, event: null };
   }
@@ -601,6 +627,9 @@
       patrolZone: { x1: 0, y1: 0, x2: COLS - 1, y2: ROWS - 1 },
       patrols: {},
       spawns: { blue: deployments(), red: enemySlots() },
+      // 166：双方编成事实（9 支 3 组）。装配层按这份表挂 group / role / leader，
+      //   不再从名字反推武将。与 spawns 同一顺序，逐支对得上。
+      roster: { blue: rosterOf('blue'), red: rosterOf('red') },
       // 关卡：裁决函数一起给过去，引擎那边不再持有第二份规则。
       //   marks 是**快照**（刷出瞬间的五个点），不是每帧算的函数——小地图只标这一次。
       scenario: Object.assign({}, SCENARIO, { judge, marks: marks() }),
@@ -640,7 +669,7 @@
     }
     const lastSp = spawns();
     for (const side of ['blue']) {
-      eq(lastSp[side].length >= 8, side + ' 出生槽不足 8 个：' + lastSp[side].length);
+      eq(lastSp[side].length === 9, side + ' 出生槽应为 9 个，实际 ' + lastSp[side].length);
       for (const p of lastSp[side]) {
         const lx = Math.floor(p.x / K), ly = Math.floor(p.y / K);
         eq(standable(lx, ly), side + ' 出生点 ' + lx + ',' + ly + ' 不可站');
@@ -650,7 +679,7 @@
     const start = lastSp.blue[0];
     const s0 = S.at(Math.floor(start.x / K), Math.floor(start.y / K));
     eq(s0 >= 0, '蓝方出生点不在任何陆地块上');
-    // 红方没有本营，连通性改由"五个敌军落点"验（关卡段逐点断言，见下）。
+    // 红方没有本营，连通性改由"九个敌军落点"验（关卡段逐点断言，见下）。
     for (const c of CAMP_DEF) eq(S.at(c.x, c.y) === s0, c.name + ' 不可达');
     let riv = 0; for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) if (isRiver(x, y)) riv++;
     eq(riv > 200, '河格太少：' + riv);
@@ -669,51 +698,82 @@
     // ── 关卡自检 ──────────────────────────────────────────────────────────
     // 只验"纸上就能判死"的：人数对不对、落点站不站得住、规则在四种边界上有没有给出该给的答案。
     const scn = SCENARIO;
-    eq(scn.army.length === 4, '我方应为 4 支，实际 ' + scn.army.length);
-    eq(scn.army[0].id === 'INF', '第 0 支必须是主将队（引擎按 units[0] 认主将）');
-    for (const a of scn.army) {
-      eq(!!lastSp.blue[a.slot], '我方 ' + a.name + ' 的出生槽 ' + a.slot + ' 不存在');
-    }
     const dep = deployments();
-    eq(dep.length === 4, '我方列阵应为 4 支，实际 ' + dep.length);
-    for (const a of dep) {
-      eq(standable(a.x, a.y), '我方列阵 ' + a.name + ' 落点 ' + a.x + ',' + a.y + ' 不可站');
-      eq(S.at(a.x, a.y) === s0, '我方列阵 ' + a.name + ' 与战场不连通');
-    }
-    for (let i = 0; i < dep.length; i++) for (let j = i + 1; j < dep.length; j++) {
-      const d = Math.max(Math.abs(dep[i].x - dep[j].x), Math.abs(dep[i].y - dep[j].y));
-      eq(d >= 3, '我方列阵 ' + dep[i].name + ' 与 ' + dep[j].name + ' 只隔 ' + d + ' 格');
-    }
+    const blue = dep.map((p, i) => Object.assign({}, scn.army[i], { x: p.x, y: p.y }));
     const slots = enemySlots();
-    eq(slots.length === 5, '敌军应为 5 支，实际 ' + slots.length);
+    eq(scn.army.length === 9, '我方应为 9 支，实际 ' + scn.army.length);
+    eq(slots.length === 9, '敌军应为 9 支，实际 ' + slots.length);
+    eq(dep.length === 9, '我方列阵应为 9 处，实际 ' + dep.length);
     eq(['枪兵', '弓兵', '骑兵'].includes(scn.wave.type), '敌军兵种不合法：' + scn.wave.type);
-    const perGroup = {};
-    for (const p of slots) perGroup[p.group] = (perGroup[p.group] || 0) + 1;
-    eq(perGroup.north === 2 && perGroup.west === 2 && perGroup.east === 1,
-      '敌军 2/2/1 分配不对：' + JSON.stringify(perGroup));
+    const resolver = globalThis.SIM && globalThis.SIM.unitByName;
+    const TYPES = ['枪兵', '弓兵', '骑兵'];
+
+    // 166 编成校验：9 条、每组 3 支、每组恰好一个本部、武将名可被 unitByName 解析。
+    //   装配层还没接 unitByName 时，按 §0 的生成规则做结构校验；接上以后这条会真跑。
+    const checkGroup = (list, side, label) => {
+      const by = {};
+      for (const u of list) (by[u.group] = by[u.group] || []).push(u);
+      eq(Object.keys(by).length === 3, label + ' 应为 3 组，实际 ' + Object.keys(by).length);
+      for (const g of GENERALS[side]) {
+        const us = by[g.id] || [];
+        eq(us.length === 3, label + ' ' + g.name + ' 组应 3 支，实际 ' + us.length);
+        const heads = us.filter(u => u.role === 'leader');
+        eq(heads.length === 1, label + ' ' + g.name + ' 组本部应恰好 1 支，实际 ' + heads.length);
+        if (heads.length === 1) {
+          const L = heads[0].leader;
+          eq(!!L && L.kind === 'general' && L.name === g.name && L.trait === g.trait && L.alive === true,
+            label + ' ' + g.name + ' 本部 leader 字段不对：' + JSON.stringify(L));
+          eq(heads[0].commander === !!g.commander,
+            label + ' ' + g.name + ' 主将组标记不对：' + heads[0].commander);
+        }
+        const ts = new Set(us.map(u => u.type)), ns = new Set(us.map(u => u.name));
+        eq(ts.size === 3 && TYPES.every(t => ts.has(t)),
+          label + ' ' + g.name + ' 组兵种应枪/弓/骑各一，实际 ' + Array.from(ts).join('/'));
+        eq(ns.size === 3, label + ' ' + g.name + ' 组内有重名');
+        for (const u of us) {
+          eq(TYPES.includes(u.type), label + ' ' + u.name + ' 兵种不合法：' + u.type);
+          eq(u.name === g.name + '部·' + u.type, label + ' ' + u.name + ' 命名不合 §0 口径');
+          if (typeof resolver === 'function') {
+            eq(!!resolver(u.name) || !!resolver(g.name),
+              label + ' SIM.unitByName 解析不到 ' + u.name + ' / ' + g.name);
+          }
+        }
+        for (let i = 0; i < us.length; i++) for (let j = i + 1; j < us.length; j++) {
+          const d = Math.max(Math.abs(us[i].x - us[j].x), Math.abs(us[i].y - us[j].y));
+          eq(d <= 2, label + ' ' + g.name + ' 组出生点不相邻：'
+            + us[i].x + ',' + us[i].y + ' / ' + us[j].x + ',' + us[j].y + '（' + d + ' 格）');
+        }
+      }
+      for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+        if (list[i].group === list[j].group) continue;
+        const d = Math.max(Math.abs(list[i].x - list[j].x), Math.abs(list[i].y - list[j].y));
+        eq(d >= 4, label + ' 两组挨得太近：' + list[i].name + ' / ' + list[j].name + '（' + d + ' 格）');
+      }
+    };
+    checkGroup(blue, 'blue', '我方');
+    checkGroup(slots, 'red', '敌军');
+    for (const a of scn.army) eq(!!lastSp.blue[a.slot], '我方 ' + a.name + ' 的出生槽 ' + a.slot + ' 不存在');
+    for (const p of blue.concat(slots)) {
+      eq(standable(p.x, p.y), p.name + ' 落点 ' + p.x + ',' + p.y + ' 不可站');
+      eq(S.at(p.x, p.y) === s0, p.name + ' 与战场不连通');
+    }
     const campIds = new Set(camps().map(c => c.id));
     for (const g of scn.wave.groups) eq(campIds.has(g.camp), '敌军分组 ' + g.key + ' 指向不存在的营地 ' + g.camp);
     for (const p of slots) {
-      eq(standable(p.x, p.y), '敌军落点 ' + p.x + ',' + p.y + ' 不可站');
-      eq(S.at(p.x, p.y) === s0, '敌军落点 ' + p.x + ',' + p.y + ' 与战场不连通');
       const onCamp = CAMP_DEF.some(c => Math.max(Math.abs(c.x - p.x), Math.abs(c.y - p.y)) <= 3);
       eq(!onCamp, '敌军落点 ' + p.x + ',' + p.y + ' 压在营地 3 格内');
     }
-    for (let i = 0; i < slots.length; i++) for (let j = i + 1; j < slots.length; j++) {
-      const d = Math.max(Math.abs(slots[i].x - slots[j].x), Math.abs(slots[i].y - slots[j].y));
-      eq(d >= 4, '敌军落点 ' + slots[i].x + ',' + slots[i].y + ' 与 ' + slots[j].x + ',' + slots[j].y + ' 挤在一起（' + d + ' 格）');
-    }
     // 裁决：四种边界逐条走一遍。这里验的是**规则本身**，不是引擎。
     const c1 = { id: 'CAMP_1', control: 1 }, c2 = { id: 'CAMP_2', control: 1 }, c3 = { id: 'CAMP_3', control: 1 };
-    const j1 = judge({ phase: 1, camps: [c1, { id: 'CAMP_2', control: 1 }, { id: 'CAMP_3', control: 0.99 }], blueAlive: 4, blueTotal: 4, redAlive: 0, redTotal: 0 });
+    const j1 = judge({ phase: 1, camps: [c1, { id: 'CAMP_2', control: 1 }, { id: 'CAMP_3', control: 0.99 }], blueAlive: 9, blueTotal: 9, redAlive: 0, redTotal: 0 });
     eq(j1.phase === 1 && j1.result === null && j1.event === null, '三营未全满时不该推进阶段');
-    const j2 = judge({ phase: 1, camps: [c1, c2, c3], blueAlive: 4, blueTotal: 4, redAlive: 0, redTotal: 0 });
+    const j2 = judge({ phase: 1, camps: [c1, c2, c3], blueAlive: 9, blueTotal: 9, redAlive: 0, redTotal: 0 });
     eq(j2.phase === 2 && j2.event === 'WAVE' && j2.result === null, '三营全满应推进到阶段 2 并刷敌军');
-    const j3 = judge({ phase: 2, camps: [c1, c2, c3], blueAlive: 4, blueTotal: 4, redAlive: 0, redTotal: 5 });
+    const j3 = judge({ phase: 2, camps: [c1, c2, c3], blueAlive: 9, blueTotal: 9, redAlive: 0, redTotal: 9 });
     eq(j3.result === 'WIN', '敌军全歼且我方无损应判胜');
-    const j4 = judge({ phase: 2, camps: [c1, c2, c3], blueAlive: 3, blueTotal: 4, redAlive: 0, redTotal: 5 });
+    const j4 = judge({ phase: 2, camps: [c1, c2, c3], blueAlive: 8, blueTotal: 9, redAlive: 0, redTotal: 9 });
     eq(j4.result === 'LOSE', '我方有损失应判负（哪怕敌军同时全灭）');
-    const j5 = judge({ phase: 2, camps: [c1, c2, c3], blueAlive: 4, blueTotal: 4, redAlive: 2, redTotal: 5 });
+    const j5 = judge({ phase: 2, camps: [c1, c2, c3], blueAlive: 9, blueTotal: 9, redAlive: 2, redTotal: 9 });
     eq(j5.result === null, '第二阶段进行中不该有结果');
     return { ok: errs.length === 0, errs };
   }
@@ -724,6 +784,7 @@
     logic: () => LOGIC,
     terrain, cover, forestIds, bridges, camps, bases, spawns, sides, check, riverBands,
     isRiver, standable,
+    roster: rosterOf, generals: side => GENERALS[side].map(g => Object.assign({}, g)),
     scenario: () => SCENARIO, enemySlots, marks, judge, objectives, deployments, world, crossings,
   };
 })();

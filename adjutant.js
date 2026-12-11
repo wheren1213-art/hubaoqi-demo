@@ -114,12 +114,30 @@
   //   1 支→点名 | 2~3 支同兵种→「两支枪兵」 | 跨兵种→并列点名 | ≥4 支→「五支 / 全军」
   const CN_NUM = ['零', '一', '两', '三', '四', '五', '六', '七', '八', '九', '十'];
   function cnNum(n) { return CN_NUM[n] != null ? CN_NUM[n] : String(n); }
+  // 166：新编成（u.group）的主语换成**武将**——不再逐队念兵种名。
+  //   本部支的 person 是武将名；没有 person 时取名字里"部"之前那段。
+  function generalOf(u) {
+    if (!u || !u.group || !S || !S.units) return null;
+    const L = S.units.find(x => x.group === u.group && x.role === 'leader');
+    if (!L) return null;
+    return L.person || String(L.name || '').replace(/部.*$/, '') || null;
+  }
   function grp(list) {
     const us = (list || []).filter(Boolean);
     const n = us.length;
     if (!n) return '部队';
     // 158：序号主语单支 → "一队＝弓兵队"；这是 c 层给的实际对应关系，原样用。
     if (n === 1 && list && list.__ordLabel) return list.__ordLabel;
+    // 166：整组或多支同属一位武将 → 说武将；单支说"张飞部的弓兵"。
+    //   主将组（role commander 所在组）没有武将人名，仍走老称呼链。
+    if (us.some(u => u.group)) {
+      const names = us.map(generalOf);
+      const g = names[0];
+      if (g && names.every(x => x === g)) {
+        if (n === 1 && us[0].role !== 'leader') return `${g}部的${typeOf(us[0])}`;
+        return `${g}部`;
+      }
+    }
     let out;
     if (n === 1) out = us[0].name || '那支部队';
     else {
