@@ -168,17 +168,28 @@
   }
 
 
-  // 167：侦察姿态的**唯一读取口**。d 层换字段名时只改这一处，
-  //   不要让 scan 里散着一堆 `u.recon.phase`——那是"改一个字段名要改五处"的老坑。
-  function reconOf(u) {
-    const r = u && u.recon;
-    if (!r || typeof r !== 'object') return null;
-    const phase = r.phase || r.state || '';
-    return { phase: String(phase || ''), dest: r.dest || r.destId || null, foe: r.foe || null };
+  // 167 补（2026-12-12）：侦察回报的**唯一读取口**是 d 层的事件队列 `SIM.drainReconEvents()`。
+  //   原来这里读 `u.recon.phase === 'arrived'/'seen'/'none'/'aborted'`，但 d 层的 phase 只有
+  //   'move'/'watch'，结束时 `u.recon` 置 null、原因进事件队列——于是四条回报一条都不播
+  //   （"两线探针各自绿、接口没接上"第三回）。事件形状以 sim.js `pushReconEvent` 为准：
+  //   { id, name, team, why, x, y, at, dest:{x,y}|null, back, foes:[{id,type,name,x,y,age,mode}], ghosts }
+  //   why ∈ arrived / sighted / dwell / aborted / lost。全仓库没有别的消费者，副将取走不截别人的。
+  function drainRecon() {
+    if (!S || typeof S.drainReconEvents !== 'function') return [];
+    try { return S.drainReconEvents() || []; } catch (_) { return []; }
   }
-  function placeNameOf(id) {
-    const l = ((S && S.LANDMARKS) || []).find(x => x && x.id === id);
-    return (l && l.name) || '目标处';
+  // 坐标 → 最近地标名（侦察落点是坐标，不是地标 id）。6 格内找不到就按方位说。
+  function placeNameAt(p) {
+    if (!p || p.x == null) return '目标处';
+    let best = null, bd = Infinity;
+    for (const l of ((S && S.LANDMARKS) || [])) {
+      if (!l || l.x == null) continue;
+      const d = Math.hypot(l.x - p.x, l.y - p.y);
+      if (d < bd) { bd = d; best = l; }
+    }
+    if (best && bd <= 6) return best.name;
+    const b = bearingAt(p.x, p.y);
+    return b ? `${b}那一带` : '目标处';
   }
 
 
@@ -399,7 +410,6 @@
   const foeWatch = new Map();// 敌军 id → {mode,x,y}
   const baseWatch = new Map();// 本营 id → 是否还在原主手里（㊺）
   const siteWatch = new Map();// 营地 id → 上一拍的归属（54：五处各记各的）
-  const reconWatch = new Map();// 167：侦察部队 id → 上一拍看到的侦察阶段（不报重复）
   let resultSeen = null;
   const dropLog = [];        // 溢出被丢的（不许静默，测试要能查）
 
@@ -637,52 +647,50 @@
     }
 
     // ── 167：侦察四条回报（§3）──────────────────────────────────────────
-    // 事实全部来自 **d 层的侦察姿态**（`u.recon`），副将只负责把它说成人话：
-    //   到点 / 看到敌军 / 什么都没看到 / 被迫中止。这一层**不自己判断"看到没看到"**——
-    //   视距、`lagged`（2 秒延迟）都是 d 层的事，副将再算一遍就是第二套真相（102 的教训）。
-    // 字段口径与 d 层对表：`recon.phase` 取 'arrived' / 'seen' / 'none' / 'aborted' 四值之一，
-    //   `recon.dest` 是地标 id，`recon.foe` 是 `{type, ghost}`（ghost 只表示"有动静"）。
-    //   没这个对象就整段跳过——d 线姿态落地前，副将不编造报告。
-    for (const u of S.units) {
-      const rc = reconOf(u);
-      if (!rc) { reconWatch.delete(u.id); continue; }
-      const prev = reconWatch.get(u.id);
-      const phase = rc.phase || '';
-      if (prev === phase) continue;
-      reconWatch.set(u.id, phase);
-      if (!baselined) continue;                      // 开局建基线时不报
-      if (u.hp <= 0) continue;
+    // 事实全部来自 **d 层的侦察事件**（`drainReconEvents()`，取走即清空），副将只负责说成人话：
+    //   arrived 到点 / sighted 看到敌军 / dwell 停满没见着 / aborted 挨打中止 / lost 不报（阵亡另有播报）。
+    //   这一层**不自己判断"看到没看到"**——视距、`lagged` 2 秒延迟都是 d 层的事（102 的教训）。
+    //   敌情只用事件里带的 foes（live/lagged，才有兵种）与 ghosts（只表示"有动静"），不另查 SIM。
+    //   开局建基线前的事件也取走并丢弃，免得基线一完成就补播一串过期回报。
+    for (const ev of drainRecon()) {
+      if (!ev || ev.team !== 'blue') continue;
+      if (!baselined) continue;
+      const u = (S.units || []).find(x => x && x.id === ev.id);
+      if (!u || u.hp <= 0) continue;
       const who = grp([u]);
-      const where = rc.dest ? placeNameOf(rc.dest) : '目标处';
-      if (phase === 'arrived') {
+      const where = placeNameAt(ev.dest || { x: ev.x, y: ev.y });
+      const why = ev.why;
+      if (why === 'arrived') {
         items.push({
           make: () => utter('INTEL', `${who}到${where}了。`,
             `${who}到${where}了，正在观察。`,
             { prio: 4, key: 'recon:arrived:' + u.id, units: [u.id] }),
         });
-      } else if (phase === 'seen') {
-        // 兵种只在 lagged/live 条目里才有；ghost 只有"有动静"，不许编兵种。
-        const foe = rc.foe || {};
-        const kind = foe.ghost ? null : (foe.type || null);
+      } else if (why === 'sighted') {
+        // 兵种只取 live/lagged 条目，且取离侦察部队最近的那支；只有 ghost 时只说"有动静"，不编兵种。
+        const seen = (ev.foes || []).filter(f => f && (f.mode === 'live' || f.mode === 'lagged') && f.type);
+        seen.sort((a, b) => Math.hypot(a.x - ev.x, a.y - ev.y) - Math.hypot(b.x - ev.x, b.y - ev.y));
+        const kind = seen.length ? seen[0].type : null;
         const say = kind ? `${where}有敌人，看着像一队${kind}。` : `${where}有动静，看不清是什么。`;
         items.push({
           make: () => utter('INTEL', say, say,
             { prio: 6, key: 'recon:seen:' + u.id, units: [u.id] }),
         });
-      } else if (phase === 'none') {
+      } else if (why === 'dwell') {
         // "没见着人"只代表"这队人在这几秒里没看到"，不代表那里没有敌人——屏幕版必须写清。
         items.push({
           make: () => utter('INTEL', `${where}没见着人。`,
             `${where}（视野内）未发现敌军——只说明这几秒没看到，不等于那里没人。`,
             { prio: 5, key: 'recon:none:' + u.id, units: [u.id] }),
         });
-      } else if (phase === 'aborted') {
+      } else if (why === 'aborted') {
         items.push({
           make: () => utter('ALERT', `${who}在${where}挨了打，退回来了。`,
             `${who}在${where}挨了打，侦察中止，已经往回撤。`,
             { prio: 7, key: 'recon:aborted:' + u.id, units: [u.id] }),
         });
       }
+      // why === 'lost'：部队没了，阵亡那条 ALERT 已经报过，这里不重复。
     }
 
     // 营地（54：五处分散）：**逐处**报归属变化，不再报"据点控制百分之几"。

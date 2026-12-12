@@ -369,10 +369,10 @@
     { id:'CAV',  name:'骑兵队',   type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2,                       group:'G1' },
     { id:'INF2', name:'枪兵队乙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1,                         group:'G2', isLeader:true,  leaderCfg:{ name:'副将甲', rank:'副将', trait:'勇猛' } },
     { id:'CAV2', name:'骑兵队乙', type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2,                       group:'G2' },
-    { id:'INF3', name:'枪兵队丙', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1,                         group:'G2' },
+    { id:'ARC3', name:'弓兵队丙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5,                        group:'G2' },   // 2026-12-12：原 INF3 枪 → ARC3 弓（每组枪弓骑各一，组内不重名）
     { id:'ARC2', name:'弓兵队乙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5,                        group:'G3', isLeader:true,  leaderCfg:{ name:'副将乙', rank:'副将', trait:'迅捷' } },
     { id:'INF4', name:'枪兵队丁', type:'枪兵', speed:3.6, 上限键:'枪兵',   range:1, damage:10, cooldown:1,                         group:'G3' },
-    { id:'ARC3', name:'弓兵队丙', type:'弓兵', speed:3,   上限键:'弓兵',   range:5, damage:7, cooldown:1.5,                        group:'G3' },
+    { id:'CAV3', name:'骑兵队丙', type:'骑兵', speed:5.4, 上限键:'骑兵',   range:1, damage:15, cooldown:1.2,                       group:'G3' },   // 2026-12-12：原 ARC3 弓 → CAV3 骑（全军 3/3/3）
   ];
   // GROUPS：一组一份 `{ id, leaderUnit, members:[2], side }`。leaderUnit / members 存单位 id，
   //   在编成生成后由 buildGroups() 解析成引用（构建一次，之后只读）。
@@ -1421,19 +1421,50 @@
     : null;
   const ARMY_USE = ARMY_SCN || ARMY;
   const SB = WORLD.spawns.blue, SR = WORLD.spawns.red;
-  const units = ARMY_USE.map((a, i) => base(SB[i].x, SB[i].y, {
-    id:a.id, name:a.name, type:a.type, team:'blue', color:BLUE_INK[i % BLUE_INK.length],
+  // 166 §3 补记（world）：非关卡图（`?map=gen`）的编成数据由 `WORLDGEN` 生成，
+  //   `spawns.blue/red[i]` 各带 `name/group/role/leader/general`；关卡分支（ARMY_SCN）保持 ARMY 表不动。
+  //   **名字按实际兵种重拼**：worldgen 的组内兵种排列（骑/枪/弓 的循环）与 ARMY 表（枪弓骑／枪骑枪／弓枪弓）
+  //   不是同一套，直接搬 `sp.name` 会把「X部·骑兵」挂到枪兵队上——兵种词、上限键、伤害全对不上。
+  //   所以只取将名、组、本部标记、将领四样，`部·` 后面用 ARMY 的兵种。
+  //   注意：`perSide` 裁剪的夹具（stance/fog 那批 `boot({perSide:5})`）拿到的 spawns 只有 `{x,y}`，
+  //   worldgen 不给名册——这时整段回落 ARMY 表，否则 `isLeader` 被读成 false，
+  //   主将不再带将，`commanderDown` 第一帧就判「我方主将阵亡」，整局停在 0.05 秒。
+  const spawnOf = (sp, a) => {
+    // 2026-12-12：测试夹具开关 `__SIM_CFG__.namedGenerals === false` → 生成图也不接武将名，整段回落 ARMY 表。
+    //   为什么要这个开关：老测试套（textcmd/ctx/chain…21 套）默认跑生成图、用「枪兵队去北桥」这类旧主语，
+    //   生成图接名后 166 的"点兵种先报将军名"规则生效、全部变追问。开关只关"名字"这一个输入，判据不放宽；
+    //   游戏本身不传此开关（默认接名），汝南图走 ARMY_SCN 分支、不受影响。老套迁到武将主语另开单。
+    const cfgNoNames = globalThis.__SIM_CFG__ && globalThis.__SIM_CFG__.namedGenerals === false;
+    const hasRoster = !cfgNoNames && sp && (sp.role !== undefined || !!sp.leader || !!sp.general);
+    if (!hasRoster) return { name:null, general:null, group:a.group||null, isLeader:!!a.isLeader, leaderCfg:a.leaderCfg||null };
+    const general = sp.general || String(sp.name || '').split('部·')[0] || null;
+    return {
+      name: general ? general + '部·' + a.type : null,
+      general,
+      group: sp.group || a.group || null,
+      // 名册说本部、或 ARMY 表说本部，任一成立即算——`perSide` 裁剪不该把本部标记削掉。
+      isLeader: (sp.role === 'leader') || !!sp.commander || !!sp.isLeader || !!a.isLeader,
+      leaderCfg: normLeaderCfg(sp),
+    };
+  };
+  const units = ARMY_USE.map((a, i) => {
+    const sp = ARMY_SCN ? null : spawnOf(SB[i], a);
+    return base(SB[i].x, SB[i].y, {
+    id:a.id, name:sp && sp.name ? sp.name : a.name, type:a.type, team:'blue', color:BLUE_INK[i % BLUE_INK.length],
     speed:a.speed, hp:兵力上限(a.上限键, null), maxHp:兵力上限(a.上限键, null), morale:开局士气(),
     上限键:a.上限键,
     facing:2, range:a.range, damage:a.damage, cooldown:a.cooldown, order:null,
     // 83：`role` / `person` 必须显式列在这里——`base()` 是 `Object.assign(默认值, extra)`，
     //   不列就**不会**从 ARMY 表带过来（第一版漏了这两个字段，b 层拿到的全是 null，
     //   于是 normalizeRoles 一行都不生效，"敌主将"照旧点不到）。
-    role:a.role||null, person:a.person||null,
+    role:a.role||null, person:(sp && sp.isLeader && sp.general) ? sp.general : (a.person||null),
     // 166：组归属随编成生成写一次（不另起一份）。旧剧本/夹具没有 group 列时全为 null，
     //   groupOf() 返回 null、按单支处理——旧写法照旧可用。
-    group:a.group||null, isLeader:!!a.isLeader, leaderCfg:a.leaderCfg||null,
-  }));
+    group:sp ? sp.group : (a.group||null),
+    isLeader:sp ? sp.isLeader : !!a.isLeader,
+    leaderCfg:sp ? sp.leaderCfg : (a.leaderCfg||null),
+    });
+  });
   // 166：本部支的 `role` 在这里补一次（编成表里只写了 `isLeader`，而 c 线的整组展开、
   //   adjutant 的组锚点都按 `role==='leader'` 取，见作业单 §0）。主将那支保持 'commander'
   //   ——「本将／我」的自我指代与界面上的「· 主将」都靠它。
@@ -1488,16 +1519,22 @@
         u.auto = { camp: p.camp, group: p.group, reached: false, hunting: false };
         return u;
       })
-    : ARMY.map((a, i) => base(SR[i].x, SR[i].y, {
-    id:'E_' + a.id, name:'敌' + a.name, type:a.type, team:'red', color:RED_INK[i % RED_INK.length],
+    : ARMY.map((a, i) => {
+      // 166 §3 补记：与蓝方同一套——非关卡图的敌军同样读 `spawns.red[i]`（敌我同构）。
+      const sp = spawnOf(SR[i], a);
+      return base(SR[i].x, SR[i].y, {
+    id:'E_' + a.id, name:sp && sp.name ? sp.name : '敌' + a.name, type:a.type, team:'red', color:RED_INK[i % RED_INK.length],
     speed:a.speed, hp:兵力上限(a.上限键, null), maxHp:兵力上限(a.上限键, null), morale:开局士气(),
     上限键:a.上限键,
     facing:6, range:a.range, damage:a.damage, cooldown:a.cooldown, state:'驻守',
-    role:a.role||null, person:a.person||null,
+    role:a.role||null, person:(sp && sp.isLeader && sp.general) ? sp.general : (a.person||null),
     // 166：组归属随编成生成写一次（不另起一份）。旧剧本/夹具没有 group 列时全为 null，
     //   groupOf() 返回 null、按单支处理——旧写法照旧可用。
-    group:a.group||null, isLeader:!!a.isLeader, leaderCfg:a.leaderCfg||null,
-  }));
+    group:sp ? sp.group : (a.group||null),
+    isLeader:sp ? sp.isLeader : !!a.isLeader,
+    leaderCfg:sp ? sp.leaderCfg : (a.leaderCfg||null),
+      });
+    });
   // 166：与蓝方同一句（见上）——本部支的 role 在生成后补一次，敌我对称。
   for(const u of enemies) if(u.isLeader && u.role !== 'commander') u.role = 'leader';
   // 后方点（溃退跑这里）= **本方本营的营心**，不写坐标。
