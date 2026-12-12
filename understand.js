@@ -405,6 +405,58 @@
     return t;
   }
   function foeWords(){const t={};for(const e of REG.enemies)t[e.id]=[e.name,...(FOE_ALIASES[e.id]||[])];return t;}
+  // ── 168：未识别的将军名不许静默开走全军 ─────────────────────────────
+  // 166 之后玩家惯用将军名下令。点了一个"像人名、却不在 leaders 表"的名字时，
+  // 老行为是当成"没点名"→ c 层按"画面内全部"执行，8 支一起走且无提示（12-12 实测）。
+  // 这里在主语位置认出这种词，交追问，不猜是哪位将、也不认部队结构。
+  // **只在注入了 leaders 的图上生效**；老图 REG.leaders 为空，整段不调用，行为逐字不变。
+  // 常见姓氏表（保守，取百家姓前段）：只用来判"像不像人名"，不用来点将。
+  //   真正防误判靠 isKnownSubjectWord——全军/骑兵/北桥这些现有词一律先排除。
+  const LEADER_SURNAMES=new Set(('赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜'
+    +'戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳酆鲍史唐费廉岑薛雷贺倪汤'
+    +'滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵湛汪祁毛禹狄米贝明臧'
+    +'计伏成戴谈宋茅庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜郭').split(''));
+  // 已知主语词：武将称呼/部队名与别名/地标/敌军/兵种/集合词/动作词。
+  // 命中任一张表就不是"陌生人名"——这三句现象里的曹操/吕忠/赵运都不在任何表里。
+  function isKnownLeaderSubjectWord(w){
+    if(!w)return true;
+    const lw=leaderWords();
+    for(const id in lw)if(lw[id].indexOf(w)>=0)return true;
+    const uw=unitWords();
+    for(const id in uw)if(uw[id].indexOf(w)>=0)return true;
+    if(landmarkNames().indexOf(w)>=0)return true;
+    for(const e of REG.enemies)if(e.name===w)return true;
+    const all=[];
+    for(const k in UNIT_ALIASES)all.push(...UNIT_ALIASES[k]);
+    if(all.indexOf(w)>=0)return true;
+    for(const [act,ws] of TXT_ACTIONS)if(ws.indexOf(w)>=0)return true;
+    return false;
+  }
+  // 主语位置（第一个动作词之前）出现 2–3 字、姓氏起头或带"将军/部"后缀、
+  // 且不在任何已知词表里的词 → 当成点了一个图上没有的将军。
+  // 只在注入了 leaders 的图上由调用方触发；老图根本不进这里。
+  function foreignLeaderInSubject(text){
+    const s=String(text||'');
+    if(!s)return null;
+    let cut=s.length;
+    for(const [act,ws] of TXT_ACTIONS)for(const w of ws){
+      const p=s.indexOf(w);
+      if(p>=0&&p<cut)cut=p;
+    }
+    let head=s.slice(0,cut).replace(/^(?:让|叫|命令|命|请|着|麻烦|给我|令)/,'');
+    if(!head||head.length<2||head.length>3)return null;
+    const surname=LEADER_SURNAMES.has(head[0]);
+    const suffix=/将军|部$/.test(head);
+    if(!surname&&!suffix)return null;
+    if(isKnownLeaderSubjectWord(head))return null;
+    return head;
+  }
+  // 本方副将名（非主将的我方武将），用于"您说的是 X 还是 Y"。
+  function myDeputyNames(){
+    const cs=new Set(REG.units.filter(u=>u.role==='commander').map(u=>u.id));
+    const mine=(REG.leaders||[]).filter(L=>(L.side==='blue'||!L.side)&&!cs.has(L.id));
+    return mine.map(L=>L.name).filter(Boolean);
+  }
   function unitName(id){const u=REG.units.find(x=>x.id===id);return u?u.name:id;}
   function foeName(id){const e=REG.enemies.find(x=>x.id===id);return e?e.name:id;}
   function landmarkById(id){return REG.landmarks.find(l=>l.id===id)||null;}
@@ -2944,6 +2996,10 @@
         // 一个武将称呼＝整组；取第一个（多将并令由 c 层处理），unitIds 清空，只交 leaderId。
         cmd.leaderId=leaderSpans[0].id;
         cmd.unitIds=[];
+      } else if((cmd.foreignLeaderSubject=foreignLeaderInSubject(text))){
+        // 168：主语像人名、却不在 leaders 里（曹操/吕忠/赵运）——记住它，导出层转追问，
+        //   不许落到下面的"群体词→ALL"或空主语让 c 层当"画面内全部"静默开走。
+        // 标记归标记：这里不动 cmd，导出层统一收口（那时 action 才识别完）。
       } else if(unitIds.length){
         // 没点将、却点了部队/兵种/旧名：按 §3.1 分两类追问，不落命令。
         const words=friendSpans.map(s=>s.w);
@@ -3576,6 +3632,17 @@
     parse:(raw,opt)=>{
       const r=parseCommand(raw,opt);
       inferVerbFromSound(raw,r);
+      // 168：主语像人名却不在本方武将表里 → 追问"没有这位将军"，不许静默开走全军。
+      //   放在导出层、166 追问之前：陌生名 unitIds 为空，不会被 166 的兵种/旧名分支接走。
+      //   只在注入了 leaders 的图上产生（foreignLeaderSubject 由那一支设置），老图逐字不变。
+      if(r.cmd.foreignLeaderSubject){
+        const deps=myDeputyNames();
+        const hint=deps.length>=2?`${deps[0]}还是${deps[1]}`:deps.length===1?deps[0]:'哪位将军';
+        r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];r.cmd.leaderId=null;
+        r.clarification_required=true;r.missing='leader';
+        r.assistantQuestion=`没有这位将军——您说的是${hint}？`;
+        return r;
+      }
       // 166：主语不合法时产出追问，不落命令。放在导出层而不是 parseCommand 里，
       //   因为那里 action 还没识别完（在主语收集之后才赋值），提前清会被重新填上。
       // 追问文案归 c 层口径，这里只给问题和标记；missing:'leader' 让 c 层知道缺的是主语。

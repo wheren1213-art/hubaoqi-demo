@@ -240,18 +240,20 @@
 
   // ── 166：武将编成（9 支 3 组，敌我同构）─────────────────────────────────
   // 名单、本部兵种与特性取自任务书 §4；字段形状取自作业单 §0。
-  //   本部支 role:'leader'，另两支只有 group；leader:{kind,name,trait,alive}。
+  //   本部支 role:'leader'，另两支只有 group；leader:{kind,name,style,trait,alive}。
+  //   style 是武将的「字」：intent.js 注入 b 层时读 L.style 作 courtesy，缺了它就认不出「子龙/翼德/云长」。
+  //   高览史无载，style 留空，不编。
   //   u.name = '<武将名>部·<兵种>'（三组各凑齐枪/弓/骑，d 层按兵种布阵）。
   const GENERALS = {
     blue: [
-      { id: 'GUANYU',   name: '关羽',   trait: '沉稳', main: '枪兵', commander: true },
-      { id: 'ZHANGFEI', name: '张飞',   trait: '勇猛', main: '枪兵', commander: false },
-      { id: 'ZHAOYUN',  name: '赵云',   trait: '迅捷', main: '骑兵', commander: false },
+      { id: 'GUANYU',   name: '关羽',   style: '云长', trait: '沉稳', main: '枪兵', commander: true },
+      { id: 'ZHANGFEI', name: '张飞',   style: '翼德', trait: '勇猛', main: '枪兵', commander: false },
+      { id: 'ZHAOYUN',  name: '赵云',   style: '子龙', trait: '迅捷', main: '骑兵', commander: false },
     ],
     red: [
-      { id: 'XIAHOUDUN', name: '夏侯惇', trait: '勇猛', main: '枪兵', commander: true },
-      { id: 'ZHANGHE',   name: '张郃',   trait: '迅捷', main: '骑兵', commander: false },
-      { id: 'GAOLAN',    name: '高览',   trait: '坚守', main: '枪兵', commander: false },
+      { id: 'XIAHOUDUN', name: '夏侯惇', style: '元让', trait: '勇猛', main: '枪兵', commander: true },
+      { id: 'ZHANGHE',   name: '张郃',   style: '儁乂', trait: '迅捷', main: '骑兵', commander: false },
+      { id: 'GAOLAN',    name: '高览',   style: null,   trait: '坚守', main: '枪兵', commander: false },
     ],
   };
   // 本部之外补两支：本部枪 → 弓+骑；本部骑 → 枪+弓。三组都是枪弓骑各一。
@@ -269,7 +271,7 @@
       type,
       group: g.id,
       role: leader ? 'leader' : null,
-      leader: leader ? { kind: 'general', name: g.name, trait: g.trait, alive: true } : null,
+      leader: leader ? { kind: 'general', name: g.name, style: g.style || null, trait: g.trait, alive: true } : null,
       trait: leader ? g.trait : null,
       commander: !!(leader && g.commander),
       general: g.name,
@@ -723,6 +725,9 @@
           const L = heads[0].leader;
           eq(!!L && L.kind === 'general' && L.name === g.name && L.trait === g.trait && L.alive === true,
             label + ' ' + g.name + ' 本部 leader 字段不对：' + JSON.stringify(L));
+          // style（字）是可选字段：有字的武将必须与表一致，无字的（高览）不得编造。
+          eq(!g.style ? !L.style : L.style === g.style,
+            label + ' ' + g.name + ' 本部 style 不对：' + JSON.stringify(L.style) + '，应为 ' + JSON.stringify(g.style));
           eq(heads[0].commander === !!g.commander,
             label + ' ' + g.name + ' 主将组标记不对：' + heads[0].commander);
         }
