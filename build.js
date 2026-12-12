@@ -12,4 +12,4 @@
 //   · index.html 的 15+ 处 `?v=` 必须全体等于本文件里的号（docver_test [3] 把守）
 //
 // 必须排在 main.js 之前加载（index.html 里第一个 <script>）。
-globalThis.BUILD = '2026-12-11 162';
+globalThis.BUILD = '2026-12-12 163';

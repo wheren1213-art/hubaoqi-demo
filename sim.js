@@ -1356,6 +1356,9 @@
       forced:false,
       // ⑸9 的九兵位次 / 队形朝向 / 队形名 **67 起不在这里**：
       //   它们是动画状态，归 troop.js（e1）自己用 WeakMap 持有，单位记录上不留一份。
+      // 167：侦察姿态（`u.recon` 有值＝正在侦察）。**必须显式列在这里**（83 的教训：
+      //   Object.assign 不会替你补新字段，读到的会是 undefined）。旧剧本不设＝null。
+      recon:null,
       patrol:null,patrolIdx:0,patrolWait:0,avoid:null,goal:null,lastStopReason:null,
       // 数值框架（2026-11-12）：新字段必须显式列进 base() 的默认值（83 的教训），
       //   否则 Object.assign 不会替你补上，读到的会是 undefined。
@@ -2505,6 +2508,181 @@
     //   玩家看到的是"下了令士气先涨一下又慢慢掉回去"，读不懂；现在命令不碰士气。
     if(!silent)toast(path.length?`${unit.name}正接近${target.name}。`:`${unit.name}已进入${target.name}的攻击范围。`);
     return true;
+  }
+  // ── 167：侦察姿态（RECON）────────────────────────────────────────────
+  // 一句话：**派一支部队去看、尽量不打、看完报一句**（docs/TASK_recon.md §2.2）。
+  //   **不加任何视野**：看得见与否只走 `canSee`（与同兵种普通部队逐格相同），
+  //   情报仍走 `enemyFogState()` 的 `lagged`（2 秒），**不许直通 live**（§1 第 1、2 条）。
+  //
+  // 状态挂在**这一支部队上**（`u.recon`），不新建实体、不改"一支部队＝一个实体"：
+  //   { dest, from, back, dwell, phase:'move'|'watch', t0, arrivedAt }
+  // 谁是唯一写入者：`orderRecon()` 建；`reconStep()` 改阶段；`reconEnd()` 清成 null。
+  // 谁读：`reconStateOf()`（面板/测试）、`drainReconEvents()`（c/b 的回执来源）；
+  //   `step()` 的到达分支只读 `order`，按 'RECON' 停一次状态字符串（不碰字段）。
+  // 旧写法：旧剧本/旧测试不设 `u.recon` → 恒 null，所有既有命令一字不变。
+  const RECON = {
+    DWELL: 8,          // 到点后停留观察的秒数（§2.2 参数位，暂定 8 秒）
+    SAFE: 6,           // 被迫中止时退到离威胁这么远才算脱身（弓兵射程 5 格 + REACH 补偿，6 格出射程）
+    MAX_EV: 16,        // 只读事件队列上限，与 SHOTS_MAX 同性质：攒太多只会无界增长
+    WHY: { ARRIVED:'arrived', SIGHTED:'sighted', DWELL:'dwell', ABORTED:'aborted', LOST:'lost' }
+  };
+  let reconEvents = [];
+  // 只读出口其一（学 drainShots / drainReports）：**取走即清空**，d 层不再回写。
+  function drainReconEvents(){ const r = reconEvents; reconEvents = []; return r; }
+  // 事件里的敌情**只从 `enemyFogState()` 取**（§3 硬约束）：live/lagged 才算"看见了谁"，
+  //   ghost 只算"有动静"。这里绝不遍历 `enemies` 数总数——那是开图。
+  function reconFoes(){
+    const out = { foes: [], ghosts: 0 };
+    if (!enemies || !enemies.length) return out;
+    const st = enemyFogState();
+    for (const [id, s] of st) {
+      if (s.mode === 'ghost') { out.ghosts++; continue; }
+      const e = targetById(id);
+      out.foes.push({ id, type: e ? e.type : null, name: e ? e.name : null,
+                      x: s.x, y: s.y, age: s.age, mode: s.mode });
+    }
+    return out;
+  }
+  function pushReconEvent(unit, why){
+    const f = reconFoes();
+    reconEvents.push({
+      id: unit.id, name: unit.name, team: unit.team, why,
+      x: Math.round(unit.x), y: Math.round(unit.y), at: simTime,
+      dest: unit.recon ? { x: unit.recon.dest.x, y: unit.recon.dest.y } : null,
+      back: !!(unit.recon && unit.recon.back),
+      foes: f.foes, ghosts: f.ghosts
+    });
+    if (reconEvents.length > RECON.MAX_EV) reconEvents.splice(0, reconEvents.length - RECON.MAX_EV);
+  }
+  // 只读出口其二：一支部队此刻的侦察状态（面板与测试读；不改任何字段）。
+  function reconStateOf(unit){
+    const r = unit && unit.recon;
+    if (!r) return { active:false, phase:null, dest:null, back:false, since:0, dwell:0, dwellLeft:0 };
+    return {
+      active: true, phase: r.phase,
+      dest: { x: r.dest.x, y: r.dest.y }, back: !!r.back,
+      since: simTime - r.t0, dwell: r.dwell,
+      dwellLeft: r.phase === 'watch' ? Math.max(0, r.dwell - (simTime - r.arrivedAt)) : r.dwell
+    };
+  }
+  // 侦察令。**d 层不说话**（不 toast）：§3 的四条回执归 c 层，两边同时播就成了两句。
+  //   opts: { back:boolean（看完回来）, dwell:number（停留秒数） }
+  function orderRecon(unit, dest, opts){
+    opts = opts || {};
+    if (!unit || unit.hp <= 0) return { ok:false, why:'这支部队已经不在了' };
+    if (unit.isRouted) return { ok:false, why:'正在溃退，士气恢复前无法接收新命令' };
+    // §1 第 6 条：主将（关羽）组不接受侦察令——159 定的"主将只鼠标控制"。
+    if (unit === commanderOf(unit.team) || unit.role === 'commander')
+      return { ok:false, why:'主将不接侦察令' };
+    if (!dest || dest.x == null || dest.y == null) return { ok:false, why:'没有侦察地点' };
+    const tx = Math.round(dest.x), ty = Math.round(dest.y);
+    if (!inside(tx, ty)) return { ok:false, why:'目标在地图外' };
+    followDetach(unit);                      // 124：点名去某处＝脱离跟随（与 orderMove 同一口径）
+    if (unit.charge) chargeStop(unit, null); // 162②：亲手下的令就是取消冲锋，否则会被旧方向顶回去
+    const sx = sxOf(unit), sy = syOf(unit);
+    let path = findPath(unit, sx, sy, tx, ty);
+    if (path === null) {
+      // 落点站不下（混战时目标格十有八九被某支占着）→ 就近找一格，别把侦察令静默丢弃
+      const alt = nearFreeTile(unit, sx, sy, tx, ty, 2);
+      if (!alt) return { ok:false, why:'无法到达：路径受地形限制，或目标格有敌军、友军已站满' };
+      path = alt.path;
+    }
+    unit.rallyId = null; unit.syncId = null; unit.goal = null; unit.breakout = false;
+    unit.targetId = null; unit.hold = null; unit.holdWalk = null;
+    unit.order = 'RECON';
+    unit.path = path;
+    unit.recon = {
+      dest: { x: tx, y: ty }, from: { x: sx, y: sy },
+      back: !!opts.back,
+      dwell: (opts.dwell != null && opts.dwell > 0) ? opts.dwell : RECON.DWELL,
+      phase: 'move', t0: simTime, arrivedAt: null
+    };
+    unit.state = '侦察';
+    return { ok:true, state: reconStateOf(unit) };
+  }
+  // 结束侦察。三种由头（到点看够了／看见敌军／被迫中止）走同一条收尾：
+  //   有返回段就回出发点，否则**原地驻守**（与 MOVE 到点同一个 settleIntoHold，不另写一份）。
+  function reconEnd(unit, why){
+    const r = unit.recon;
+    if (!r) return;
+    pushReconEvent(unit, why);       // 先报（事件里要读 dest/back），再清
+    unit.recon = null;
+    if (unit.hp <= 0 || unit.isRouted) return;     // 阵亡/溃退：状态由既有分支写，这里不再抢
+    // 被迫中止且不回来：先朝**来路**后撤到安全距离。
+    //   为什么不直接调 `findBackoffCell`：它给 AI 逐拍腾挪用，只返回前两格（`path.slice(0,2)`），
+    //   一次只挪 1–2 格——侦察是"一锤子脱离"，要看的是"退到出射程"，所以按同一条思路
+    //   （离威胁 ≥ SAFE 格、走得到的格）自己截一段：沿来路回走的路径，取到第一个安全格为止。
+    if (why === RECON.WHY.ABORTED && !r.back) {
+      const threat = unit.lastHitBy ? targetById(unit.lastHitBy) : null;
+      const home = findPath(unit, sxOf(unit), syOf(unit), r.from.x, r.from.y);
+      let seg = null;
+      if (home && home.length) {
+        if (!threat) seg = home;
+        else {
+          let cut = -1;
+          for (let i = 0; i < home.length; i++)
+            if (Math.hypot(home[i].x - threat.x, home[i].y - threat.y) >= RECON.SAFE) { cut = i; break; }
+          seg = cut >= 0 ? home.slice(0, cut + 1) : home.slice(0, Math.min(2, home.length));
+        }
+      }
+      if (seg && seg.length) {
+        unit.order='MOVE'; unit.path=seg; unit.targetId=null; unit.hold=null;
+        unit.state='脱离';
+        return;
+      }
+      const away = threat ? findBackoffCell(unit, threat) : null;   // 来路走不通时的兜底
+      if (away && away.length) {
+        unit.order='MOVE'; unit.path=away; unit.targetId=null; unit.hold=null;
+        unit.state='脱离';
+        return;
+      }
+    }
+    if (r.back) {
+      const p = findPath(unit, sxOf(unit), syOf(unit), r.from.x, r.from.y);
+      if (p && p.length) {
+        unit.order='MOVE'; unit.path=p; unit.targetId=null; unit.hold=null;
+        unit.state='回归';
+        return;
+      }
+    }
+    settleIntoHold(unit);
+  }
+  // 每步推进（只对挂着 `u.recon` 的部队调）。到没到只看 `u.path` 空——
+  //   **不许读 e1 的 SETTLE 动画时钟**：那是帧时钟，接进判定 60fps 与 20fps 就判出不同结果。
+  function reconStep(unit){
+    const r = unit.recon;
+    if (!r) return;
+    if (unit.hp <= 0) { reconEnd(unit, RECON.WHY.LOST); return; }
+    if (unit.isRouted) { reconEnd(unit, RECON.WHY.ABORTED); return; }
+    // 被别的命令覆盖（停止 / 移动 / 驻守 / 进攻 / 撤退 / 跟随 / 冲锋 / 摇杆都算）：
+    //   **静默收掉**，不报"被迫中止"、也不后撤——那不是被打，是玩家换了主意。
+    //   这一条是唯一入口（不往每个 order* 里各写一行）：§10.5 的"被新命令覆盖"本来就该如此，
+    //   二十个命令入口各补一句，迟早漏一个（漏的那个会让部队永远清不掉侦察状态）。
+    if (unit.order !== 'RECON' || unit.charge || unit.rush) { unit.recon = null; return; }
+    // §2.2「见敌不接战」：**结构上**保证——侦察期间不挂 targetId。索敌、追击、
+    //   停步打这三件事全挂在 targetId 上，这里每步清一次，不指望"别的分支恰好没设"。
+    unit.targetId = null;
+    // §2.2「戒备」：侦察期间自动开。它**不加视野**，只是别让第一次看见时按"未预期"
+    //   吃满 −30。开门槛与自动规则同一个 `STAMINA.REARM`；这里只开，一处都不许关。
+    //   （§6.1 说戒备不接受外部设定——这是玩家"派它去侦察"这道令自带的那一条，写在单子里。）
+    if (unit.stance !== 'FORMED' && unit.stamina >= STAMINA.REARM) {
+      unit.stance = 'FORMED'; syncFormation(unit);
+    }
+    // 「被打即脱离」：`lastHitAt` 由伤害结算写（与士气/体力同源），只认**这道令之后**的挨打。
+    if (unit.lastHitAt != null && unit.lastHitAt >= 0 && unit.lastHitAt >= r.t0 - 1e-9) {
+      reconEnd(unit, RECON.WHY.ABORTED); return;
+    }
+    if (r.phase === 'move') {
+      if (unit.path.length) { unit.state='侦察'; return; }
+      r.phase='watch'; r.arrivedAt=simTime; unit.state='侦察观察';
+      pushReconEvent(unit, RECON.WHY.ARRIVED);   // §3「到点」那一句
+      return;
+    }
+    unit.state='侦察观察';
+    // 观察中：**看见**就结束（报"有敌人"）；没看见就数满 N 秒（报"没见着人"）。
+    //   "看见"用同一套 canSee——没有侦察半径，也没有穿林加成。
+    if (enemies.some(e => e.hp > 0 && canSee(unit, e))) { reconEnd(unit, RECON.WHY.SIGHTED); return; }
+    if (simTime - r.arrivedAt >= r.dwell) { reconEnd(unit, RECON.WHY.DWELL); return; }
   }
   // 方向推进执行器（"向东走/向前3格"）：只挂目标，走与停由 goalStep 每帧判断
   function orderAdvance(list,dir,dist){
@@ -4649,6 +4827,9 @@
                 //   （followStep 里 `p.slice(0,3)`），走完那 3 格就掉进这里。不单独挡掉的话，
                 //   跟随中的部队每秒播一次"XX队已抵达目的地"，一屏全是这句，真正的战报全被顶掉。
                 else if(u.order==='FOLLOW'){u.state='领军待命';}
+                // 167：侦察到点不播报、也不转驻守——"到点"改阶段、报一句、数满停留，
+                //   全在 reconStep 里做（这里只认一次状态字符串，不碰字段）。
+                else if(u.order==='RECON'){u.state='侦察观察';}
                 else if(u.nudging){u.nudging=false;u.state='待命';}
                 else {u.state='待命';toast(`${u.name}已抵达目的地。`);}
               } else if(!u.patrol||!u.patrol.length){u.state='驻守';}
@@ -4656,6 +4837,11 @@
           changed=true;
         }
       }
+
+      // 1.6) 167 侦察姿态：排在移动之后——"到没到"只认 `u.path` 空（d 层的账本），
+      //   先推进再认点，这样这一步走完的兵当场进观察，不多等一帧。
+      //   也排在 unitThink 之前：这一步清掉 targetId，段 3 的索敌与段 4 的交火都不会碰它。
+      for(const u of allUnits)if(u.recon)reconStep(u);
 
       // 1.5) 107：不走的部队也要转身——朝**战斗朝向** `facing`（接敌时由 turnToward 转过）。
       //   不转的话，停下那一刻朝向就冻在"最后一次行进方向"上：一支守桥的枪兵会永远
@@ -5229,6 +5415,10 @@
     drainToasts,drainEvents,logEvent,toast,peekLastToast,
     // 160 D2/D3 + 164 d：画面外军情、箭矢出口、放箭音只读出口（都不参与任何判定）
     drainShots,drainReports,drainShotSounds,
+    // 167：侦察姿态。orderRecon 是执行入口（c 层调，d 层不说话）；另外三个只读——
+    //   drainReconEvents() 取走即清空（学 drainShots），reconStateOf(unit) 读当前阶段与剩余停留，
+    //   RECON 是常量块（DWELL 与四种结束由头 why）。三者都不改任何字段。
+    orderRecon,drainReconEvents,reconStateOf,RECON,
     // 认知与状态更新（aware_test 探针直接调用）
     updateAwareness,directionTo,turnToward,attack,
     enemyThink,patrolStep,clampToZone,findBackoffCell,unitThink,

@@ -168,6 +168,20 @@
   }
 
 
+  // 167：侦察姿态的**唯一读取口**。d 层换字段名时只改这一处，
+  //   不要让 scan 里散着一堆 `u.recon.phase`——那是"改一个字段名要改五处"的老坑。
+  function reconOf(u) {
+    const r = u && u.recon;
+    if (!r || typeof r !== 'object') return null;
+    const phase = r.phase || r.state || '';
+    return { phase: String(phase || ''), dest: r.dest || r.destId || null, foe: r.foe || null };
+  }
+  function placeNameOf(id) {
+    const l = ((S && S.LANDMARKS) || []).find(x => x && x.id === id);
+    return (l && l.name) || '目标处';
+  }
+
+
   // ── 数值 → 人话 ──────────────────────────────────────────────
   // 分档而不是给数字：副将报的是"还能不能打"，不是血条。
   const HP_BANDS = [[0.9, '齐整'], [0.65, '折了些人'], [0.4, '折损过半'], [0.2, '只剩三成'], [-1, '快打光了']];
@@ -385,6 +399,7 @@
   const foeWatch = new Map();// 敌军 id → {mode,x,y}
   const baseWatch = new Map();// 本营 id → 是否还在原主手里（㊺）
   const siteWatch = new Map();// 营地 id → 上一拍的归属（54：五处各记各的）
+  const reconWatch = new Map();// 167：侦察部队 id → 上一拍看到的侦察阶段（不报重复）
   let resultSeen = null;
   const dropLog = [];        // 溢出被丢的（不许静默，测试要能查）
 
@@ -618,6 +633,55 @@
               { prio: 4, key: 'foe:' + e.id + ':lost' }),
           });
         }
+      }
+    }
+
+    // ── 167：侦察四条回报（§3）──────────────────────────────────────────
+    // 事实全部来自 **d 层的侦察姿态**（`u.recon`），副将只负责把它说成人话：
+    //   到点 / 看到敌军 / 什么都没看到 / 被迫中止。这一层**不自己判断"看到没看到"**——
+    //   视距、`lagged`（2 秒延迟）都是 d 层的事，副将再算一遍就是第二套真相（102 的教训）。
+    // 字段口径与 d 层对表：`recon.phase` 取 'arrived' / 'seen' / 'none' / 'aborted' 四值之一，
+    //   `recon.dest` 是地标 id，`recon.foe` 是 `{type, ghost}`（ghost 只表示"有动静"）。
+    //   没这个对象就整段跳过——d 线姿态落地前，副将不编造报告。
+    for (const u of S.units) {
+      const rc = reconOf(u);
+      if (!rc) { reconWatch.delete(u.id); continue; }
+      const prev = reconWatch.get(u.id);
+      const phase = rc.phase || '';
+      if (prev === phase) continue;
+      reconWatch.set(u.id, phase);
+      if (!baselined) continue;                      // 开局建基线时不报
+      if (u.hp <= 0) continue;
+      const who = grp([u]);
+      const where = rc.dest ? placeNameOf(rc.dest) : '目标处';
+      if (phase === 'arrived') {
+        items.push({
+          make: () => utter('INTEL', `${who}到${where}了。`,
+            `${who}到${where}了，正在观察。`,
+            { prio: 4, key: 'recon:arrived:' + u.id, units: [u.id] }),
+        });
+      } else if (phase === 'seen') {
+        // 兵种只在 lagged/live 条目里才有；ghost 只有"有动静"，不许编兵种。
+        const foe = rc.foe || {};
+        const kind = foe.ghost ? null : (foe.type || null);
+        const say = kind ? `${where}有敌人，看着像一队${kind}。` : `${where}有动静，看不清是什么。`;
+        items.push({
+          make: () => utter('INTEL', say, say,
+            { prio: 6, key: 'recon:seen:' + u.id, units: [u.id] }),
+        });
+      } else if (phase === 'none') {
+        // "没见着人"只代表"这队人在这几秒里没看到"，不代表那里没有敌人——屏幕版必须写清。
+        items.push({
+          make: () => utter('INTEL', `${where}没见着人。`,
+            `${where}（视野内）未发现敌军——只说明这几秒没看到，不等于那里没人。`,
+            { prio: 5, key: 'recon:none:' + u.id, units: [u.id] }),
+        });
+      } else if (phase === 'aborted') {
+        items.push({
+          make: () => utter('ALERT', `${who}在${where}挨了打，退回来了。`,
+            `${who}在${where}挨了打，侦察中止，已经往回撤。`,
+            { prio: 7, key: 'recon:aborted:' + u.id, units: [u.id] }),
+        });
       }
     }
 

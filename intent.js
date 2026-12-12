@@ -77,7 +77,14 @@
     //   注意"不开发"不等于"已拆掉"：这三条现在的行为一字未动，只是明确它们不占四类的位置。
     REPORT:    {op:'TALK', slots:[], exec:'statusReport（照旧）'},
     CALL_ARMS: {op:'TALK', slots:[], exec:'追问式对话，无执行器（照旧）'},
-    RECON:     {op:'TALK', slots:[], exec:'明确回执"未实现"（照旧）'},
+    // ── 167：侦察**是可执行能力**，归 MOVE 类 ───────────────────────────
+    // 「去侦察某处」＝**走到那儿、在那儿看**，所以它属于 MOVE，不新建第五类。
+    //   arrive:'RECON' 是 arrive 的第一个非移动取值：到点停留观察、见敌不接战、被打即脱离。
+    //   **姿态真值在 d 层**（侦察姿态挂在那一支部队上）；c 层只声明能力、定命令形状、写回执，
+    //   不自己判"看到没看到"、也不碰视距——§1 硬边界第一条就是不给额外视野。
+    // 主语是**一位将军**（复用 166 的 leaderId→unitIds 归一）：从他那组里挑移动最快的一支去，
+    //   其余原地待命；**未点将不默认全军**，追问「派哪位将军去？」——这是它与 MOVE 的唯一差别。
+    RECON:     {op:'MOVE', arrive:'RECON', slots:['unitIds','locId','dir'], exec:'orderRecon（d 层侦察姿态）'},
   };
   // 四类的取值集合：用来断言"没有第五类"。TALK 不是操作类别，所以不在其中。
   const OP_KINDS=['MOVE','ATTACK','STATE'];
@@ -1633,6 +1640,8 @@
   // 点名武将（或组内任一支）→ 展开成整组三支；溃退的剔除，并写进回执说明。
   function expandGroups(list,cmd){
     if(!newGroups())return list;
+    // 167：侦察不走"整组展开"——只从组里挑移动最快的一支，其余原地待命。
+    if(cmd&&cmd.action==='RECON')return pickReconUnits(list,cmd);
     const out=[],skipped=[],seen=new Set();
     for(const u of list){
       const gid=groupOf(u);
@@ -1654,6 +1663,36 @@
       }
       for(const n of notes)if(cmd.unsupported.indexOf(n)<0)cmd.unsupported.push(n);
     }
+    return out;
+  }
+  // ── 167：侦察的"只派一支"──────────────────────────────────────────
+  // 侦察和别的命令不一样：点名一位将军，出动的**不是他那三支**，而是**组里移动最快的一支**。
+  //   理由是侦察要的是"快去看一眼"——三支一起挪，等于把这一路的兵全带走。
+  //   §2.1 只给规则不给加成："骑兵快，自然更适合"，快慢照旧由 d 层的 speed 说话，
+  //   这里只做挑选，不动任何速度/视野数值（§1 硬边界：不开图、不加成）。
+  // 溃退的不参选；整组都溃退/阵亡时留空，让调用方按"无法受命"回执，而不是编一支出来。
+  // 两种"点名"分开对待：点了**具体某一支**（兵种词展开出来的）就照他说的派；
+  //   只点了**将军**（`role='leader'` 的本部支）才替他挑最快那支——玩家说"张飞去侦察"，
+  //   心里要的是"张飞这一路派个人去"，不是"把张飞本人派出去"。
+  function pickReconUnits(list,cmd){
+    const out=[],seen=new Set(),picked=[];
+    for(const u of list){
+      const gid=groupOf(u);
+      if(!gid||isCommanderGroup(gid)){ if(!seen.has(u)){seen.add(u);out.push(u);} continue; }
+      if(seen.has(gid))continue;
+      seen.add(gid);
+      if(u.role!=='leader'&&u.hp>0&&!u.isRouted){
+        picked.push({gid,unit:u,group:generalName(u)});
+        out.push(u);
+        continue;
+      }
+      const cand=groupMembers(gid).filter(m=>m.hp>0&&!m.isRouted)
+        .sort((a,b)=>(b.speed||0)-(a.speed||0));
+      if(!cand.length)continue;
+      picked.push({gid,unit:cand[0],group:generalName(cand[0])});
+      out.push(cand[0]);
+    }
+    if(picked.length)cmd.__reconPicked=picked;
     return out;
   }
   // 旧部队名（枪兵队乙/二队/#N）→ §0：不执行，提示点将军名字。
@@ -1698,6 +1737,44 @@
     const q=`哪位将军的${type}？当前可选：${U.numbered(opts.map(o=>o.label))}。`;
     cmdClarify(cmd,q,src,opts);
     return {status:'CLARIFY',interp:'',feedback:q};
+  }
+  // ── 167：侦察的两条命令级拦截（都在主语解析之前）──────────────────────
+  // 侦察派出去的是**一个人和他的兵**，不是"全军"。所以它比其它动作多两道问：
+  //   ① 你说的是主将本人 → 拒；② 你压根没说派谁 → 问。
+  // 两条都只判"玩家嘴上说的是谁"，不碰编成数据以外的东西。
+  function reconCommanderRefuse(cmd,src){
+    const id=cmd.leaderId||(cmd.unitIds||[]).find(x=>typeof x==='string');
+    if(!id||typeof id!=='string')return null;
+    const u=api.sim.units.find(x=>x.id===id);
+    if(!u)return null;
+    const c=api.sim.commander;
+    const isCmdr=u===c||(c&&u.group&&u.group===c.group);
+    if(!isCmdr)return null;
+    const name=(c&&(c.person||String(c.name||'').replace(/部.*$/,'')))||'主将';
+    const msg=`侦察得派副将去。${name}是全军的根，得留在中军坐镇——主将队也只能手动控制，说话和打字都调不动它。`+
+              `\n要侦察就说「${reconAskWhoHints()}」。`;
+    emit(src,msg);
+    return {status:'FAILED',interp:'',feedback:msg};
+  }
+  // 没点将：追问"派哪位将军去？"。**不默认全军**，也不落到画面回退——
+  //   侦察的全部意义是"派一支去看"，默认全军出去等于把家底全押上，和玩家说的相反。
+  // 两套问法：有武将名的图按将军问（§2.1 原话）；还没换名的图只能按部队问，
+  //   但**口径是同一条**——"只派一支，你说派哪支"，不因为名字没换就退回"大家一起上"。
+  function reconAskWho(cmd,src){
+    const gen=choiceGenerals();
+    const opts=gen||commandableUnits().map(u=>({id:u.id,label:u.name}));
+    if(!opts.length)return null;
+    cmd.__missing='unit';
+    const q=gen
+      ? `侦察只派一支去。派哪位将军？当前可选：${U.numbered(opts.map(o=>o.label))}。`
+      : `侦察只派一支去。派哪支部队？当前可选：${U.numbered(opts.map(o=>o.label))}。`;
+    cmdClarify(cmd,q,src,opts);
+    return {status:'CLARIFY',interp:'',feedback:q};
+  }
+  function reconAskWhoHints(){
+    const opts=choiceGenerals()||commandableUnits().map(u=>({id:u.id,label:u.name}));
+    const one=opts&&opts[0]?opts[0].label:'赵云';
+    return `${one}去侦察东南树林`;
   }
   function cmdResolveUnits(cmd){
     if(cmd.unitIds.includes('ALL'))return api.sim.units.filter(u=>u.hp>0);
@@ -1768,10 +1845,16 @@
     //   这不是"执行得不够好"，是执行结果和玩家说的那句话相反。
     const tb=tacticBlock(cmd);
     if(tb)return rejectTactic(cmd,src,tb);
+    // ── 167：侦察（RECON）从"未实现"改成可执行能力 ──────────────────────
+    // 这里原来是一条 `UNSUPPORTED` 提前返回，附带一段"当前获取敌情只靠视野…也不再有友军通报"的
+    //   替代说明。那段说明的后半句本身就是错的：任何友军看见的敌人都会经 `enemyFogState()`
+    //   的 `lagged`（2 秒延迟）报回来（见 sim.js），根本没有"没有友军通报"这回事。
+    // 现在整段删掉，侦察走下面的正常执行链（主语 → 追问 → 执行 → 回执）。
+    // 留在这里的只有一条**侦察特有**的命令级拦截：主将不能亲自去（见下）。
+    //   另一条"没点将就问"不能放在这里——那时主语还没解析，问出来分不清是"没说"还是"说了一支"。
+    //   它在主语解析之后、按实际解析结果判（`reconAskWho`）。
     if(cmd.action==='RECON'){
-      const msg='侦察命令（RECON）这一版还没实现。当前获取敌情只靠视野：平地正面 12 格，侧翼 8.4 格，绕到背后只剩 4.8 格，钻进林子只剩 3 格；戒备不加视野，也不再有友军通报。';
-      emit(src, `${msg}${notes().length?`\n（注：${notes().join('；')}）`:''}`);
-      return {status:'UNSUPPORTED',interp:'',feedback:'侦察（RECON）命令未实现'};
+      const refuse=reconCommanderRefuse(cmd,src); if(refuse)return refuse;
     }
     // "掩护我/跟我上"（上司定：护卫主将；主将未实装前以将旗单位为代理）——b 层 GUARD_ME 动作
     if(cmd.action==='GUARD_ME'){
@@ -1799,6 +1882,15 @@
       const ask=groupWordClarify(cmd,rawSubject,src); if(ask)return ask;
     }
     let list=expandGroups(newGroups()?rawSubject:cmdResolveUnits(cmd),cmd);
+    // ── 167：侦察不沿用、不选中、不按画面兜底 ─────────────────────────────
+    // 上面那几条回退是为"短令"设计的（"戒备""去北桥"不点名就对着眼前这些喊）。
+    //   侦察不适用：它是**派一支出去**，沿用上一条的部队或按画面全抓，结果都是"把家底挪走"。
+    //   §2.1 的口径是"未点将就追问派谁"，所以这里先拦住——不走进下面那段回退，
+    //   否则「侦察北桥」紧跟「枪兵队去北桥」会悄悄继承上一支，玩家根本不知道自己派了谁。
+    if(cmd.action==='RECON'&&!list.length){
+      const ask=reconAskWho(cmd,src);
+      if(ask)return ask;
+    }
     // ── 短令的作用范围（62 定规矩、63 扩到全部动作）──────────────────────
     // 「放箭」「冲锋」「往前走」「原地驻守」「撤」「戒备」这种**没点名**的口令，
     //   是对**画面里的部队**喊的；画面外的部队听不见，要调它必须报名字（"弓兵队放箭"）。
@@ -1908,6 +2000,17 @@
           }
         }
       }
+    }
+    // ── 167：侦察只派一支去，没点将就先问 ────────────────────────────────
+    // 位置卡在这里、而不是主语解析之前：上面几段回退（选中 / 上一条 / 主将剔完补画面）
+    //   都会替玩家把主语填满——侦察一旦放过去就是"八支一起去看"，那不是侦察，是把家底全挪走。
+    // 判据用**最终受令集合**，不看字面：`list.length>1` 才谈得上"派谁"，只有一支就直接派它。
+    //   为什么不用"玩家有没有点名"判：b 层的语义兜底会替玩家沿用上一句的部队，
+    //   那时 `unitIds` 非空、字面上"点过名"，可玩家其实一个名字都没说（「侦察北桥」紧跟
+    //   「枪兵队去北桥」实测就是这样）。按集合判才不会被这一层替玩家做的决定骗过去。
+    if(cmd.action==='RECON'&&list.length>1){
+      const ask=reconAskWho(cmd,src);
+      if(ask)return ask;
     }
     if(cmd.action!=='REPORT'){
       const live=list.filter(u=>u.hp>0&&!u.isRouted);
@@ -2036,6 +2139,60 @@
         ns.push('回到常速行军（常行的 1 倍），行军途中不再扣体力');
         const ord=orderOf({who:list,act:'转常速行军',notes:ns});
         const st=r.n>0?'EXECUTED':'FAILED';
+        emit(src, ord, st, lastToast());
+        return {status:st,interp:orderText(ord),feedback:lastToast()};
+      }
+      // ── 167：侦察（RECON）──────────────────────────────────────────
+      // 主语已经在 expandGroups 里收窄成"每组移动最快的一支"，这里只管把这一支派出去。
+      // 姿态本身（到点停留、见敌不接战、被打即脱离）**归 d 层**：c 层调 `orderRecon`，
+      //   它没实装时退回"走到那儿"，绝不自己拿 c 层字段假装开了侦察姿态——
+      //   那会让回执说一套、兵做另一套（97/98 单向门都吃过这个亏）。
+      case 'RECON':{
+        let target=lm;
+        if(!target&&cmd.locId===U.HERE){
+          const cell=sim.rallyPoint(list);
+          target=cell?{id:U.HERE,name:'当前位置',x:cell.x,y:cell.y}:null;
+        }
+        if(!target){
+          cmd.__missing='location';
+          const q=`要侦察哪里？${placeChoices()}`;
+          cmdClarify(cmd,q,src,null);
+          return {status:'CLARIFY',interp:'',feedback:q};
+        }
+        const reconFn=(typeof sim.orderRecon==='function')?sim.orderRecon:null;
+        // 观察时长是**参数位**（§2.2 暂定 8 秒）。这里给的是"建议值"，真值由 d 层定，
+        //   所以只在一处传参，别把 8 抄进文案（改一个数要改五处字，85/98 都吃过）。
+        // ⚠ 签名以 d 层为准：`orderRecon(单支, {x,y}, {dwell})`。166 那一轮已经吃过一次
+        //   "两线各自探针全绿、接口没接上"的亏（b 交 leaderId、c 只读 unitIds），这里同一个坑第二回：
+        //   c 线先写的时候 d 层还没有这个函数，走的是下面 groupAssign 的退路，探针自然是绿的；
+        //   合并后函数出现了，却按"数组＋两个数字＋watch"喂进去，d 层只回 `{ok:false,why:'没有侦察地点'}`，
+        //   于是回执写"这令没下成、可兵没动"——兵一支都没动。改为逐支下发并汇总成 {n,failed}，
+        //   与 groupAssign 同一个返回口径，上面的回执逻辑不用分叉。
+        let r;
+        if(reconFn){
+          let n=0,failed=0,why='';
+          for(const u of list){
+            const one=reconFn(u,{x:target.x,y:target.y},{dwell:8});
+            if(one&&one.ok)n++;else{failed++;if(one&&one.why)why=one.why;}
+          }
+          r={n,failed,why};
+        }else{
+          r=sim.groupAssign(list,target.x,target.y,'MOVE',{strictSingle:false});
+        }
+        const ns=notes();
+        // 说清"侦察是什么、不是什么"——玩家最需要知道的是两件：不开图、见敌不打。
+        //   第一句照 §1 硬边界的原话写（视距与同兵种普通部队一样），不吹侦察加成。
+        //   d 层姿态没落地时**不写"还没做"这类话**：159 的教训，开发者说明进回执会让玩家以为程序有毛病。
+        ns.push('侦察：到点停留观察，见敌不接战，被打了就后撤；视距与同兵种普通部队一样，不开图');
+        if(cmd.__reconPicked&&cmd.__reconPicked.length){
+          for(const p of cmd.__reconPicked){
+            const others=groupMembers(p.gid).filter(m=>m!==p.unit&&m.hp>0&&!m.isRouted);
+            if(others.length)ns.push(`${p.group?p.group+'部':'本部'}其余 ${others.length} 支原地待命`);
+          }
+        }
+        const ord=orderOf({who:list,act:'侦察',tgt:target.name,notes:ns});
+        const n=(r&&r.n)||0, failed=(r&&r.failed)||0;
+        const st=n>0?(failed>0?'PARTIAL':'EXECUTED'):'FAILED';
         emit(src, ord, st, lastToast());
         return {status:st,interp:orderText(ord),feedback:lastToast()};
       }
