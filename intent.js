@@ -818,6 +818,38 @@
   }
   function cmdClearPending(){cmdPending=null;api.ui.clearAsk();}
 
+  // 171c/172：原话里有没有点名（b 注册表认得的**完整**将名/字）。只查 cmdNorm 后的原话，
+  //   不经过 parse——parse 会先做 resolveEllipsis，把上一批主语补进「守住」这类短令，
+  //   拿那个 leaderId 判"这是新命令"就会冲掉追问。单字"张"拼不成"张飞"，不算点名。
+  function namedLeaderInRaw(raw){
+    const reg=U.registry&&U.registry();
+    const leaders=(reg&&reg.leaders)||[];
+    const names=leaders.map(l=>l.name).filter(Boolean)
+      .concat(leaders.map(l=>l.courtesy).filter(Boolean));
+    if(!names.length)return false;
+    const hits=U.cmdFindSpans(U.cmdNorm(raw),names);
+    const byId={};
+    for(const h of hits)(byId[h.id]=byId[h.id]||[]).push(h);
+    for(const id in byId){
+      const word=names[+id];
+      if(!word)continue;
+      const got=byId[id].sort((a,b)=>a.start-b.start).map(h=>h.w).join('');
+      if(got===word)return true;
+    }
+    return false;
+  }
+  // 171：入口域外判定以 b 的结果为准，c 不另建词表。
+  // 原来在省略还原之前就拿**原话**问 U.isOffTopic(src)：「张飞再往东」接上 ctx 后
+  //   b 明明解析出 MOVE + 张飞，原话却因为"再往东"没进 b 的域内证据表，被整句没收。
+  // 现在先问 b 两件事：parse 有没有给出动作或主语；原话里有没有 b 注册表认得的**完整**将名
+  //   （单字"张"拼不成"张飞"，仍算闲话）。b 也认不出时才用原话词表兜底。
+  function bKnowsBattle(raw){
+    let p=null;
+    try{ p=U.parse(raw); }catch(_){}
+    const c=p&&p.cmd;
+    if(c&&(c.action||c.leaderId||(c.unitIds&&c.unitIds.length)))return true;
+    return namedLeaderInRaw(raw);
+  }
   function submitText(raw, opts){
     const src=(raw||'').trim();
     if(!src)return;
@@ -838,7 +870,9 @@
     // 两处**必须让路**给追问的应答语法（否则"2"和"算了"会被当成无关内容）：
     //   正在等追问时，编号（"2"/"第二个"）和取消（"算了"）不是新命令，是回答。
     const answering=!!cmdPending&&(/^(取消|算了|不用了|放弃)/.test(src)||!!U.numberAnswer(U.cmdNorm(src)));
-    if(!answering&&U.isOffTopic(src)){
+    // 171：b 已经认出主语/动作，或原话里有 b 注册表的完整将名，就不再按原话判域外。
+    //   "in""一二三四五""张"这类 b 也认不出的，照旧走下面的域外话术。
+    if(!answering&&!bKnowsBattle(src)&&U.isOffTopic(src)){
       // 域外也要进记录：这是训练集里最坏的一类（把命令当闲话＝没收玩家一句话），
       //   不能被"没走解析"这个实现细节漏掉。
       if(api.rec)api.rec('b',{text:src,parsed:{offTopic:true,cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[]},clarification_required:false}});
@@ -968,7 +1002,16 @@
       //   58 起从 hasActionWord 放宽到 looksLikeCommand：短口令（"冲""跟我来""向左"）
       //   没有正规动作词，但玩家显然在下令；判成"补充没听懂"等于把他的命令吃掉。
       //   "原地/待命"在 looksLikeCommand 里被排除——它们是追问地点时最该被当答案接住的词。
-      if(U.looksLikeCommand(t)){cmdClearPending();dispatchOrClarify(src,false);return;}
+      // 171/172：打断旧追问的判据用**原话点名**，不用 U.parse 的 leaderId——后者先过
+      //   resolveEllipsis，会把上一批主语补进「守住」这类短令，于是被当成新命令冲掉追问。
+      //   复现：「张飞往西过桥」被问"哪座桥"后说「张飞到我这来」——原话点名张飞→打断、走 FOLLOW；
+      //   对照「守住」「西北桥」「1」原话没点名→当补充，不改派也不冲掉追问。
+      let np=null;try{np=U.parse(src).cmd;}catch(_){}
+      const rawNamed=namedLeaderInRaw(src);
+      if(rawNamed&&np&&np.action){
+        cmdClearPending();dispatchOrClarify(src,false);return;
+      }
+      if(rawNamed&&U.looksLikeCommand(t)){cmdClearPending();dispatchOrClarify(src,false);return;}
       const missing=cmdPending.cmd.__missing;
       // 62：矛盾类追问**没有缺的槽**（missing=null，见 b 层 selfConflict）。
       //   玩家怎么答都是在把这句话说成一条成立的新命令（"那就撤到北桥"/"不撤了"），
@@ -1036,7 +1079,17 @@
     }else{
       const segs=U.splitSegments(raw);
       if(!segs)return null;
-      items=segs.map(t=>({text:t}));
+      // 171：b 有时把主语和它的动作切开（「张飞再往东」→「张飞」「往东」），
+      //   切开后主语段 offTopic，整条被判"和战场无关"——玩家明明报了将名。
+      //   若 offTopic 的那段本身是 b 认得的主语/实体，且全句只有一个动作，就按整句走，
+      //   不再拆；真组合句（两段各有动作）和真闲话段（"今天天气怎么样"）照旧拆、照旧拒。
+      const probe=segs.map(t=>({text:t,p:U.parse(t,{chain:true})}));
+      const offNamed=probe.some(x=>x.p.offTopic&&bKnowsBattle(x.text));
+      const withAction=probe.filter(x=>x.p.cmd&&x.p.cmd.action).length;
+      // 整句 b 认得（将名/实体）就按整句走，不再逐段判。真组合句两段各有动作，
+      //   真闲话段（"今天天气怎么样"）b 认不出，两条都不走这里。
+      if(offNamed&&withAction<=1&&bKnowsBattle(raw))items=[{text:raw,whole:true}];
+      else items=segs.map(t=>({text:t}));
     }
     const cmds=[];let inherit=null;
     // 161（③）：记下"每一段是不是自己点了名"——它决定这张计划是**并行的几道令**
@@ -1044,10 +1097,15 @@
     const ownSubject=[];
     for(let i=0;i<items.length;i++){
       // 115：带 chain 标志——组合句的成句性由下面的 inherit 补，b 层不单独判
-      const parsed=U.parse(items[i].text,{chain:true});
+      // 整句兜底这一路用非 chain 模式：chain 模式只认独立成句的组合段，
+      //   把「张飞再往东」这类带回退主语的整句也标成 offTopic。
+      const parsed=items[i].whole?U.parse(items[i].text):U.parse(items[i].text,{chain:true});
       // 组合句里夹了一段无关内容（"先报告再今天天气怎么样"）：整条不执行，但要指名是第几段，
       //   不能报"第 2 段无效"却让玩家以为是战术没听懂。
-      if(parsed.offTopic)return {ok:false,seg:i+1,reason:'这段和战场无关（没有部队、地点或动作）'};
+      // 171：b 认得这段（完整将名/主语/动作）就不按 offTopic 拒——整句走单一命令时
+      //   chain 模式会把带将名的整句也标 offTopic；真正的闲话段 b 仍认不出，照旧拒。
+      if(parsed.offTopic&&!bKnowsBattle(items[i].text))
+        return {ok:false,seg:i+1,reason:'这段和战场无关（没有部队、地点或动作）'};
       // 83：带槽位的歧义**不再把整条扔掉**。以前这里直接 return，后面那句
       //   「等我喊冲再冲」跟着一起没了——玩家答完"南桥"，命令已经蒸发，只能从头重说。
       //   现在歧义在**第一段**且后面还有能解析的段时，改成挂着等答，答完前后段一起下发
@@ -1890,6 +1948,19 @@
     if(cmd.action==='RECON'&&!list.length){
       const ask=reconAskWho(cmd,src);
       if(ask)return ask;
+    }
+    // ── 171：撤退没有明确主语、也没有目标信息时不落全军 ────────────────────
+    // 下面那段短令回退（选中 → 沿用上一条 → 画面内全部）会把「预队撤退」这类没点名的
+    // 撤令扩成全军撤——日志里六支一起跑就是这么来的。撤退是重大行动，必须点将；
+    // 主语一个都没解析出来、又没说往哪/退多少，就追问，只列本方副将。
+    // 带方向/距离/地点的撤退（「往后退两格」「那就退到北桥」）意图明确，照旧走 62/63 回退；
+    // 169c 回退剔除整个主将组的逻辑一行不动。
+    const retreatHasTarget=!!(cmd.retreatTo||cmd.locId||cmd.dir||cmd.dist);
+    if(cmd.action==='RETREAT'&&!list.length&&!retreatHasTarget){
+      cmd.__missing='unit';
+      const q=`哪位将军撤？当前可选：${unitChoiceText()}。`;
+      cmdClarify(cmd,q,src,unitChoiceOptions());
+      return {status:'CLARIFY',interp:'',feedback:q};
     }
     // ── 短令的作用范围（62 定规矩、63 扩到全部动作）──────────────────────
     // 「放箭」「冲锋」「往前走」「原地驻守」「撤」「戒备」这种**没点名**的口令，

@@ -164,7 +164,7 @@ console.log('\n【f 169b 剩余分支 · focus=赵云部，点张飞不落 ZHAOY
       dest: { type: 'place', id: 'CAMP_3' }, kind: 'MOVE', phase: 'active' }],
   };
   U.wireCtx(() => view);
-  // HEAD 版（含 169、不含 169b）：与 NEW 同 registry、同 ctx，逐字对照
+  // 对照基准统一用 BASE169（=979ac68，含 169 不含 169b）：与 NEW 同 registry、同 ctx，逐字对照。
   function loadHead() {
     const sb = { console }; sb.globalThis = sb; vm.createContext(sb);
     for (const f of ['pinyin.js', 'soundfix.js'])

@@ -195,7 +195,14 @@
     // ↓ 141：加了热词之后**仍然复现**的三条（见 .workbuddy/_hotword_ab.js 的剩余错句）。
     //   只收"本来不是词"的组合，收单字一定出事：这四条都不是常用词，改错了也只是把一句
     //   本来就不通的话变得更不通。
-    手桥:'守桥',息边:'西边',底颖:'敌营'};
+    手桥:'守桥',息边:'西边',底颖:'敌营',
+    // 170：靠楼/车退/求退/球退/七骑兵/齐步骑 六组**不进这张表**——这张表打字路径也走
+    //   （cmdNorm），而拼音级听错字只许走语音链路（voice_wire.js:275 → fixHeard）。
+    //   它们改放 soundfix.js 的 KNOWN，沿用 169c「目标词不在本图词表就不纠」的闸。
+    //   同理「对于/乙队→一队」也不进：它是主语位置的语境判断，无条件替换会把
+    //   「对于这件事」改成「一队这件事」、把老图合法序号主语「乙队」改掉。
+    //   那两条走 militarySubjectFix()，只在军令语境＋主语位置＋注入 leaders 的新图生效。
+  };
 
   // ── 141：语音热词表（只给识别层用，不参与任何判定）────────────────────
   // 为什么在 b 层：识别层（a 层）不许认识部队与地名，而**这张表刚好是命令域的词汇**，
@@ -400,6 +407,9 @@
       if(L.courtesy)w.push(L.courtesy);   // 字：翼德、子龙、云长
       if(L.rank)w.push(L.rank);           // 排行：三将军、二将军
       if(L.title)w.push(L.title);         // 职衔：车骑将军、前将军
+      // 170：口语在姓名后带"队/部"（「赵云队」「张飞部」）指的仍是这位将，不是某支部队。
+      //   按 83 的生成规则从 name 派生，不建别名表；老图无 leaders → 整段不产生。
+      if(L.name){w.push(L.name+'队',L.name+'部');}
       if(w.length)t[L.id]=w;
     }
     return t;
@@ -1369,6 +1379,10 @@
     //   词表里有就能靠同音换回来，没有就永远错——不是模型能力问题。
     '齐射', '攒射', '仰射', '合围', '诈降', '生擒', '空城计', '听候', '万弩',
     '伏在', '营门', '步骑',
+    // 170：KNOWN 的「车退/求退/球退→撤退」要过 169c 的目标词闸，撤退必须在 target 词表。
+    //   它原本只在 soundGuard（保护词），不在 soundVocab；补进来后近音比对也能纠「车退」，
+    //   与 KNOWN 幂等。反例「大楼/求你/七个人/撤职」不近音、不受影响。
+    '撤退',
   ];
   let SOUND_IDX = null, SOUND_KEY = '';
   //   目标词表：专有名词 + 军语专有短语（封闭集合，替换风险低）
@@ -1447,10 +1461,126 @@
     try { return SOUNDFIX.fix(t, idx).notes; } catch (_) { return []; }
   }
 
+  // ── 170：叠字归一（ASR 结巴）─────────────────────────────────────────
+  // 语音转写遇到结巴会把一个词说成「赵赵云云」「去去」「二二队」「撤退撤退退」。
+  // 只压**结巴形式**：一个已知军令词（武将称呼/部队名/兵种/地名/动作词）的逐字双写、
+  //   整词重复（可多带一个首/末字）、首字或末字双写；压完必须还是那个已知词。
+  // 「慢慢/渐渐」这类正常叠词的单字（慢/渐）不在军令词表里，永远不会被碰——
+  //   这是老图逐字不变的关键：老图文字测试句里没有结巴形式，归一是空操作。
+  // 放在 cmdNorm 里（所有解析前的统一归一入口），使 domainEvidence/isQuestion 看到同一份文本。
+  let STUTTER_WORDS=null, STUTTER_KEY='';
+  function stutterVocab(){
+    const key=(REG.leaders||[]).map(l=>l&&l.name).join('|')+'#'
+      +(REG.units||[]).map(u=>u&&u.name).join('|')+'#'
+      +(REG.landmarks||[]).map(l=>l&&l.name).join('|');
+    if(STUTTER_WORDS&&STUTTER_KEY===key)return STUTTER_WORDS;
+    const v=new Set();
+    const lw=leaderWords(), uw=unitWords();
+    for(const id in lw)for(const w of lw[id])if(w)v.add(w);
+    for(const id in uw)for(const w of uw[id])if(w)v.add(w);
+    for(const [,ws] of TXT_ACTIONS)for(const w of ws)if(w)v.add(w);
+    for(const l of (REG.landmarks||[]))if(l&&l.name)v.add(l.name);
+    STUTTER_WORDS=[...v].filter(w=>/^[\u4e00-\u9fa5]+$/.test(w)).sort((a,b)=>b.length-a.length);
+    STUTTER_KEY=key;
+    return STUTTER_WORDS;
+  }
+  function dedupStutter(text){
+    let s=String(text||'');
+    if(s.length<2)return s;
+    const vocab=stutterVocab(), known=new Set(vocab);
+    for(const w of vocab){
+      if(s.indexOf(w)<0)continue;   // 词本身都没出现，它的结巴形式更不可能在
+      const L=w.length, pats=[];
+      if(L===1)pats.push(w+w);
+      else{
+        pats.push([...w].map(c=>c+c).join(''));          // 赵云→赵赵云云
+        pats.push(w+w, w+w+w[L-1], w+w+w[0]);            // 撤退→撤退撤退/撤退撤退退
+        pats.push(w[0]+w[0]+w.slice(1));                 // 二队→二二队
+        pats.push(w.slice(0,-1)+w[L-1]+w[L-1]);          // 张飞→张飞飞
+      }
+      // 长模式先替换，避免「撤退撤退退」先被「撤退撤退」吃掉留下尾巴。
+      // 若结巴模式本身是词表里的真词（地名/人名本身就带叠字），放过不压。
+      for(const p of pats.filter(Boolean).sort((a,b)=>b.length-a.length))
+        if(p!==w&&!known.has(p)&&s.indexOf(p)>=0)s=s.split(p).join(w);
+    }
+    return s;
+  }
+  // ── 170：口水前缀（前半段闲聊 + 后半段完整军令）───────────────────────
+  // 命令日志-4：「呃这个弄轻一点就好了没关系，张飞去北营」——整句被 Q_FORM 的「了没」
+  //   判成问句，玩家下的令成了"询问战况"。判据只在**前半段无任何军令成分、后半段是
+  //   完整军令**时剥掉前半段，后半段带疑问词就不剥（那是真的问句，不许降级成命令）。
+  // 判据只用原始词表，不调 cmdNorm/实体识别——否则与 cmdNorm 递归。
+  function fillerPrefixOf(raw){
+    const s=String(raw||'');
+    // 修正语（"不对/改成/换成…"）是军令的关键成分，不是口水——c 层 reviseText 靠它
+    //   认出"撤上一条改执行新的"。剥掉它整条修正令就失效（ctx_test §12 当场红）。
+    const REVISE_HEAD=/^(不对|不是|错了|说错|我说错|我是说|我是想|改成|改为|换成|应该是|应当是|而是|换个|换一个)/;
+    // "有军令成分"必须用与解析同一批判据：单字动作（别追）、否定式（别）、战术词（诱敌深入）、
+    //   还没做的军令（鱼鳞阵）、实体/地标——缺一类就会把正常分句当口水剥掉。
+    //   170 首版只收 length>1 的动作词，silent/tactic/textcmd 三套当场红，就是漏了这三类。
+    const hasCore=seg=>{
+      const t=stripSpoken(String(seg).toLowerCase().replace(/\s/g,''));
+      if(REVISE_HEAD.test(t)||hasActionWord(t)||negationOf(t)||notYetOf(t))return true;
+      if(TACTICS.some(([,re])=>re(t)))return true;
+      if(kindOf(t))return true;
+      for(const tb of [unitWords(),leaderWords(),foeWords(),ANCHOR_ALIASES])
+        if(cmdFindSpans(t,tb).length)return true;
+      for(const l of landmarkNames())if(l&&t.indexOf(l)>=0)return true;
+      return false;
+    };
+    if(!/[，,。；;、！!？?]/.test(s)){
+      // 流式语音不出标点：工单原句「呃这个弄轻一点就好了没关系张飞去北营」整句无标点，
+      //   曾因"就好了没关系"里的「了没」命中 Q_FORM 被判成询问。极保守地切：
+      //   只在**口水收尾词**（定做收束、后面没有实质内容）之后还有完整军令时剥前半段。
+      //   收尾词取最靠后的一个（贪婪），避免「就好了没关系」只切到「就好了」留下"没关系"。
+      const m=/^(.+(?:没关系|就好了|好了|行了|就这样|这样吧|说完了|得了|对了))([\u4e00-\u9fa5]+)$/.exec(s);
+      if(!m)return '';
+      if(hasCore(m[1])||!hasCore(m[2])||Q_FORM.test(m[2]))return '';
+      return m[1];
+    }
+    const parts=s.split(/[，,。；;、！!？?]/).filter(p=>p.trim());
+    if(parts.length<2)return '';
+    let cut=-1;
+    for(let i=0;i<parts.length;i++)if(hasCore(parts[i])){cut=i;break;}
+    if(cut<=0)return '';                         // 第一段就是军令：没有前缀要剥
+    const rest=parts.slice(cut).join('，');
+    if(Q_FORM.test(rest))return '';               // 后半段是问句：整句维持原判
+    return parts.slice(0,cut).join('，');
+  }
+  function militarySubjectFix(t){
+    // 「一队」被 ASR 写成「乙队/对于」。只在军令语境（有地标或动作词）+ 主语位置纠，
+    //   且只在注入 leaders 的图上——老图「乙队」是合法部队名，逐字不变。
+    if(!(REG.leaders||[]).length)return t;
+    const m=/^(对于|乙队)(.+)$/.exec(t);
+    if(!m)return t;
+    const rest=m[2];
+    // rest 必须以动作词或地标开头才算"主语位置"；反例「对于这件事我们去北营」不以动作开头，
+    //   不纠——否则把日常话讲成军令（同 152 单字同音"净负"的教训）。
+    const military=/^(去|到|往|向|回|前进|进攻|打|守|占|撤|退|停|集结|驻|攻|侦察|跟|放箭|掩护|靠近|靠拢)/
+      .test(rest)||landmarkNames().some(l=>l&&rest.indexOf(l)===0);
+    if(!military)return t;
+    return '一队'+rest;
+  }
   function cmdNorm(s){
-    let t=stripSpoken((s||'').toLowerCase().replace(/[，,。！？!？;；:：、\s]+/g,''));
+    let t=stripSpoken(String(s||'').toLowerCase());   // 口水词归一：b 层唯一漏斗的第一道工序
+    // fillerPrefixOf 要标点分句，此刻 stripSpoken 只剥了虚字、标点还在。
+    const dropped=fillerPrefixOf(t);
+    if(dropped)t=t.slice(t.indexOf(dropped)+dropped.length).replace(/^[，,。！？!？;；:：、\s]+/,'');
+    t=t.replace(/[，,。！？!？;；:：、\s]+/g,'');
+    t=dedupStutter(t);
     for(const wrong in CORRECTIONS)t=t.split(wrong).join(CORRECTIONS[wrong]);
+    t=militarySubjectFix(t);
     for(const [from,to] of RUSH_NORM)t=t.split(from).join(to);
+    // 170：说法覆盖（工单点名的口语说法）。只收**整词/整句**的口语变体，不做模糊匹配：
+    //   「向我靠」是"靠拢"缺字 → 归一成靠拢，下面靠拢分流按"向+我"锚点走 FOLLOW；
+    //   「来我这」是"到我这儿来"的口语 → 归一成到我这儿来，SELF_PLACE_RE 那条走 FOLLOW；
+    //   「退后」是"后退"的倒装 → RETREAT 词表已有"后退"。
+    t=t.replace(/向我靠(?!拢)/g,'向主将靠拢');   // "我"＝说话人＝主将，锚点归一
+    t=t.replace(/(来|到)我(这|这儿|这边|这里)/g,'到我这儿来');
+    // 「退后」只在**句末**（军令位）纠成"后退"：「张飞退后」「全军退后吧」。
+    //   「退后一步再考虑」「这事退后再说」后面还有实质内容，是日常话——HEAD 判域外，
+    //   不许被编成撤退令。句末判据不依赖主语词表，也不误伤"退后"作状语的用法。
+    t=t.replace(/退后(?=$|[了吧啊呢])/g,'后退');
     // 137：「乙队跟丙队走」——「跟<某支>走」是跟随，不是移动。词表里只有「跟着」，
     //   没有裸「跟」，而「走」在 MOVE 词表里，于是整句被读成"往哪儿"，然后反问。
     //   **只认这个完整句式**，不收裸「跟」：「跟前/跟紧/跟上/跟住/跟来」都在别的意思上，
@@ -2787,6 +2917,8 @@
   //   一句话缺的是"必需成分"（打谁/占哪儿）时，那不是"待补的槽"，而是这句话没成立，
   //   必须在 b 层就回"听不懂并说明缺哪一问"，否则 c 层只能用默认值替玩家补上。
   function parseCommand(raw,opt){
+    // 170：口水前缀要在任何归一之前从**最原始**的话里取，后半段由 cmdNorm 剥掉后再解析。
+    const fillerPrefix=fillerPrefixOf(raw);
     // 115：`opt.chain` ＝"这是组合句里的一段"。**成句性判据要看整句**——
     //   「到了就占下来」的"占哪儿"在前一段里，单看这一段它永远缺地点。
     //   组合句的补件由 c 层 `parseChain` 的 inherit 负责（它才看得见前一段），
@@ -2880,6 +3012,8 @@
       var noEscape=true;
     }
     const cmd={action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[]};
+    // 170：被丢掉的前半段写进注记——不静默丢弃（"无静默改写"口径）。
+    if(fillerPrefix)cmd.unsupported.push(`已忽略前面的话：「${fillerPrefix}」`);
     // 域外：这句话里一个战场成分都没有 → 根本不进解析，直接交回 c 层按"不是命令"回应。
     //   **必须放在动作识别之前**：REPORT 词表里的"怎么样"会把"今天天气怎么样"接住，
     //   先识别动作再判域外，就会造出一条假的"报告战况"命令（这正是 58 要修的那个毛病）。
@@ -3320,6 +3454,16 @@
     if(!cmd.action){
       const sa=shortCmdAction(text);
       if(sa)cmd.action=sa;
+    }
+    // 170：只有"将 + 地名"（「张飞北营」「赵云东北营」）没有动作词——玩家省略了"去"。
+    //   只在**认出一位将 + 一处地标 + 整句没有方位词/疑问词**时按 MOVE，并写明"按前往执行"；
+    //   「张飞东北」只有方位没有地标，维持原来的"要部队做什么"追问（工单明确保留）。
+    //   放在短令补全之后、缺动作追问之前；只在注入 leaders 的图上生效（老图逐字不变）。
+    if(!cmd.action&&cmd.leaderId&&lmIds.length===1&&!cmd.dir&&(REG.leaders||[]).length){
+      if(!isQuestion(text)&&!Q_FORM.test(text)){
+        cmd.action='MOVE';
+        cmd.unsupported.push('没说动作，按前往执行');
+      }
     }
     // ── 166：撤退的两种说法（TASK_retreat §2.0①）────────────────────────
     // 放在**短令补全之后**：`retreatKind` 要覆盖全部来源——词表识别（"撤退"）、
