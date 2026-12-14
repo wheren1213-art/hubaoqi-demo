@@ -1988,7 +1988,10 @@
         }
         if(cmd.action==='REPORT'){list=[];}
         else{
-          const view=unitsInView().filter(u=>u!==sim.commander);
+          // 169c：回退名单按**整个主将组**剔除（不只主将本部那一支）。12-13 实测「双飞队去北营」
+          //   主语没认出 → 落到这里，只剔了 GUANYU_1，GUANYU_2/3 被开走，违反 159。
+          //   旧数据无 group 时 inCommandGroup 退化为只认主将那一支，158 行为不变。
+          const view=unitsInView().filter(u=>!inCommandGroup(u));
           if(view.length&&scoped){
             list=view;
             cmd.unsupported.push('未点名部队：只对画面里的其他部队生效（主将队只能手动控制）');

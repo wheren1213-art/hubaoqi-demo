@@ -20,8 +20,12 @@
   // 已知的高确定性错误：拼音比对救不了、但军语里原词没有歧义的整体替换。
   //   「二队」→「对于」：dui vs yu 不同音，但军语里没有「对于」这种说法，而「二队」是部队名。
   //   加新条目前先确认：原词在游戏语境里不会被玩家真地说出来。
+  // 169c：目标词必须在本次词表里才替换（见 fix）——「双飞→张飞」只在有张飞的图上生效，
+  //   gen 图没有张飞就不凭空纠出一个。「对于→二队」的目标「二队」恒在词表，行为不变。
   const KNOWN = [
     ['对于', '二队'],
+    // 12-13 试玩：「张飞」被听成「双飞」（shuang/zhang 声母韵母都不同，拼音比对救不了）。
+    ['双飞', '张飞'],
   ];
 
   // 军语单字白名单：**只有部队编号字**。
@@ -105,6 +109,7 @@
     if (!t || !idx || !P) return { text: t, notes };
 
     for (const [wrong, right] of KNOWN) {
+      if (idx.set && !idx.set.has(right)) continue;   // 169c：目标不在本图词表不纠
       if (t.indexOf(wrong) >= 0) { t = t.split(wrong).join(right); notes.push(wrong + '→' + right); }
     }
 

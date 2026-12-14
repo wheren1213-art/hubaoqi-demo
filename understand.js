@@ -404,6 +404,21 @@
     }
     return t;
   }
+  // ── 169：主语词表 = 部队词 + 武将词 ─────────────────────────────────
+  // resolveEllipsis 里"这句点名了没有"的判据原来只查 unitWords()（部队名/兵种/序号），
+  //   武将名却在 166 的 leaderWords() 里 → 带「张飞」的省略句被当成"没点名"，
+  //   于是补主语把 focus（赵云部）拼到句首，再被主语分支取走 → 张飞的令落到赵云部。
+  // 这张表只给"判有没有点名"用。两表的 id 域不冲突：武将 id 就是它的本部支 id，
+  //   合并时同一 id 的词相加；老图 REG.leaders 为空 → 与 unitWords() 逐字相同。
+  function subjectWords(){
+    const t=unitWords();
+    const l=leaderWords();
+    for(const id in l){
+      if(!t[id])t[id]=[];
+      for(const w of l[id])if(t[id].indexOf(w)<0)t[id].push(w);
+    }
+    return t;
+  }
   function foeWords(){const t={};for(const e of REG.enemies)t[e.id]=[e.name,...(FOE_ALIASES[e.id]||[])];return t;}
   // ── 168：未识别的将军名不许静默开走全军 ─────────────────────────────
   // 166 之后玩家惯用将军名下令。点了一个"像人名、却不在 leaders 表"的名字时，
@@ -1376,6 +1391,14 @@
     //   宁可少救「已/以→乙」那 3 条，也不替玩家改口。
     for (const n of ['一', '二', '三', '四', '五', '六', '七', '八', '甲', '乙', '丙', '丁', '戊', '己']) v.push(n + '队');
     for (const w of SOUND_EXTRA) v.push(w);
+    // 169c：当前图的武将姓名与字也是可替换目标（「赵运」→「赵云」同音即纠）。
+    //   只取注入的 leaders；老图 leaders 为空，词表逐字不变。
+    //   soundfix 的 KNOWN（如「双飞→张飞」）也靠这里判断"目标名在不在本图"。
+    for (const L of (REG.leaders || [])) {
+      if (!L) continue;
+      if (L.name) v.push(L.name);
+      if (L.courtesy) v.push(L.courtesy);
+    }
     return v;
   }
   //   保护词表：通用方位词与动词短语——只标注重叠保护，不当替换目标。
@@ -1403,7 +1426,9 @@
   }
   function soundIdx() {
     if (typeof SOUNDFIX === 'undefined') return null;
-    const key = (REG.landmarks || []).map(l => l && l.name).join('|');
+    // 169c：武将表也进缓存键，换图/换将后重建索引。
+    const key = (REG.landmarks || []).map(l => l && l.name).join('|') + '#' +
+      (REG.leaders || []).map(L => L && [L.name, L.courtesy].join('/')).join('|');
     if (!SOUND_IDX || SOUND_KEY !== key) { SOUND_IDX = SOUNDFIX.buildIndex(soundVocab(), soundGuard()); SOUND_KEY = key; }
     return SOUND_IDX;
   }
@@ -2357,7 +2382,7 @@
     //        在 b 层拦成"哪几支"会把"这个触发器不支持"这条该说的话盖掉。
     //     ④ 问句不走。
     if(!focus&&ELL_PRONOUN.test(t0)&&hasActionWord(t0)&&!ORD_RE.test(t0)
-       &&!cmdFindSpans(t0,unitWords()).length
+       &&!cmdFindSpans(t0,subjectWords()).length
        &&!landmarkCandidates(t0).ids.length
        &&!/(遇到|看到|看见|一旦|如果|等到|当|趁|若是|万一)/.test(t0)
        &&!/[哪吗呢几什么怎么为何多少]/.test(t0)){
@@ -2389,7 +2414,7 @@
       const place=ellPlace(focus.dest);
       if(!place)return null;
       let txt=t0.replace(ELL_THERE,place);
-      const named=cmdFindSpans(txt,unitWords()).filter(sp=>sp.id!=='ALL');
+      const named=cmdFindSpans(txt,subjectWords()).filter(sp=>sp.id!=='ALL');
       if(!named.length){
         if(ELL_PRONOUN.test(txt))txt=txt.replace(ELL_PRONOUN,ellUnits(focus.units));
         else txt=ellUnits(focus.units)+txt;      // 「去那儿」＝上一条那几支去那儿
@@ -2411,7 +2436,11 @@
         const pick=idx===-1?ids[ids.length-1]:(idx===-2?ids[0]:ids[idx-1]);
         const u=pick?REG.units.find(x=>x.id===pick):null;
         // 句子里另外点了名就不抢：两种指代并存时，明说的那个赢（57：不猜）。
-        const named=cmdFindSpans(t0,unitWords()).filter(sp=>sp.id!=='ALL');
+        // 169b②b：这里 !named.length 是"没点名才抢序数"的反向闸；武将名在
+        //   leaderWords() 而不在 unitWords()，只点武将时 named 空 → 误抢序数、
+        //   把名单部队名拼进句首（「张飞最后那支」拼出赵云部）。判点名改用
+        //   subjectWords()；u 仍按 REG.units 名单取，id 口径不变。
+        const named=cmdFindSpans(t0,subjectWords()).filter(sp=>sp.id!=='ALL');
         if(u&&(!named.length||named.every(sp=>sp.id===u.id)))
           return {text:t0.replace(ORD_RE,u.name),from:null,kind:'ordinal'};
       }
@@ -2431,7 +2460,7 @@
         //   闸的形态与下面 ③b（代词作主语）同源：点了名就是明说，代词只剩语气作用。
         //   **「全军」也算点名**——第一版按 ③b 的写法把 ALL 过滤掉了，
         //   「全军去打他们」于是被改写成"上一条那几支去打"，说全军却只去了一支。
-        const named=cmdFindSpans(t0,unitWords());
+        const named=cmdFindSpans(t0,subjectWords());
         if(named.length)return {text:t0.replace(ELL_PRONOUN,foe),from:focus.id,kind:'pronoun'};
         return {text:`${ellUnits(focus.units)}攻击${foe}`,from:focus.id,kind:'pronoun'};
       }
@@ -2453,7 +2482,7 @@
     }
     if(focus&&focus.units&&focus.units.length&&ELL_PRONOUN.test(t0)&&hasActionWord(t0)){
       if(ellFinal(focus.phase))return {refuse:ellDoneMsg(focus)};
-      const named=cmdFindSpans(t0,unitWords()).filter(sp=>sp.id!=='ALL');
+      const named=cmdFindSpans(t0,subjectWords()).filter(sp=>sp.id!=='ALL');
       const hasPlace=landmarkCandidates(t0).ids.length>0;
       // 116：**带打的动作也算**。「他们射」没有地点，但"他们"照样指上一条那几支——
       //   原来这里要求必须有地点，于是代词被跳过、系统按"射"锁弓兵自动挑了主语。
@@ -2534,7 +2563,14 @@
       if(ellFinal(focus.phase))return {refuse:ellDoneMsg(focus)};
       const place=ellPlace(focus.dest);
       const verb=ELL_VERB.CAPTURE;
-      if(place&&verb)return {text:`${ellUnits(focus.units)}${verb}${place}`,from:focus.id,kind:'down'};
+      if(place&&verb){
+        // 169b⑥：本句点了名（武将或部队）就不补 focus.units——保留原句主语，
+        //   只把复合词换成「占领＋上一条的地点」。否则「张飞占下来」会被拼成
+        //   「赵云部…占领东北营」，主语分支再把赵云取走。没点名维持原行为。
+        const named=cmdFindSpans(t0,subjectWords());
+        if(named.length)return {text:t0.replace(/(占下来|占下|拿下来|拿下|夺下来|夺下|控制下来)/,verb+place),from:focus.id,kind:'down'};
+        return {text:`${ellUnits(focus.units)}${verb}${place}`,from:focus.id,kind:'down'};
+      }
     }
     // ⑧ 缺主语（117，第④步「承前继承」）──────────────────────────────────    //   契约 §3.5 的六类里没有这一类：它既不是续令（续令句没有自己的动作词），
     //   也不是代词（句子里根本没有代词），而是**一句话只说了动词、没说谁**：
@@ -2551,7 +2587,9 @@
     //     ⑥ 上一条任务还在——done（真到位）/lost（部队没了）不补，那是另一件事的主语；
     //        superseded（被「停止」顶掉）**要补**，否则「…停止」→「继续打」永远差主语（卷子 B19）。
     if(focus&&focus.phase!=='done'&&focus.phase!=='lost'){
-      const spans=cmdFindSpans(t0,unitWords());
+      // 169：这里只拿 spans 判"有没有点名"（u 走 focus.units），武将名也算点名——
+      //   否则「张飞去北营」被当成缺主语，txt=u+t0 把赵云部拼到句首又被主语分支取走。
+      const spans=cmdFindSpans(t0,subjectWords());
       const hasPron=ELL_PRONOUN.test(t0);
       const isAsk=/[哪吗呢几什么怎么为何多少]/.test(t0);
       const cry=BATTLE_CRY.test(bare);
@@ -2590,9 +2628,16 @@
     }
     // ⑤ 零形式：「再往东」「往北」——整句只有方位（+可选"再/推进"）
     {
-      const m=/^(再|又)?(往|向|朝)?(东|西|南|北|前|后|左|右)(边|面)?(推进|前进|进|走|去)?$/.exec(bare);
+      // 169b⑤：本句点了武将就剥掉称呼再判方位。主语取该将（称呼原词交主语分支走 leaderId），
+      //   绝不用 focus.units 当主语；多将不确定就追问；没点将才照旧补 focus.units。
+      const lsp=cmdFindSpans(t0,leaderWords());
+      let dirText=bare;
+      if(lsp.length){for(const sp of lsp)dirText=dirText.split(sp.w).join('');}
+      const m=/^(再|又)?(往|向|朝)?(东|西|南|北|前|后|左|右)(边|面)?(推进|前进|进|走|去)?$/.exec(dirText);
       // 两道闸（契约 §3.5）：有活任务（前面已判）、整句没有别的实体（正则已保证）
       if(m){
+        if(lsp.length===1)return {text:`${lsp[0].w}往${m[3]}推进`,from:focus.id,kind:'zero'};
+        if(lsp.length>1)return {refuse:`${lsp.map(s=>s.w).join('和')}都往${m[3]}推进吗？还是只派一位将军？请先点一位。`};
         const txt=ellRender(focus,'MOVE',focus.units,m[3]);
         if(txt)return {text:txt,from:focus.id,kind:'zero'};
       }
@@ -2993,9 +3038,24 @@
       const leaderSpans=cmdFindSpans(text,leaderMap)
         .filter(s=>!foeSpans.some(f=>s.start<f.end&&f.start<s.end)&&text[s.start-1]!=='敌');
       if(leaderSpans.length){
-        // 一个武将称呼＝整组；取第一个（多将并令由 c 层处理），unitIds 清空，只交 leaderId。
-        cmd.leaderId=leaderSpans[0].id;
-        cmd.unitIds=[];
+        // 169：一句点了**两位不同的将** → 不取第一个，交追问（一支不动）；
+        //   取第一个的做法正是"张飞落到赵云部"的起点。多将并令本身不在本单，交回问清。
+        //   宾语里的将不算第二主语：「张飞跟着赵云」「全军跟着张飞」里"跟着"后那位是
+        //   被跟随者。判据复用现有 FOLLOW 词表：span 前紧邻跟随动词的就是宾语。
+        //   拿不准的句式（判不出主宾）一律维持旧行为取 leaderSpans[0]，不扩大追问面。
+        const FOLLOW_LEAD=/(?:领军|领兵|跟随|跟上|跟着|护卫|保护|协同|掩护|跟我来|跟我走|随我来|跟紧|跟住|跟上来)[着了]?$/;
+        const subjSpans=leaderSpans.filter(s=>!FOLLOW_LEAD.test(text.slice(0,s.start)));
+        const ids=[...new Set(subjSpans.map(s=>s.id))];
+        if(ids.length>=2){
+          const seen=new Set(); const names=[];
+          for(const s of subjSpans)if(!seen.has(s.id)){seen.add(s.id);names.push(s.w);}
+          cmd.multiLeaders=names;   // 称呼原词，导出层拼「X和Y都去吗？」
+          cmd.unitIds=[];
+        } else {
+          // 一个武将称呼＝整组；取第一个，unitIds 清空，只交 leaderId。
+          cmd.leaderId=leaderSpans[0].id;
+          cmd.unitIds=[];
+        }
       } else if((cmd.foreignLeaderSubject=foreignLeaderInSubject(text))){
         // 168：主语像人名、却不在 leaders 里（曹操/吕忠/赵运）——记住它，导出层转追问，
         //   不许落到下面的"群体词→ALL"或空主语让 c 层当"画面内全部"静默开走。
@@ -3641,6 +3701,15 @@
         r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];r.cmd.leaderId=null;
         r.clarification_required=true;r.missing='leader';
         r.assistantQuestion=`没有这位将军——您说的是${hint}？`;
+        return r;
+      }
+      // 169：一句点了两位将 → 追问"都去还是只派一位"，unitIds 清空、一支不动。
+      //   和多将 marker 一样放在导出层（理由同 155/166/168）；真正的多将并令不在本单。
+      if(r.cmd.multiLeaders){
+        const names=r.cmd.multiLeaders;
+        r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];r.cmd.leaderId=null;
+        r.clarification_required=true;r.missing='leader';
+        r.assistantQuestion=`${names[0]}和${names[1]}都去吗？还是只派其中一位？`;
         return r;
       }
       // 166：主语不合法时产出追问，不落命令。放在导出层而不是 parseCommand 里，
