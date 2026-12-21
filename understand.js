@@ -1903,14 +1903,32 @@
   // 主语必须是**我方**：敌军做主语的是敌情说明（「全军去北桥，敌弓兵队在后面掩护」里的"掩护"
   //   在我们词表里是 FOLLOW，不剔就会当真下一条"跟着敌军"的令）。
   const SEG_COND_LEAD=/^(等|待|如果|要是|假如|若|一旦|万一)/;
+  // 172：**我方**主语 span——剔掉紧邻"敌"字的，也剔掉落在敌方实体名里的。
+  //   为什么第二条必须有：「赵福部·枪兵」是**敌人**（敌方本部支也带武将名，`REG.leaders` 里
+  //   同时有敌我将），主语表按 subjectWords 会把"赵福"和"枪兵"各认一次 → 「生擒赵福部·枪兵」
+  //   被切成「生擒赵福部·｜枪兵」，第 2 段变成"哪位将军的枪兵"，整条不办（tactic_test 实测）。
+  //   判据与 parseCommand 剔 leaderSpans 同口径（重叠敌方实体的不算主语），不另造词表。
+  function dropFoeSpans(text,spans){
+    const t=String(text||'');
+    const foeSpans=cmdFindSpans(t,foeWords());
+    return spans.filter(sp=>t[sp.start-1]!=='敌'
+      &&!foeSpans.some(f=>sp.start<f.end&&f.start<sp.end));
+  }
   function splitBySubject(raw){
     const clauses=String(raw||'').split(/[，,。；;]/).map(s=>cmdNorm(s)).filter(Boolean);
     if(clauses.length<2||clauses.length>4)return null;
-    const uW=unitWords();
-    for(const s of clauses){
+    // 172：主语表换成 subjectWords()（部队＋武将）。166 之后合法主语是武将，
+    //   只认 unitWords() 时「赵云去东北营，张飞去西营」一个主语都找不到，整句不拆。
+    const uW=subjectWords();
+    for(let k=0;k<clauses.length;k++){
+      const s=clauses[k];
       if(SEG_COND_LEAD.test(s))return null;
-      if(!primaryActionIn(s))return null;
+      // 172：**只有末段**可以是"整段恰好一个主语"（「…，张飞」）——它标 complete:false，前面照常执行。
+      if(!primaryActionIn(s)&&!(k===clauses.length-1&&bareSubjectOf(s)))return null;
       if(!cmdFindSpans(s,uW).length)return null;
+      // 172：敌军不算主语（与无标点路径同口径）。末段放宽后不补这条，
+      //   「全军去北桥，敌弓兵队」会被当成"末段裸主语"切开。
+      if(!dropFoeSpans(s,cmdFindSpans(s,uW)).length)return null;
     }
     return clauses;
   }
@@ -1954,8 +1972,9 @@
     const s=cmdNorm(raw);
     if(!s)return null;
     if(/[，,。；;、！？!?：:]/.test(String(raw||'')))return null;   // 有标点：归 90 的路径
-    const uW=unitWords();
-    const spans=findAllSpans(s,uW).filter(sp=>s[sp.start-1]!=='敌');
+    // 172：主语表换成 subjectWords()，理由见 splitBySubject。
+    const uW=subjectWords();
+    const spans=dropFoeSpans(s,findAllSpans(s,uW)).filter(sp=>s[sp.start-1]!=='敌');
     if(spans.length<2||spans.length>4)return null;
     if(spans[0].start>2)return null;                  // 第一个主语得在句首附近
     const cuts=[];
@@ -1965,7 +1984,10 @@
       if(JOIN_CH.test(before.slice(-1)))return null;  // ②
       if(endsWithAction(before)&&!END_OK.test(before))return null;   // ①
       if(!primaryActionIn(before))return null;        // ③ 前
-      if(!primaryActionIn(s.slice(sp.start)))return null;  // ③ 后
+      // ③ 后。172：**末段**整段恰好一个主语时放行（「赵云去东北营张飞」），由 parseSegments 标 complete:false。
+      const rest=s.slice(sp.start);
+      const bareTail=i===spans.length-1&&!!bareSubjectOf(rest);
+      if(!primaryActionIn(rest)&&!bareTail)return null;
       const qm=ARM_ALL_PREFIX.exec(before);
       const cut=qm?sp.start-qm[0].length:sp.start;
       if(!cuts.length||cut!==cuts[cuts.length-1])cuts.push(cut);
@@ -1982,6 +2004,70 @@
     const tail=s.slice(prev);
     if(tail&&!SEG_FILLER.test(tail))out.push(tail);
     return out.length>1?out:null;
+  }
+
+  // ── 172：整段恰好是一个我方主语（「张飞」「赵云队」「三队」）──────────────
+  // 只给"末段放宽"和 parseSegments 用。敌军前缀不算。返回那个 span，否则 null。
+  function bareSubjectOf(text){
+    const t=String(text||'');
+    if(!t)return null;
+    const spans=dropFoeSpans(t,findAllSpans(t,subjectWords()));
+    if(spans.length!==1)return null;
+    const sp=spans[0];
+    return sp.start===0&&sp.end===t.length?sp:null;
+  }
+
+  // ── 172：多段命令（主语各不相同）的结构化拆段 ───────────────────────────
+  // 签名（172-0 定稿，b/c 双方不许私改）：
+  //   多段 → { multi:true, why:'units'|'leaders'|'bare-tail', segments:[Seg,…] }
+  //   单段 → { multi:false, segments:null }   // 调用方回落 U.parse(raw)
+  //   Seg  = { i, text, complete, why:null|'subject-only'|'missing-place'|'unknown-subject'|'offtopic',
+  //            missing:null|'unit'|'location'|'foe'|'action'|…, cmd:{…与 parse 出口同形…} }
+  // 只管"主语各不相同"的分兵句（splitBySubject / splitBySubjectNoPunct）；
+  //   连接词排队（"先…再…"）与「在＝再」仍走 splitSegments 原路，这里不接。
+  // 逐段过完整的 parse 出口（168/169/166/地点/方向/guardOut 都按段判）——
+  //   所以「赵运去东北营张飞去西营」里的陌生名只影响自己那一段。
+  // complete 的判据写死在 b，c 不猜：
+  //   false ＝ ① 整段只有一个主语（subject-only）② 段内要追问 ③ 段内判域外
+  //   true  ＝ 有 action 且以上都不成立
+  // complete:false 的段仍给 cmd（已解出的 leaderId/unitIds/locId），c 追问时可直接回填。
+  function parseSegments(raw,opt){
+    const none={multi:false,segments:null};
+    const texts=splitBySubject(raw)||splitBySubjectNoPunct(raw);
+    if(!texts||texts.length<2)return none;
+    const P=globalThis.UNDERSTAND&&globalThis.UNDERSTAND.parse;
+    if(typeof P!=='function')return none;
+    const lW=leaderWords();
+    const isLeaderId=id=>Object.prototype.hasOwnProperty.call(lW,id);
+    const segments=[];
+    let anyLeader=false,bareTail=false;
+    texts.forEach((text,k)=>{
+      const bare=bareSubjectOf(text);
+      const r=P(text,opt)||{cmd:{}};
+      const cmd=r.cmd||{};
+      let complete,why=null,missing=null;
+      if(bare){
+        // 裸主语段：parse 认不出动作，多半还判了域外——主语按 span 回填，标"只有主语"。
+        if(isLeaderId(bare.id)){cmd.leaderId=bare.id;cmd.unitIds=[];}
+        else{cmd.unitIds=[bare.id];cmd.leaderId=cmd.leaderId||null;}
+        cmd.action=null;
+        complete=false;why='subject-only';missing='action';
+        if(k===texts.length-1)bareTail=true;
+      }else if(r.offTopic){
+        complete=false;why='offtopic';missing=r.missing||null;
+      }else if(r.clarification_required||!cmd.action){
+        complete=false;missing=r.missing||(cmd.action?null:'action');
+        why=(missing==='leader'||cmd.foreignLeaderSubject)?'unknown-subject'
+          :(missing==='location'?'missing-place':null);
+      }else{
+        complete=true;
+      }
+      if(cmd.leaderId)anyLeader=true;
+      segments.push({i:k+1,text,complete,why,missing,cmd,
+        // 段内追问原文：c 层追问时用（不另造文案）。不是签名字段，只是 cmd 之外的透传。
+        question:complete?null:(r.assistantQuestion||null)});
+    });
+    return {multi:true,why:bareTail?'bare-tail':(anyLeader?'leaders':'units'),segments};
   }
 
   // ── 条件从句（78）：把"什么时候做"从一句话里拆出来 ──────────────────────
@@ -3883,6 +3969,9 @@
     // 域外判定：c 层要在 isQuestion 之前先问一句"这到底是不是在讲战场"
     isOffTopic:isOffTopic,domainEvidence:domainEvidence,looksLikeCommand:looksLikeCommand,
     splitSegments:splitSegments,extractAnswer:extractAnswer,numberAnswer:numberAnswer,
+    // 172：多段命令的结构化拆段（主语各不相同的分兵句）。c 层消费在 173。
+    //   单段返回 {multi:false,segments:null}，调用方回落 parse；切分口径与 splitSegments 同源。
+    parseSegments:parseSegments,
     // 78：条件从句 → step.when。c 层用它把"先…等到…才…"拆成带触发的阶段；
     //   返回 null ＝ 这句没有条件结构（走原来的路），ok:false ＝ 认得出条件却换不成触发。
     parseCondition:extractCond,condOfCond:condOfCond,isSuppressClause:isSuppressClause,

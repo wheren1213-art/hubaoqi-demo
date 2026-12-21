@@ -52,11 +52,14 @@ console.log('\n【a 原样重放 B 序列 · 真实汝南图 cmd 提交 + step 5
 {
   const g = boot({ world: M.world() });
   const U = g.sandbox.UNDERSTAND;
-  // 首句：双将 → 追问、一支不动。回执只留首句的追问（新 boot 无历史回执）。
+  // 172 起：这句被 b 的 parseSegments 拆成「赵云去东影」+「张飞」——前段照常执行、末段裸主语
+  //   单独追问「张飞要做什么？」，不再整句落 169 双将追问。U.parse 的形状断言见下一行（未变）。
   const r0 = emit(g, '赵赵云云去去东东影张飞飞');
-  ok('首句双将追问', /赵云和张飞都去吗/.test(r0.echo) && /只派其中一位/.test(r0.echo), r0.echo.replace(/\n/g, '|'));
-  ok('首句一支不动', r0.ordered.length === 0 && r0.moved.length === 0,
-    '受令=' + r0.ordered.length + ' 位移=' + r0.moved.length);
+  ok('首句逐段：赵云段执行、张飞段追问', /赵云部向东推进/.test(r0.echo) && /张飞要做什么/.test(r0.echo),
+    r0.echo.replace(/\n/g, '|'));
+  ok('首句只动赵云部3支、张飞部不动',
+    r0.ordered.length === 3 && r0.ordered.every(id => id.startsWith('ZHAOYUN_')) && r0.moved.length === 3,
+    '受令=' + r0.ordered.join(',') + ' 位移=' + r0.moved.length);
   // b 层的 leaderId / unitIds 形状（不受 CTX 影响，直接验）
   const p0 = U.parse('赵赵云云去去东东影张飞飞');
   eq('首句 leaderId 空 + unitIds 空 + 追问', [p0.cmd.leaderId || null, p0.cmd.unitIds, !!p0.clarification_required], [null, [], true]);

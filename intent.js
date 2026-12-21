@@ -548,7 +548,15 @@
     if(o.notes&&o.notes.length)t+=`（注：${o.notes.join('；')}）`;
     return t;
   }
+  // 172：多段命令逐段下发时，先把每段的回执对象截下来，最后合成一条带主语的逐段回执；
+  //   字符串文案（报错/追问）不截，照常上屏。
+  let muteOrderEmit=false;
+  let capturedOrders=[];
   function emit(src,body,status,fb){
+    if(muteOrderEmit&&body&&typeof body==='object'){
+      capturedOrders.push({body:body,status:status,fb:fb});
+      return;
+    }
     const a=adj();
     // 79：副将交回的不再是一个字符串，而是一条 Utterance——`screen` 上屏、`text` 交语音。
     //   两者分岔是这一轮的核心（ADJUTANT.md §3.2）：语音要短、屏幕要全，
@@ -560,6 +568,30 @@
       return;
     }
     api.ui.echo(`» ${src}\n${typeof body==='string'?body:orderText(body)}`);
+  }
+  // 172：把一段的回执对象读成带主语的一截话（「赵云部前往东北营」）。
+  //   与 adjutant.js 的 grp() 同口径的简化版：只用于多段合成回执/解读，不参与屏幕渲染。
+  function orderWhoText(w){
+    if(!w)return '';
+    if(typeof w==='string')return w;
+    const us=(Array.isArray(w)?w:[]).filter(Boolean);
+    if(!us.length)return '';
+    if(us.length===1&&w.__ordLabel)return w.__ordLabel;
+    if(us.some(u=>u.group)){
+      const names=us.map(u=>generalName(u));
+      if(names[0]&&names.every(x=>x===names[0])){
+        if(us.length===1&&us[0].role!=='leader')return `${names[0]}部的${us[0].type||'部队'}`;
+        return `${names[0]}部`;
+      }
+    }
+    if(us.length===1)return us[0].name||'部队';
+    if(us.length>=4)return `${cnOrdinal(us.length)}支`+(w.__excludedCommander?'（不含主将队）':'');
+    return us.map(u=>u.name||'').join('、');
+  }
+  function orderPhrase(o){
+    if(!o)return '';
+    if(o.head&&o.parts)return `${o.head}：${o.parts.join('，')}`;
+    return orderWhoText(o.who)+(o.act||'')+(o.tgt||'');
   }
   // ── 域外内容的回执（2026-10-30 58 加的，**话术是暂用的，等上司定稿**）──────
   // 只说三件事：这不是命令 / 我听得懂什么 / 没有任何部队被调动。
@@ -854,6 +886,8 @@
     const src=(raw||'').trim();
     if(!src)return;
     const sim=api.sim,ui=api.ui;
+    // 172：每条新提交从空意图/空段摘要开始（多段下发由 issueCommand 逐段 push）。
+    lastIntents=[];lastSegments=null;
     // 134：这一句是语音来的还是打字/点选来的。追问之后的回答（哪怕是用手指点的编号）
     //   继承被追问那条命令的来源——否则"语音问了一半、手指点个编号"就绕过主将过滤了。
     curIsVoice = !!(opts && opts.source==='voice')
@@ -1013,6 +1047,21 @@
       }
       if(rawNamed&&U.looksLikeCommand(t)){cmdClearPending();dispatchOrClarify(src,false);return;}
       const missing=cmdPending.cmd.__missing;
+      // 172：多段里 complete:false 的裸主语段（缺的是动作）——把挂起段的主语和回答拼回去
+      //   当一条新命令走完整链路（「张飞」+「去西营」→「张飞去西营」）。
+      if(missing==='action'){
+        const subj=cmdPending.subjectText||'';
+        const orig=cmdPending.src;
+        const rest=cmdPending.restSegs||[];
+        cmdClearPending();
+        const merged=(subj||'')+src;
+        const before=CMD_LOG.length;
+        dispatchOrClarify(merged,true);
+        const row=CMD_LOG[CMD_LOG.length-1];
+        if(row&&CMD_LOG.length>before){row.text=src;row.followUp=true;row.mergedFrom=orig;}
+        if(rest.length)askNextIncomplete(rest,orig);
+        ui.flush();return;
+      }
       // 62：矛盾类追问**没有缺的槽**（missing=null，见 b 层 selfConflict）。
       //   玩家怎么答都是在把这句话说成一条成立的新命令（"那就撤到北桥"/"不撤了"），
       //   所以直接当新命令重解析；绝不能落到 fillAndRun 的 else 分支——
@@ -1066,6 +1115,51 @@
   // 是 c 层的可执行性知识：中间段必须是能判"到位"的动作，其余只能当最后一段；
   // 任何一段无法理解 → 整条不执行并说明是第几段、为什么（不静默跳段）。
   const CHAINABLE=['MOVE','DEFEND','CAPTURE','RALLY'];
+  // 172：主语短语（回执/解读带主语用）。只认已经归一过的武将/部队，不另造词表。
+  function cmdSubjectLabel(c){
+    if(!c)return '';
+    if(c.leaderId){
+      const u=api.sim.units.find(x=>x.id===c.leaderId);
+      if(u){const g=generalName(u)||u.person||String(u.name||'').replace(/部.*$/,'');if(g)return g+'部';}
+    }
+    if(c.unitIds&&c.unitIds.length){
+      if(c.unitIds.indexOf('ALL')>=0)return '全军';
+      const us=cmdResolveUnits(c);
+      if(us.length){
+        const names=us.map(u=>generalName(u)).filter(Boolean);
+        if(names.length&&names.every(x=>x===names[0]))return names[0]+'部';
+        if(us.length===1)return us[0].name||'';
+      }
+    }
+    return '';
+  }
+  // 172：不完整段的追问。b 给了 seg.question 就原样用；没有（裸主语段）按 c 口径问
+  //   「张飞要做什么？」——主语从 leaderId/unitIds 取，不从原话里猜。
+  function segSubjectName(seg){
+    const c=(seg&&seg.cmd)||{};
+    if(c.leaderId){
+      const u=api.sim.units.find(x=>x.id===c.leaderId);
+      if(u){const g=generalName(u)||u.person||String(u.name||'').replace(/部.*$/,'');if(g)return g;}
+    }
+    if(c.unitIds&&c.unitIds.length){
+      const us=cmdResolveUnits(c);
+      if(us.length===1)return us[0].name||'';
+      if(us.length>1)return us.map(u=>u.name||'').filter(Boolean).join('、');
+    }
+    return '';
+  }
+  function fallbackSegQuestion(seg){
+    const nm=segSubjectName(seg);
+    return nm?`${nm}要做什么？`:'要做什么？';
+  }
+  function segSubjectWord(seg){
+    const c=(seg&&seg.cmd)||{};
+    if(c.leaderId){
+      const u=api.sim.units.find(x=>x.id===c.leaderId);
+      if(u){const g=generalName(u)||u.person||String(u.name||'').replace(/部.*$/,'');if(g)return g;}
+    }
+    return String((seg&&seg.text)||'').trim();
+  }
   function parseChain(raw){
     // 78：有条件的句子先按"条件结构"拆（语言归 b 层，c 层不认中文）。
     //   认得出条件却换不成触发的（ok:false），整条不执行，并指名是哪一句说不成——
@@ -1073,9 +1167,14 @@
     const pc=U.parseCondition?U.parseCondition(raw):null;
     if(pc&&!pc.ok)return {ok:false,seg:pc.seg||1,reason:pc.reason};
     let items;
+    // 172：先问 b 的多段拆句。multi 的段直接用 seg.cmd，不再逐段 U.parse；
+    //   multi:false 的维持现有 splitSegments（连接词排队／在＝再／条件句）路径。
+    const ps=(!pc||!pc.ok)&&typeof U.parseSegments==='function'?U.parseSegments(raw):{multi:false,segments:null};
     if(pc&&pc.ok){
       items=pc.pre.map(t=>({text:t}));
       items.push({text:pc.mainText,when:pc.cond,condText:pc.condText});
+    }else if(ps&&ps.multi){
+      items=ps.segments.map(s=>({text:s.text,seg:s}));
     }else{
       const segs=U.splitSegments(raw);
       if(!segs)return null;
@@ -1083,29 +1182,54 @@
       //   切开后主语段 offTopic，整条被判"和战场无关"——玩家明明报了将名。
       //   若 offTopic 的那段本身是 b 认得的主语/实体，且全句只有一个动作，就按整句走，
       //   不再拆；真组合句（两段各有动作）和真闲话段（"今天天气怎么样"）照旧拆、照旧拒。
+      // 172：parseSegments 已经判成多段的句子不走这条整句兜底（!r.multi）。
       const probe=segs.map(t=>({text:t,p:U.parse(t,{chain:true})}));
       const offNamed=probe.some(x=>x.p.offTopic&&bKnowsBattle(x.text));
       const withAction=probe.filter(x=>x.p.cmd&&x.p.cmd.action).length;
       // 整句 b 认得（将名/实体）就按整句走，不再逐段判。真组合句两段各有动作，
       //   真闲话段（"今天天气怎么样"）b 认不出，两条都不走这里。
-      if(offNamed&&withAction<=1&&bKnowsBattle(raw))items=[{text:raw,whole:true}];
+      if(!(ps&&ps.multi)&&offNamed&&withAction<=1&&bKnowsBattle(raw))items=[{text:raw,whole:true}];
       else items=segs.map(t=>({text:t}));
     }
     const cmds=[];let inherit=null;
     // 161（③）：记下"每一段是不是自己点了名"——它决定这张计划是**并行的几道令**
     //   还是"先做 A 再做 B"。见文件末尾 return 处的 `parallel`。
+    // 172：武将主语（leaderId）也算自己点了名——b 的 166 口径把主语放在 leaderId 里。
     const ownSubject=[];
+    const segments=[];     // 逐段记录（entry.segments / 记录器用）
+    const incomplete=[];   // complete:false 的段：不下发，逐段追问
     for(let i=0;i<items.length;i++){
+      const it=items[i];
+      if(it.seg){
+        // ── 172：b 的多段结果，cmd 直接用，不重解析 ──────────────────────
+        const s=it.seg, c=s.cmd||{};
+        if(!s.complete||!c.action){
+          const miss=s.missing||(!c.action?'action':null);
+          const entry={i:s.i,text:s.text,complete:false,why:s.why||null,missing:miss,cmd:c,question:s.question||null};
+          incomplete.push(entry);segments.push(entry);
+          continue;
+        }
+        if(it.when)c.when=it.when;
+        ownSubject.push(!!((c.unitIds&&c.unitIds.length)||c.leaderId));
+        cmds.push(c);
+        segments.push({i:s.i,text:s.text,complete:true,why:null,missing:null,cmd:c,question:null});
+        continue;
+      }
       // 115：带 chain 标志——组合句的成句性由下面的 inherit 补，b 层不单独判
       // 整句兜底这一路用非 chain 模式：chain 模式只认独立成句的组合段，
       //   把「张飞再往东」这类带回退主语的整句也标成 offTopic。
-      const parsed=items[i].whole?U.parse(items[i].text):U.parse(items[i].text,{chain:true});
+      const parsed=it.whole?U.parse(it.text):U.parse(it.text,{chain:true});
       // 组合句里夹了一段无关内容（"先报告再今天天气怎么样"）：整条不执行，但要指名是第几段，
       //   不能报"第 2 段无效"却让玩家以为是战术没听懂。
       // 171：b 认得这段（完整将名/主语/动作）就不按 offTopic 拒——整句走单一命令时
       //   chain 模式会把带将名的整句也标 offTopic；真正的闲话段 b 仍认不出，照旧拒。
-      if(parsed.offTopic&&!bKnowsBattle(items[i].text))
-        return {ok:false,seg:i+1,reason:'这段和战场无关（没有部队、地点或动作）'};
+      // 172：不再整条不办——只让这一段 complete:false（不下发），其余段照常走。
+      if(parsed.offTopic&&!bKnowsBattle(it.text)){
+        const bad=parsed.cmd||{action:null,unitIds:[],unsupported:[]};
+        const entry={i:i+1,text:it.text,complete:false,why:'offtopic',missing:parsed.missing||null,cmd:bad,question:parsed.assistantQuestion||null};
+        incomplete.push(entry);segments.push(entry);
+        continue;
+      }
       // 83：带槽位的歧义**不再把整条扔掉**。以前这里直接 return，后面那句
       //   「等我喊冲再冲」跟着一起没了——玩家答完"南桥"，命令已经蒸发，只能从头重说。
       //   现在歧义在**第一段**且后面还有能解析的段时，改成挂着等答，答完前后段一起下发
@@ -1129,8 +1253,8 @@
         return {ok:false,seg:i+1,reason:parsed.assistantQuestion};
       }
       const c=parsed.cmd;
-      if(items[i].when)c.when=items[i].when;
-      ownSubject.push(!!(c.unitIds&&c.unitIds.length));   // 必须在继承之前读
+      if(it.when)c.when=it.when;
+      ownSubject.push(!!((c.unitIds&&c.unitIds.length)||c.leaderId));   // 必须在继承之前读
       if(!c.unitIds.length&&inherit&&inherit.unitIds.length)c.unitIds=inherit.unitIds.slice();
       // 90：**打了谁就不继承地点**。「主将队去北桥，骑兵队去打敌弓兵队」的第二段
       //   若把前一段的 BR_N 继承过来，plan 里就成了"移动到敌人身上"那种自相矛盾的宾语组合：
@@ -1139,6 +1263,7 @@
       if(!c.locId&&inherit&&inherit.locId&&!(c.action==='ATTACK'&&c.foeId))c.locId=inherit.locId;
       if(!c.foeId&&inherit&&inherit.foeId)c.foeId=inherit.foeId;
       cmds.push(c);inherit=c;
+      segments.push({i:i+1,text:it.text,complete:true,why:null,missing:null,cmd:c,question:null});
     }
     // 带条件的段：受令部队必须**现在**定下来（谁在等），不能等到条件成立那一刻再按画面挑人——
     //   到那时玩家看的是另一个角落，等的人和动手的人会变成两拨。
@@ -1159,16 +1284,8 @@
       }
     // 压制：句子里明说了"遇到普通敌人不攻击"。它和"埋伏"是同一件事的两种说法，
     //   一起落到第一个阶段——伏着不动，等条件。不落到条件那个阶段：那一段本身就是要动手的。
-    if(pc&&pc.ok&&pc.suppress&&!cmds[0].suppress)
+    if(pc&&pc.ok&&pc.suppress&&cmds.length&&!cmds[0].suppress)
       cmds[0].suppress={engage:'none',why:'按你说的，不主动接敌'};
-    // 中间段能不能当中间段：下一段若带非 arrived 的触发，"到位"就不再是放行条件，
-    //   任何动作都能当中间段（"打完就回去守着"——打完了自然结束，不必有"到位"这一说）。
-    for(let i=0;i<cmds.length-1;i++){
-      const nxt=cmds[i+1].when;
-      if(nxt&&nxt.kind!=='arrived')continue;
-      if(!CHAINABLE.includes(cmds[i].action))
-        return {ok:false,seg:i+1,reason:`「${U.CMD_VERBS[cmds[i].action]||cmds[i].action}」不能用在组合句中间，只有移动/驻守/占领/集结可以排队`};
-    }
     // ── 161（③ 上司："一队去北营二队去西营三队去东北营，最后只有三队行动了"）──
     // 三段各自带主语、各自带去处，这是**三支部队各干各的**，不是"一队先到北营，
     //   再让二队去西营"。原来一律按"先X再Y"排队：只下发第一段，剩下两段等第一段
@@ -1179,8 +1296,19 @@
     //   ② 没有一段带条件（带条件的必须等，那是真先后）；
     //   ③ 至少两段。
     // 满足就标成并行：三张令同一刻下发，谁都不等谁。任意一条不满足，保持排队。
+    // 172：b 的多段（主语各不相同）逐段都有自己的主语，自然并行。
     const parallel = cmds.length>1 && ownSubject.every(Boolean) && cmds.every(c=>!c.when);
-    return {ok:true,cmds,single:cmds.length===1,parallel};
+    // 中间段能不能当中间段：并行计划没有"中间段"，不套排队限制。
+    if(!parallel){
+      for(let i=0;i<cmds.length-1;i++){
+        const nxt=cmds[i+1].when;
+        if(nxt&&nxt.kind!=='arrived')continue;
+        if(!CHAINABLE.includes(cmds[i].action))
+          return {ok:false,seg:i+1,reason:`「${U.CMD_VERBS[cmds[i].action]||cmds[i].action}」不能用在组合句中间，只有移动/驻守/占领/集结可以排队`};
+      }
+    }
+    return {ok:true,cmds,single:cmds.length===1,parallel,
+      multi:!!(ps&&ps.multi),segments,incomplete};
   }
   function chainInterp(cmds,parallel){
     const arr=Array.isArray(cmds)?cmds:((cmds&&cmds.cmds)||[]);
@@ -1188,19 +1316,26 @@
       // 攻击段显示目标，不显示继承来的地点。
       //   没点名目标时（78 的 nearScope / autoTarget：目标由条件或射程决定），
       //   U.foeName(空) 会返回 null —— 直接拼就是「攻击 null」，不能出层。
+      let phrase;
       if(c.action==='ATTACK'){
         const nm=c.foeId?U.foeName(c.foeId):'';
         // 90：中文和中文之间不留空格。"攻击 敌弓兵队"是英文排版习惯，
         //   在排队播报里连读会断一下（"再攻击  敌弓兵队"）。
-        if(nm)return `攻击${nm}`;
-        return c.autoTarget==='commander'?'打敌主将':'攻击近处敌军';
+        if(nm)phrase=`攻击${nm}`;
+        else phrase=c.autoTarget==='commander'?'打敌主将':'攻击近处敌军';
+      }else{
+        const verb=U.CMD_VERBS[c.action]||c.action;
+        // __HERE__ 是"脚下这块地"的哨兵值，不是地名。漏出来玩家会看见一串下划线
+        //   （「驻守 __HERE__」）——排队播报是给玩家看的，内部常量一个都不许出层。
+        if(c.locId===U.HERE)phrase=`${verb}脚下`;
+        else{
+          const nm=c.locId?((U.landmarkById(c.locId)||{}).name||c.locId):'';
+          phrase=verb+nm;
+        }
       }
-      const verb=U.CMD_VERBS[c.action]||c.action;
-      // __HERE__ 是"脚下这块地"的哨兵值，不是地名。漏出来玩家会看见一串下划线
-      //   （「驻守 __HERE__」）——排队播报是给玩家看的，内部常量一个都不许出层。
-      if(c.locId===U.HERE)return `${verb}脚下`;
-      const nm=c.locId?((U.landmarkById(c.locId)||{}).name||c.locId):'';
-      return verb+nm;
+      // 172：并行段逐段回执带主语（「赵云部前往东北营；张飞部前往西营」）。
+      if(parallel){const sub=cmdSubjectLabel(c);if(sub)phrase=sub+phrase;}
+      return phrase;
       // 161（③）：并行计划不是"先…再…"，拿"再"去连会把它说成排队。
       //   各段互不相干，用分号断开，玩家一眼看出这是几件同时发生的事。
     }).join(parallel?'；':'，再');
@@ -1546,9 +1681,97 @@
   //   每次进 dispatchOrClarify +1，回来时对不上就作废——晚到的旧理解不许覆盖新命令。
   let submitSeq=0;
 
+  // ── 172：多段命令的逐段执行/逐段追问/逐段回执 ──────────────────────────
+  // 把一条不完整段的追问挂进 cmdClarify：缺什么写在 cmd.__missing，答话按缺件走
+  //   （缺动作由 submitText 把主语和回答拼回去；缺地点/目标走 fillAndRun）。
+  function askSegQuestion(seg,src,rest){
+    const c=seg.cmd||{action:null,unitIds:[],unsupported:[]};
+    if(!c.unsupported)c.unsupported=[];
+    c.__missing=seg.missing||(!c.action?'action':null);
+    const q=seg.question||fallbackSegQuestion(seg);
+    cmdClarify(c,q,src,null);
+    cmdPending.subjectText=segSubjectWord(seg);
+    cmdPending.multiSeg=seg;
+    cmdPending.restSegs=rest||[];
+    return q;
+  }
+  function askNextIncomplete(rest,origSrc){
+    if(!rest||!rest.length)return;
+    askSegQuestion(rest[0],origSrc,rest.slice(1));
+  }
+  function segSummary(segs,resBySeg){
+    return (segs||[]).map(s=>{
+      const r=resBySeg&&resBySeg[s.i]?resBySeg[s.i]:null;
+      return {i:s.i,text:s.text,complete:!!s.complete,why:s.why||null,missing:s.missing||null,
+        status:r?r.status:(s.complete?null:'SKIPPED'),
+        action:(s.cmd&&s.cmd.action)||null,leaderId:(s.cmd&&s.cmd.leaderId)||null,
+        locId:(s.cmd&&s.cmd.locId)||null,
+        question:s.complete?null:(s.question||fallbackSegQuestion(s)),
+        intent:r?r.intent:null};
+    });
+  }
+  // 172：b 的 parseSegments 判成 multi 时走这里：每段 complete 的单独下发（主语各不同＝并行），
+  //   complete:false 的段不下发、逐段追问；回执合成一句、每段带主语。
+  function execMultiChain(chain,src,followUp){
+    const sim=api.sim;
+    const segs=chain.segments||[];
+    const resBySeg={};
+    const executedCmds=[];
+    const allIntents=[];
+    let executed=0;
+    for(const s of segs){
+      if(!s.complete||!s.cmd||!s.cmd.action)continue;
+      const before=lastIntents.length;
+      capturedOrders=[];muteOrderEmit=true;
+      let o;
+      try{o=execPlan(planOf(s.cmd),src,{followUp:followUp,explicit:true});}
+      catch(e){o={status:'FAILED',interp:'',feedback:(e&&e.message)||'执行出错'};}
+      finally{muteOrderEmit=false;}
+      const orders=capturedOrders.slice();capturedOrders=[];
+      const ints=lastIntents.slice(before);
+      resBySeg[s.i]={status:o.status,intent:ints[0]||null,intents:ints,feedback:o.feedback||'',orders:orders};
+      for(const it of ints)allIntents.push(it);
+      if(okStatus(o.status)){executed++;executedCmds.push(s.cmd);}
+    }
+    const incomplete=segs.filter(s=>!s.complete||!s.cmd||!s.cmd.action);
+    let status;
+    if(executed===0)status='FAILED';
+    else if(incomplete.length===0&&segs.length&&segs.every(s=>resBySeg[s.i]&&resBySeg[s.i].status==='EXECUTED'))status='EXECUTED';
+    else status='PARTIAL';
+    // 逐段短语（成功段带主语）：优先用执行器实际产出的回执字段，缺了再用 cmd 兜底。
+    const phrases=[];
+    for(const s of segs){
+      const r=resBySeg[s.i];
+      if(!r||!okStatus(r.status))continue;
+      const ord=r.orders.find(x=>x&&x.body&&typeof x.body==='object'&&x.status!=='FAILED'&&x.status!=='UNSUPPORTED');
+      let ph=ord?orderPhrase(ord.body):'';
+      if(!ph){const sub=cmdSubjectLabel(s.cmd);ph=sub+chainInterp([s.cmd],false);}
+      if(ph)phrases.push(ph);
+    }
+    if(phrases.length){
+      const body=orderOf({act:phrases.join('；')});
+      const fb=segs.map(s=>resBySeg[s.i]&&resBySeg[s.i].feedback).filter(Boolean).join('');
+      emit(src,body,status==='EXECUTED'?'EXECUTED':'PARTIAL',fb);
+    }
+    let incQ='';
+    if(incomplete.length)incQ=askSegQuestion(incomplete[0],src,incomplete.slice(1));
+    const interp=executedCmds.length?chainInterp(executedCmds,true):'';
+    const fbParts=[];
+    for(const s of segs){const r=resBySeg[s.i];if(r&&r.feedback)fbParts.push(r.feedback);}
+    if(incQ)fbParts.push(incQ);
+    const feedback=fbParts.join('');
+    if(status!=='FAILED'&&executed>0)dropQueue(null);
+    const segsOut=segSummary(segs,resBySeg);
+    lastSegments=segsOut;
+    cmdLogCommit({at:sim.simTime,text:src,status:status,interp:interp,feedback:feedback,queued:0,followUp:followUp});
+    api.ui.flush();
+    return {status:status,interp:interp,feedback:feedback,staged:0,intents:allIntents,segments:segsOut};
+  }
+
   function dispatchOrClarify(src,followUp){
     const seq=++submitSeq;
     const sim=api.sim;
+    lastIntents=[];lastSegments=null;
     const corr=U.cmdCorrected(src);
     // 战术词判定排在最前，且必须按**整句**判（70）：
     //   「遇到敌人就打」会被 parseChain 切成「前往 + 攻击」两段，条件指令的模式跨段，
@@ -1564,7 +1787,11 @@
     }
     const chain=parseChain(src);
     if(chain){
-      if(api.rec)api.rec('b',{text:src,chain:{ok:chain.ok,seg:chain.seg,cmds:chain.cmds}});
+      if(api.rec)api.rec('b',{text:src,chain:{ok:chain.ok,seg:chain.seg,cmds:chain.cmds,
+        multi:!!chain.multi,segments:chain.segments?chain.segments.map(s=>({i:s.i,text:s.text,
+          complete:!!s.complete,why:s.why||null,missing:s.missing||null,
+          action:(s.cmd&&s.cmd.action)||null,leaderId:(s.cmd&&s.cmd.leaderId)||null,
+          locId:(s.cmd&&s.cmd.locId)||null,question:s.question||null})):undefined}});
       if(!chain.ok){
         // 83：能被"答一句"补上的歧义（缺地点/缺部队/缺目标）先挂着，不把整条打掉。
         const cq=chain.clarify;
@@ -1582,8 +1809,11 @@
         cmdLogCommit({at:sim.simTime,text:src,status:'FAILED',interp:'',feedback:`组合第 ${chain.seg} 段无效：${chain.reason}`});
         api.ui.flush();return;
       }
-      if(corr.length)chain.cmds[0].unsupported.push('已自动纠正错字：'+corr.join('、'));
-      const first=chain.cmds[0];
+      if(corr.length&&chain.cmds.length)chain.cmds[0].unsupported.push('已自动纠正错字：'+corr.join('、'));
+      // 172：b 的多段（主语各不相同）走逐段执行/逐段回执/逐段追问。
+      if(chain.multi){
+        return execMultiChain(chain,src,followUp);
+      }
       // 96：整条链交 execPlan —— 与单段命令、与 b 层 ops 走的是**同一个执行入口**。
       //   78 那条"第一段自己带条件就不发令、整条挂起"搬进 execPlan，判据与文案一字未改；
       //   区别只在于：以前这里手写"发第一条 + 挂剩下的"，现在是把整张计划交出去。
@@ -1598,8 +1828,19 @@
         cmdLogCommit({at:sim.simTime,text:src,status:'QUEUED',interp:chainInterp(chain.cmds,!!chain.parallel),feedback:out.feedback,followUp});
         api.ui.flush();return;
       }
+      // 172：非 multi 路径里的不完整段（line 1107 起改判的 offTopic 段）也不整条不办：
+      //   完整段已按原链路执行完，这里逐段追问并改记 PARTIAL/FAILED。
+      let incQ='';
+      const inc=chain.incomplete||[];
+      if(inc.length){
+        incQ=askSegQuestion(inc[0],src,inc.slice(1));
+        if(okStatus(out.status))out.status='PARTIAL';
+      }
       if(okStatus(out.status)&&!(out.staged>0))dropQueue(null);
-      cmdLogCommit({at:sim.simTime,text:src,status:out.status,interp:chainInterp(chain.cmds,!!chain.parallel),feedback:out.feedback,queued:out.staged||0,followUp});
+      out.intents=lastIntents.slice();
+      if(chain.segments)lastSegments=segSummary(chain.segments,null);
+      cmdLogCommit({at:sim.simTime,text:src,status:out.status,interp:chainInterp(chain.cmds,!!chain.parallel),
+        feedback:(out.feedback||'')+(incQ||''),queued:out.staged||0,followUp});
       api.ui.flush();return;
     }
     const parsed=U.parse(src);
@@ -1637,6 +1878,7 @@
       // 96：单条命令也先摊成 plan 再执行（一段＝一次下发，两段＝排队）。
       //   以前这里直接 `issueCommand(cmd)`——b 层说了"这条命令是两件事"，产品仍只做一次下发。
       const out=execPlanOf(parsed.cmd,src);
+      out.intents=lastIntents.slice();
       // 新命令＝覆盖整条队列（含挂着的触发）。这不是顺手清一下：
       //   不清的话，部队身上还挂着"等敌人"，面板会一直写着在等，而它其实已经在执行新命令。
       //   但**新命令自己刚挂上的队不许撤**（out.staged>0 就是它），否则"分两段"永远只剩第一段。
@@ -1869,7 +2111,8 @@
   //   EXECUTED 全部受命 · PARTIAL 部分受命（其余抗命/无路） · FAILED 未能执行 · CLARIFY 需要补信息 · UNSUPPORTED 未实现
   function issueCommand(cmd,src){
     const sim=api.sim,ui=api.ui;
-    lastIntent=null;   // 68：每条命令从"没有意图"开始，任何早退路径都不许把上一条的意图带进来
+    // 172：意图改成逐段收集（lastIntents），不再在每次下发开头清空——多段命令每段各记一条。
+    //   清空动作挪到 submitText/dispatchOrClarify 的开头，见那边的说明。
     const lastToast=()=>ui.lastToast();   // 执行器刚推送的播报，原样入日志
     const notes=()=>cmdNotes(cmd);
     // 契约校验（69）：b 层交出来的东西如果是 c 层执行不了的，**在这里就停**，不进 switch。
@@ -2127,10 +2370,11 @@
     //   主语取"活着且没溃退的"，与执行器实际受令的集合同源（上一段刚算过）；
     //   目的地取地标的**真坐标**，不是名字——判分要看位移方向，名字没法算。
     //   只在这里记一次：执行器（SIM.order*）一概不参与，否则 d 层要为指标改形状。
-    lastIntent={act:cmd.action,
+    const intentNow={act:cmd.action,
       ids:subjectResolved.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id),
       at:lm?{id:lm.id,x:lm.x,y:lm.y}:null,
       foe:cmd.foeId||null,arrow:!!cmd.arrow,dir:cmd.dir||null};
+    lastIntents.push(intentNow);
     // 压制（78）：这条命令要求"伏着别主动打"，就开；没要求，就**一律关**。
     //   关是默认而不是"顺手清一下"：伏击是个状态，不清的话它会粘在部队身上，
     //   下一道冲锋令下来兵还在原地蹲着——而玩家以为自己下的是进攻令。
@@ -2720,7 +2964,8 @@
   // 68：**这一条命令要谁、做什么、去哪**——结构化记下来，供执行正确率指标判分（§4.3）。
   //   只在 issueCommand 里写、cmdLogCommit 里取用一次就清空；解析失败/追问时它必须是 null，
   //   否则会把上一条的意图贴到这一条上（宁可没意图，也不许贴错）。
-  let lastIntent=null;
+  let lastIntents=[];   // 172：逐段收集（单段命令长度 1；多段命令每段一条）
+  let lastSegments=null; // 172：多段命令逐段摘要（entry.segments）
   try{const saved=localStorage.getItem('cmdLog');if(saved){const parsed=JSON.parse(saved);if(Array.isArray(parsed))CMD_LOG=parsed;}}catch(e){}   // file:// 或测试桩里没有 localStorage，静默跳过
   function cmdLogPersist(){try{localStorage.setItem('cmdLog',JSON.stringify(CMD_LOG.slice(-200)));}catch(e){}}
   function cmdLogCounts(){
@@ -2732,8 +2977,12 @@
   }
   function cmdLogCommit(entry){
     entry.n=CMD_LOG.length+1;
-    // 68：意图只贴一次。CLARIFY/FAILED 走的多半是 issueCommand 里早退的路径，那时 lastIntent 仍是 null。
-    if(lastIntent){entry.intent=lastIntent;lastIntent=null;}
+    // 68/172：意图只贴一次。CLARIFY/FAILED 走的多半是 issueCommand 里早退的路径，那时数组是空的。
+    //   entry.intent 仍等于第一段；新增 entry.intents（逐段）与 entry.segments（多段摘要）。
+    const its=lastIntents.slice();lastIntents=[];
+    if(its.length)entry.intent=its[0];
+    entry.intents=its;
+    if(lastSegments){entry.segments=lastSegments;lastSegments=null;}
     CMD_LOG.push(entry);
     // 最终结果（状态/理解/反馈）另存一栏：标注时不许看它，否则等于看着答案判分。
     if(api.rec)api.rec('out',entry);
