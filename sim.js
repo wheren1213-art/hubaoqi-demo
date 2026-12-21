@@ -4573,6 +4573,75 @@
     u.formationWhy=formed?null:(u.isRouted?'溃退':'未列阵');
     u.guard=formed?1:0;      // 派生量，与 109 的 `formation` 同一套规矩：只在这里写
   }
+  // ── 阵型表现-1：u.motion（四层模型的 Motion 维度，纯派生量）────────────────
+  // 只读真值，只写 u.motion。与 syncFormation 同一套规矩：只有这里写，别处只读。
+  // 判据是**优先级链**，先命中先返回；口径来自各字段已有的语义，不是新判据：
+  //   溃退 / 正在冲锋 / 撤退令 / 集结令 / 推进令 / 跟随令 / 还在走 / 否则待命。
+  // ASSEMBLING（集结/重整）——草案没给判据，这里用现成的 state 白名单落地，不编新判据：
+  //   `集结待命`（RALLY 到点无敌，unitThink 4485 / step 5020）
+  //   `归位`（DEFEND 回守位，unitThink 4500/4515）、`回归`（侦察返回，reconEnd 2681）
+  // 这三类都是"往一起收 / 重整"的既有展示标签，语义明确且已经在 step 里写；
+  //   放在 order 链之后、path 兜底之前：有明确命令（撤退/推进/跟随）的仍按命令档，
+  //   只有没被前三档接走的"待命/归位/回归"才落 ASSEMBLING。
+  const MOTION_ASSEMBLE_STATES = ['集结待命','归位','回归'];
+  const MOTIONS = ['IDLE','ASSEMBLING','MARCHING','ADVANCING','MANEUVERING','CHARGING','WITHDRAWING','ROUTING','RALLYING'];
+  function syncMotion(u){
+    if(!u || u.hp<=0){ u.motion='IDLE'; return; }
+    if(u.isRouted){ u.motion='ROUTING'; return; }
+    if(u.charge || u.rush){ u.motion='CHARGING'; return; }
+    if(u.order==='RETREAT'){ u.motion='WITHDRAWING'; return; }
+    if(u.order==='RALLY'){ u.motion='RALLYING'; return; }
+    if(u.order==='ADVANCE'){ u.motion='ADVANCING'; return; }
+    if(u.order==='FOLLOW'){ u.motion='MANEUVERING'; return; }
+    if(MOTION_ASSEMBLE_STATES.includes(u.state)){ u.motion='ASSEMBLING'; return; }
+    if(u.path && u.path.length){ u.motion='MARCHING'; return; }
+    u.motion='IDLE';
+  }
+  // ── 阵型表现-1：formationIntegrity（只读观察量 0~1，按武将组分别算）──────
+  // 只写返回值，不碰任何 u 字段，不进 step、不进 attack/morale/findPath。
+  // 五个分量各归一到 0~1 再加权：hp% / morale% / 列阵比例 / formFirm 比例 / 聚拢度。
+  // 聚拢度＝1−(组内两两锚点平均距离 / INTEGRITY_SPREAD)，夹在 0~1；距离按连续坐标 cx/cy。
+  // 阵亡成员算 hp=0、morale=0（拉低整组，符合"这个组被打残了"）；只剩一人时聚拢度记 1。
+  const INTEGRITY_SPREAD = 6;      // 格：组内两两平均距离到 6 格视为完全散开
+  const INTEGRITY_W = { hp:.25, morale:.2, formed:.2, firm:.15, cohesion:.2 };
+  function computeGroupIntegrity(group){
+    if(!group)return 0;
+    const ids = (group.leaderUnit ? [group.leaderUnit] : []).concat(group.members||[]);
+    const mem = ids.map(unitById).filter(u=>u&&u.hp!=null);
+    if(!mem.length)return 0;
+    const clamp01 = v => v<0?0:(v>1?1:(Number.isFinite(v)?v:0));
+    let hp=0,mo=0,formed=0,firm=0;
+    for(const u of mem){
+      hp    += clamp01(u.maxHp>0 ? u.hp/u.maxHp : 0);
+      mo    += clamp01((u.morale||0)/100);
+      formed+= u.stance==='FORMED'?1:0;
+      firm  += u.formFirm!==false?1:0;
+    }
+    const n=mem.length;
+    hp/=n; mo/=n; formed/=n; firm/=n;
+    // 聚拢度：只算活着的成员（阵亡者坐标留在原地，不该把活人拉散）
+    let cohesion=1;
+    const live=mem.filter(u=>u.hp>0);
+    if(live.length>1){
+      let sum=0,pairs=0;
+      for(let i=0;i<live.length;i++)for(let j=i+1;j<live.length;j++){
+        const a=live[i],b=live[j];
+        const ax=Number.isFinite(a.cx)?a.cx:a.x, ay=Number.isFinite(a.cy)?a.cy:a.y;
+        const bx=Number.isFinite(b.cx)?b.cx:b.x, by=Number.isFinite(b.cy)?b.cy:b.y;
+        sum+=Math.hypot(ax-bx,ay-by);pairs++;
+      }
+      cohesion=clamp01(1-(sum/pairs)/INTEGRITY_SPREAD);
+    }
+    const W=INTEGRITY_W;
+    return clamp01(hp*W.hp+mo*W.morale+formed*W.formed+firm*W.firm+cohesion*W.cohesion);
+  }
+  function formationIntegrityOf(side){
+    return groupsOf(side).map(g=>({
+      group:g.id, side:g.side,
+      integrity:computeGroupIntegrity(g),
+      members:(g.leaderUnit?[g.leaderUnit]:[]).concat(g.members||[])
+    }));
+  }
   // 158 D1：交战锁。判据用 `lastFightAt`（与伤害结算同源），**不许拿 `targetId` 代判**——
   //   orderAttack 在下令那一刻就赋 targetId，人还在 30 格外就开始"交战"，那是 98 在
   //   updateRush、124 在 staminaPhase 都踩过的同一个坑。`lastFightAt` 初值是 −1 不是 null，
@@ -5118,6 +5187,11 @@
       }
     }
 
+    // 阵型表现-1：Motion 维度每步末尾统一派生一次。放这里（本步所有 order/state/path/
+    //   charge/rush 都写完、且无论 result 与否都执行），保证 allUnits 每支每步都刷新，
+    //   不会漏单位、也不会在对局结束后卡在旧值。只读真值、只写 u.motion。
+    for(const u of allUnits)syncMotion(u);
+
     return {changed,moving,moraleDirty,awareDirty,staminaDirty};
   }
 
@@ -5564,6 +5638,9 @@
     //   unitThink 与移动循环都读它。测试断言名单里没有撤退与跟随。
     ENGAGE_STOP,
     FORMATION,LEADER,leaderFalls,attachLeader,updateStanceAuto,syncFormation,
+    // 阵型表现-1：Motion 维度（syncMotion 每步派生）+ formationIntegrity 只读出口。
+    //   syncMotion 也导出，供探针/装配层在手动改字段后即时刷新；正常步进由 step 末尾统一调。
+    syncMotion,MOTIONS,computeGroupIntegrity,formationIntegrityOf,
     // 112+：阵型排得下吗（二值、落位时判一次、不进 A*）。测试直接驱动它，
     //   免得为了造一次"站定"去跑满 40 步；step 里也是同一入口。
     judgeFormFit,
