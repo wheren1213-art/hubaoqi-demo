@@ -3050,6 +3050,28 @@
   //   否则会把上一条的意图贴到这一条上（宁可没意图，也不许贴错）。
   let lastIntents=[];   // 172：逐段收集（单段命令长度 1；多段命令每段一条）
   let lastSegments=null; // 172：多段命令逐段摘要（entry.segments）
+  // 173：每条日志属于哪一局 / 哪一版 / 哪张图。
+  //   game：每次 wire()（页面载入＝新开一局；换图/重开都重新载入）现生成一个，模块内唯一；
+  //   build：直接读 build.js 挂在全局的唯一真值（缺 build.js 时与 main.js 同口径回落 'dev'，不编版本号）；
+  //   map：从 SIM 现取——scenario.id==='runan' 是默认汝南固定图（种子不参与地图，记 null；
+  //        SIM.SEED 在浏览器无参时是随机数，写进去会误导），其余是生成图，带 SIM.SEED。
+  let GAME_ID=null, MAP_INFO=null, GAME_SEQ=0;
+  function nextGameId(){
+    GAME_SEQ++;
+    return 'g-'+Date.now().toString(36)+'-'+GAME_SEQ.toString(36)+'-'+Math.random().toString(36).slice(2,6);
+  }
+  function currentBuild(){
+    return (typeof globalThis.BUILD==='string'&&globalThis.BUILD)?globalThis.BUILD:'dev';
+  }
+  function mapInfo(){
+    const sim=(wired&&wired.sim)||(api&&api.sim)||null;
+    if(!sim)return null;
+    let scn=null;
+    try{scn=sim.scenario||(sim.WORLD&&sim.WORLD.scenario)||null;}catch(e){}
+    if(scn&&scn.id==='runan')return {kind:'runan',name:scn.name||'汝南之战',seed:null};
+    const seed=(typeof sim.SEED==='number'&&Number.isFinite(sim.SEED))?sim.SEED:null;
+    return {kind:'gen',name:null,seed};
+  }
   try{const saved=localStorage.getItem('cmdLog');if(saved){const parsed=JSON.parse(saved);if(Array.isArray(parsed))CMD_LOG=parsed;}}catch(e){}   // file:// 或测试桩里没有 localStorage，静默跳过
   function cmdLogPersist(){try{localStorage.setItem('cmdLog',JSON.stringify(CMD_LOG.slice(-200)));}catch(e){}}
   function cmdLogCounts(){
@@ -3061,6 +3083,11 @@
   }
   function cmdLogCommit(entry){
     entry.n=CMD_LOG.length+1;
+    // 173：每条新记录都带上局号/版本/地图（从 localStorage 读进来的旧记录没有这三项，原样保留不动）。
+    if(!GAME_ID)GAME_ID=nextGameId();
+    entry.game=GAME_ID;
+    entry.build=currentBuild();
+    entry.map=MAP_INFO||mapInfo();
     // 68/172：意图只贴一次。CLARIFY/FAILED 走的多半是 issueCommand 里早退的路径，那时数组是空的。
     //   entry.intent 仍等于第一段；新增 entry.intents（逐段）与 entry.segments（多段摘要）。
     const its=lastIntents.slice();lastIntents=[];
@@ -3074,8 +3101,12 @@
     if(onLogChange)onLogChange();
   }
   function exportLog(){
-    // 导出 JSON（含统计），用来离线分析或喂给 AI 复盘解析质量
-    const data=`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify({exportedAt:new Date().toISOString(),counts:cmdLogCounts(),entries:CMD_LOG},null,2))}`;
+    // 导出 JSON（含统计＋本局概要），用来离线分析或喂给 AI 复盘解析质量。
+    // 173：顶层带 game/build/map 概要，单看导出文件就知道是哪一局哪一版哪张图；
+    //   旧格式只有 exportedAt/counts/entries，字段只增不改形状，旧文件照样能读。
+    const payload={exportedAt:new Date().toISOString(),game:GAME_ID,build:currentBuild(),
+      map:MAP_INFO||mapInfo(),counts:cmdLogCounts(),entries:CMD_LOG};
+    const data=`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(payload,null,2))}`;
     const a=document.createElement('a');a.href=data;a.download='命令日志.json';
     if(a.click)a.click();
   }
@@ -3130,6 +3161,9 @@
   }
   function wire(handles){
     api=handles;wired=handles;
+    // 173：每次 wire()＝新开一局，换一个新局号；地图信息也在这时从 SIM 现取。
+    GAME_ID=nextGameId();
+    MAP_INFO=mapInfo();
     U.initRegistry(registryPayload(handles));
     // 84：把 CTX 的**只读视图**交给 b 层。传函数不传对象——phase 每 tick 都在变。
     U.wireCtx(ctxView);
