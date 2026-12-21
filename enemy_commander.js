@@ -1216,7 +1216,22 @@
         run: () => {
           if (cooling) return;                                  // 已在撤退途中：重下令会把路径与状态打回原点
           e._retreatUntil = S.simTime + RETREAT_COOLDOWN;
-          S.orderRetreat(e, true);                              // 静默：敌军撤退不该在玩家屏幕上弹提示
+          // 撤退-3（TASK_retreat §2.0⑦、§1 硬边界 5）：敌我用**同一套依托点规则**。
+          //   和玩家 c 层 case 'RETREAT' 的 disengage 分支调 d 的同一个执行器 retreatDisengage，
+          //   落点算法（fbCandidates → nearestFallbackPoint）敌我共用；"主将身边"按 team 自动取
+          //   本方主将（red → rivalCommander），不需要在 c′ 里写坐标或另造一套选点。
+          //   老 d 契约 / commander_test 假 S 没有这个导出时，回退 orderRetreat(e, true)。
+          if (typeof S.retreatDisengage === 'function') {
+            // 敌军撤退不该在玩家屏幕上弹提示：执行器的回执 toast 吞掉，之前排队的提示原样放回。
+            const prior = typeof S.drainToasts === 'function' ? S.drainToasts() : null;
+            S.retreatDisengage([e], visible);
+            if (prior && typeof S.toast === 'function') {
+              S.drainToasts();                         // 吞掉这条撤退回执
+              for (const m of prior) S.toast(m);       // 别的提示不能一起丢
+            }
+          } else {
+            S.orderRetreat(e, true);                            // 静默：敌军撤退不该在玩家屏幕上弹提示
+          }
         },
       });
     }

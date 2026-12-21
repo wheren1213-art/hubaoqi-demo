@@ -2838,11 +2838,95 @@
             return {status:st,interp:orderText(ord),feedback:lastToast()};
           }
         }
-        const r=sim.retreatUnits(list);
-        const st=r.ok>0?(r.ok<r.total?'PARTIAL':'EXECUTED'):'FAILED';
-        {const ord=orderOf({who:list,act:'撤退',notes:notes()});
-        emit(src, ord, st, lastToast());
-        return {status:st,interp:orderText(ord),feedback:lastToast()};}
+        // ── 撤退-2（TASK_retreat §2.1）：方向撤退（「全军往西撤」「张飞后撤 5 格」）──────
+        // b 层对 RETREAT 一直填 dir/dist，但以前 c 层只看 retreatTo，dir 没人读 → 静默落到
+        //   retreatUnits（撤回本营）。这里按方向算落点：沿方向向量逐格扫到受阻/边缘
+        //   （有 dist 按格数），再走 retreatTo（order=RETREAT、到点转驻守、途中不主动接敌）。
+        //   走不通的方向：回执明说没撤、部队不动，绝不回落到"撤回后方"。
+        if(cmd.dir){
+          const ABS={东:[1,0],西:[-1,0],南:[0,1],北:[0,-1],东北:[1,-1],东南:[1,1],西北:[-1,-1],西南:[-1,1]};
+          const REL={前:0,右:2,后:4,左:6};
+          const live=list.filter(u=>u.hp>0&&!u.isRouted);
+          const vecOf=u=>{
+            if(ABS[cmd.dir])return ABS[cmd.dir];
+            const rel=REL[cmd.dir];
+            if(rel==null)return null;
+            const f=(typeof u.facing==='number'?u.facing:0);
+            return sim.facingVec?sim.facingVec(((f+rel)%8+8)%8):null;
+          };
+          // 方向向量逐格前扫（与 orderAdvance/goalStep 同口径：地形/禁区/边界、斜向禁穿角）
+          const scan=u=>{
+            const v=vecOf(u);
+            if(!v)return null;
+            let x=Math.round(u.x),y=Math.round(u.y),steps=0;
+            const max=cmd.dist&&cmd.dist>0?cmd.dist:Infinity;
+            while(steps<max){
+              const nx=x+v[0],ny=y+v[1];
+              if(!sim.inside(nx,ny)||!Number.isFinite(sim.tileCost(u,nx,ny)))break;
+              if(v[0]&&v[1]&&(!Number.isFinite(sim.tileCost(u,x+v[0],y))
+                ||!Number.isFinite(sim.tileCost(u,x,y+v[1]))))break;
+              x=nx;y=ny;steps++;
+            }
+            return {v,x,y,steps};
+          };
+          const label=ABS[cmd.dir]?`${cmd.dir}面`:`${cmd.dir}方`;
+          const act=cmd.dir==='后'
+            ?`后撤${cmd.dist?` ${cmd.dist} 格`:''}`
+            :`往${cmd.dir}撤${cmd.dist?` ${cmd.dist} 格`:''}`;
+          const moved=[],stuck=[],used=new Set();
+          let okN=0,totalN=0;
+          for(const u of live){
+            totalN++;
+            const sc=scan(u);
+            if(!sc||sc.steps<=0){stuck.push(u);continue;}
+            // 落点＝沿方向走满 steps 格（被占/不可达时在附近找一格，不让多支挤同一格）
+            const offs=[[0,0],[0,1],[0,-1],[1,0],[-1,0],[1,1],[-1,1],[1,-1],[-1,-1],[0,2],[0,-2],[2,0],[-2,0]];
+            let hit=false;
+            for(const [dx,dy] of offs){
+              const tx=sc.x+dx,ty=sc.y+dy;
+              if(!sim.inside(tx,ty)||!Number.isFinite(sim.tileCost(u,tx,ty)))continue;
+              if(used.has(tx+','+ty))continue;
+              const r=sim.retreatTo([u],tx,ty,label);
+              if(r.n>0&&u.hold){used.add(u.hold.x+','+u.hold.y);hit=true;break;}
+            }
+            if(hit){moved.push(u);okN++;}else stuck.push(u);
+          }
+          const st=okN>0?(okN<totalN?'PARTIAL':'EXECUTED'):'FAILED';
+          const ns=[];
+          if(moved.length)ns.push(cmd.dist?`向${cmd.dir}撤 ${cmd.dist} 格，到了就驻守`
+            :`向${cmd.dir}撤，走到受阻或边缘就驻守`);
+          if(stuck.length)ns.push(`${stuck.map(u=>u.name).join('、')}往${cmd.dir}没有路，没动`);
+          const ord=orderOf({who:list,act,notes:ns.concat(notes())});
+          const fb=okN>0?lastToast():`往${cmd.dir}没有路，没撤`;
+          emit(src,ord,st,fb);
+          return {status:st,interp:orderText(ord),feedback:fb};
+        }
+        // ── 撤退-2（TASK_retreat §2.0①）：按 retreatKind 分支 ────────────────
+        // withdraw（收兵/鸣金/撤军/撤回本营/全线撤退/拔寨退兵）→ 整体撤回本营（现行为不变）
+        if(cmd.retreatKind==='withdraw'){
+          const r=sim.retreatUnits(list);
+          const st=r.ok>0?(r.ok<r.total?'PARTIAL':'EXECUTED'):'FAILED';
+          {const ord=orderOf({who:list,act:'撤退',notes:notes()});
+          emit(src, ord, st, lastToast());
+          return {status:st,interp:orderText(ord),feedback:lastToast()};}
+        }
+        // disengage（默认：撤退/后撤/撤下来/退/撤…）→ 就近依托点（d 的 retreatDisengage）
+        //   全军/多支按整体位置选同一依托点；站不下余下的按 ①②③ 往下找（d 返回 groups 逐组说明）
+        {
+          const r=(typeof sim.retreatDisengage==='function')?sim.retreatDisengage(list):sim.retreatUnits(list);
+          const st=r.ok>0?(r.ok<r.total?'PARTIAL':'EXECUTED'):'FAILED';
+          const gs=r.groups||[];
+          const desc=g=>g.kind==='commander'?'退到主将身边'
+            :g.kind==='home'?'撤回本营'
+            :`撤向${g.name}——离敌更远`;
+          const ns=[];
+          if(gs.length===1)ns.push(desc(gs[0]));
+          else for(const g of gs)ns.push(`${g.n} 支${desc(g)}`);
+          if(gs.length)ns.push('到了就驻守');
+          const ord=orderOf({who:list,act:'撤退',notes:ns.concat(notes())});
+          emit(src,ord,st,lastToast());
+          return {status:st,interp:orderText(ord),feedback:lastToast()};
+        }
       }
       case 'STOP':{
         const n=sim.stopUnits(list);

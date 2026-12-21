@@ -2933,6 +2933,168 @@
     }
     return null;
   }
+  // ── 撤退-1：脱离接触的落点（就近依托点）────────────────────────────────
+  // docs/TASK_retreat.md §2.0②④：不带目的地的「撤退」不再一律回本营，按顺序取第一个合格的：
+  //   ① 主将身边（主将未交战、且不在敌方那一侧）
+  //   ② 最近的己方营地／本岸桥头（比部队当前位置离敌更远）
+  //   ③ 本营（兜底）
+  // 敌人在哪**只读 enemyFogState()**（视野+回报，含 2 秒延迟），不读 enemies 真值：
+  //   看不见的敌人不进威胁表，也就不会影响落点（§4「不读真值」）。
+  //   foes 只拿来取敌军 id，坐标一律查迷雾表——传进来的单位对象上的 x/y 一个字都不读。
+  const FALLBACK_KIND = { CMD:'commander', CAMP:'camp', BRIDGE:'bridge', HOME:'home' };
+  function fbUnitList(x){ return Array.isArray(x) ? x.filter(Boolean) : (x ? [x] : []); }
+  function fbLive(list){ return fbUnitList(list).filter(u => u && u.hp > 0 && !u.isRouted); }
+  // 已知敌军位置：只从迷雾表取。ids 为空 = 全部已知敌军。
+  function fbFogPositions(ids){
+    const fog = enemyFogState(), out = [];
+    if (ids && ids.length) {
+      for (const id of ids) { const f = fog.get(id); if (f) out.push({ x: f.x, y: f.y }); }
+    } else {
+      for (const f of fog.values()) out.push({ x: f.x, y: f.y });
+    }
+    return out;
+  }
+  // c 传进来的「这批人当前在和谁交战」：单位对象或 id 都接；不传就从部队自己的交战痕迹取。
+  function fbFoeIds(foes, list){
+    let arr;
+    if (foes == null) {
+      arr = [];
+      for (const u of list) {
+        if (u.targetId != null) arr.push(u.targetId);
+        if (u.lastHitBy != null) arr.push(u.lastHitBy);
+      }
+    } else arr = Array.isArray(foes) ? foes : [foes];
+    const out = [];
+    for (const f of arr) {
+      if (f == null) continue;
+      const id = typeof f === 'object' ? f.id : f;
+      if (id != null && !out.includes(id)) out.push(id);
+    }
+    return out;
+  }
+  function fbCentroid(live){
+    let sx = 0, sy = 0;
+    for (const u of live) { sx += (u.cx == null ? u.x : u.cx); sy += (u.cy == null ? u.y : u.cy); }
+    return { x: sx / live.length, y: sy / live.length };
+  }
+  function fbMinDist(threats, p){
+    let best = Infinity;
+    for (const t of threats) { const d = Math.hypot(p.x - t.x, p.y - t.y); if (d < best) best = d; }
+    return best;
+  }
+  // 判断「离敌更远」：只对已知敌军比较；一个已知敌军都没有时视为合格（不读真值）。
+  function fbFarther(cand, cur, threats){
+    if (!threats.length) return true;
+    return fbMinDist(threats, cand) > fbMinDist(threats, cur) + 1e-9;
+  }
+  // 「不在敌方那一侧」：以 撤退部队→敌军 为参照，主将不在朝敌的半边（点积 <= 0）。
+  function fbNotEnemySide(p, cur, threats){
+    for (const t of threats) {
+      const vx = t.x - cur.x, vy = t.y - cur.y;
+      if (!vx && !vy) continue;
+      if ((p.x - cur.x) * vx + (p.y - cur.y) * vy > 1e-9) return false;
+    }
+    return true;
+  }
+  // 按 ①②③ 顺序给出合格依托点（不判占位，占位交给 collectSlots）。
+  function fbCandidates(live, foes){
+    const team = live[0].team;
+    const cur = fbCentroid(live);
+    const allThreats = fbFogPositions(null);          // 全部已知敌军（只从迷雾来）
+    const out = [];
+    // ① 主将身边：主将活着、未交战、不是撤退部队自己、且不在敌方那一侧
+    const cmd = commanderOf(team);
+    if (cmd && !commanderDown(team) && !cmd.isRouted && !engagedNow(cmd) && !live.includes(cmd)) {
+      const ids = fbFoeIds(foes, live);
+      const ref = ids.length ? fbFogPositions(ids) : allThreats;
+      const cp = { x: cmd.cx == null ? cmd.x : cmd.cx, y: cmd.cy == null ? cmd.y : cmd.cy };
+      if (fbNotEnemySide(cp, cur, ref))
+        out.push({ kind:FALLBACK_KIND.CMD, name:'主将身边', x:Math.round(cp.x), y:Math.round(cp.y) });
+    }
+    // ② 最近的己方营地／本岸桥头（合格＝比当前这撮人离已知敌更远），按到当前的位置远近排序
+    const second = [];
+    for (const s of siteState) {
+      const own = team === 'blue' ? s.control >= 1 : s.control <= -1;
+      if (!own) continue;
+      const cx = s.x != null ? s.x : (s.x1 + s.x2) / 2;
+      const cy = s.y != null ? s.y : (s.y1 + s.y2) / 2;
+      second.push({ kind:FALLBACK_KIND.CAMP, name:s.name || '营地', x:Math.round(cx), y:Math.round(cy) });
+    }
+    const home = homeSideOf(team);
+    for (const c of readCrossings()) {
+      const p = home === 'east' ? c.east : c.west;
+      if (p) second.push({ kind:FALLBACK_KIND.BRIDGE, name:'本岸桥头', x:Math.round(p.x), y:Math.round(p.y) });
+    }
+    const seen = new Set(), ok2 = [];
+    for (const c of second) {
+      const key = c.x + ',' + c.y;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!fbFarther(c, cur, allThreats)) continue;
+      ok2.push(Object.assign({ d: Math.hypot(c.x - cur.x, c.y - cur.y) }, c));
+    }
+    ok2.sort((a, b) => a.d - b.d);
+    for (const c of ok2) out.push(c);
+    // ③ 本营兜底
+    const base = baseOf(team);
+    if (base) out.push({ kind:FALLBACK_KIND.HOME, name:base.name || '本营',
+      x:Math.round((base.x1 + base.x2) / 2), y:Math.round((base.y1 + base.y2) / 2) });
+    return out;
+  }
+  // 只选点、不下令（探针/回执用）：返回第一个合格的依托点，没有返回 null。
+  //   接受单支或数组；多支按这一撮人的整体位置选同一个点（§2.0⑥ 自然收拢）。
+  function nearestFallbackPoint(unitOrList, foes){
+    const live = fbLive(unitOrList);
+    if (!live.length) return null;
+    const cands = fbCandidates(live, foes);
+    if (!cands.length) return null;
+    const c = cands[0];
+    return { x:c.x, y:c.y, kind:c.kind, name:c.name };
+  }
+  // 执行器（c 层 case 'RETREAT' 的非 withdraw 分支调这个；本单不改 intent.js）：
+  //   retreatDisengage(list, foes)
+  //     list：撤退的部队数组（或单支）；foes：这批人当前交战的敌军（单位对象或 id 数组，可省，省了自推）
+  //   落点用 collectSlots 找互不重叠的格（与 retreatTo 同一套）；一个点站不下时余下的按序往下找（§2.0⑥）。
+  //   下令形状与 retreatTo 一致：order='RETREAT'、hold={x,y}、到点转驻守走现有到点分支。
+  //   返回 { ok:<成功支数>, n:<同>, total:<可受令支数>, failed:<没落到点>, point:{x,y,kind,name}|null,
+  //          groups:[{kind,name,x,y,n,units:[id...]}] }
+  function retreatDisengage(list, foes){
+    const live = fbLive(list);
+    if (!live.length) {
+      toast('选中的部队已阵亡或正在溃退，无法受命。');
+      return { ok:0, n:0, total:0, failed:0, point:null, groups:[] };
+    }
+    detachFollow(live);
+    const cands = fbCandidates(live, foes);
+    const groups = [], done = new Set();
+    let remaining = live.slice();
+    for (const c of cands) {
+      if (!remaining.length) break;
+      const assigned = collectSlots(remaining, c.x, c.y);
+      if (!assigned.length) continue;
+      for (const a of assigned) {
+        const u = a.unit;
+        u.rallyId = null; u.syncId = null; u.goal = null; u.targetId = null;
+        u.order = 'RETREAT'; u.hold = { x:a.x, y:a.y };
+        u.path = a.path.slice();
+        u.state = a.path.length ? '撤退' : '驻守';
+        done.add(u.id);
+      }
+      groups.push({ kind:c.kind, name:c.name, x:c.x, y:c.y, n:assigned.length,
+        units:assigned.map(a => a.unit.id) });
+      remaining = remaining.filter(u => !done.has(u.id));
+    }
+    const n = live.length - remaining.length;
+    if (!n) {
+      toast('找不到可用的撤退落点（路线受阻或依托点已满）。');
+      return { ok:0, n:0, total:live.length, failed:live.length, point:null, groups:[] };
+    }
+    const desc = g => g.kind === FALLBACK_KIND.CMD ? '退到主将身边'
+      : g.kind === FALLBACK_KIND.HOME ? '撤回本营'
+      : `撤向${g.name}——离敌更远`;
+    toast(groups.map(g => `${g.n} 支部队${desc(g)}`).join('；') + '，途中只在被攻击时还击。');
+    return { ok:n, n, total:live.length, failed:live.length - n, point:groups[0], groups };
+  }
   // 带目的地撤退（"全军撤到北桥"）：走到地标沿途不主动交战（被打了还击），到点转驻守
   function retreatTo(list,x,y,placeName){
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
@@ -5468,6 +5630,9 @@
     //   setHoldFire/exposed 是"伏着不动"的唯一开关，setArmed 是把"在等什么"挂到部队上。
     condMet,setHoldFire,exposed,setArmed,foeMatchesKind,watchersOf,
     groupAssign,ringPositions,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
+    // 撤退-1：脱离接触的落点算法。retreatDisengage(list, foes) 是 c 层入口；
+    //   nearestFallbackPoint(unitOrList, foes) 只选点不下令（返回 {x,y,kind,name}|null）。
+    retreatDisengage,nearestFallbackPoint,
     // 166：武将指挥结构的四个只读出口（b/c/ui 都从这里取，别各自遍历 allUnits）。
     //   groupsOf(side) → GROUPS[]；groupOf(unit) → {id,side,leaderUnit,members:[id]} | null；
     //   leaderOf(unit) → {kind,name,style,rank,title,trait,alive} | null；unitByName(name) → unit | null。
