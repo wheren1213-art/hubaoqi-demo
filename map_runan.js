@@ -783,7 +783,7 @@
     return { ok: errs.length === 0, errs };
   }
 
-  globalThis.MAP_RUNAN = {
+  const MAP_API = {
     name: NAME, COLS, ROWS, K, GCOLS, GROWS,
     meta: () => ({ name: NAME, cols: GCOLS, rows: GROWS, lcols: COLS, lrows: ROWS, k: K }),
     logic: () => LOGIC,
@@ -792,4 +792,11 @@
     roster: rosterOf, generals: side => GENERALS[side].map(g => Object.assign({}, g)),
     scenario: () => SCENARIO, enemySlots, marks, judge, objectives, deployments, world, crossings,
   };
+  // 旧读口保留：对外接口形状不变，既有测试／探针仍可直接取 MAP_RUNAN。
+  globalThis.MAP_RUNAN = MAP_API;
+  // ── 关卡注册表（多图扩展）─────────────────────────────────────────────
+  //   每张关卡文件自己登记自己：key 即 URL 的 ?map=<id>，值是地图接口对象（须暴露 world()）。
+  //   index.html 只按 ?map= 查表、不点名具体模块；新增关卡只需新建 cold_age_demo/map_<id>.js
+  //   并在文件末尾写同样一行登记，不用碰 index.html。
+  (globalThis.MAP_REGISTRY || (globalThis.MAP_REGISTRY = {}))['runan'] = MAP_API;
 })();
