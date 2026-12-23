@@ -1555,7 +1555,8 @@
   }
   const allUnits=[...units,...enemies];
 
-  let commander=units[0];        // 将旗：光环加成，阵亡则全军士气受挫
+  // 主将按编成数据里的 role==='commander' 取；缺省才回落 index 0（旧编成/生成图沿用）。
+  let commander=units.find(u=>u.role==='commander')||units[0];   // 将旗：光环加成，阵亡则全军士气受挫
   // 主将自己的"人"挂在部队上（2026-10-28 ㊵）：一支主将部队 ＝ 8 个兵 + 主将本人。
   // 主将不单独持有血量，部队没全灭它就不死——见 leaderFalls()。
   // 83：`name` 走 `person || 角色名`。填了人名之后**人名叫得响、角色名也照旧叫得响**
@@ -1567,7 +1568,7 @@
   //   关卡模式敌军没有主将队，leaderCfg 由关卡数据带；没有就不挂——胜负交给关卡裁决。
   function makeLeaderOf(u, side){
     const cfg=u.leaderCfg||{};
-    const isCmd=!!(cfg.kind==='commander'||(side==='blue'&&u===units[0])||(side==='red'&&u===enemies[0]&&!SCN));
+    const isCmd=!!(cfg.kind==='commander'||(!cfg.kind&&((side==='blue'&&u===commander)||(side==='red'&&u===enemies[0]&&!SCN))));
     const fallback=isCmd?(side==='red'?'敌主将':'主将'):(side==='red'?'敌副将':'副将');
     return {
       kind: isCmd?'commander':'deputy',
@@ -1588,15 +1589,14 @@
   // 2026-11-12 拍板：上面两份「差额兵力」不再写在上限表里，改由将领加成通道给。
   //   开局按带将后的上限满编（此时未损失，不涉及回血）；**不走 重算上限()**，
   //   那条路径是给中途挂将用的，语义不同，别混用。蓝红同一行代码，敌我对称。
-  for(const 将队 of [units[0], enemies[0]]){
+  // 敌方主将按 role==='commander' 取，缺省回落 enemies[0]（仅当它挂着 leader）。
+  const rivalCommander = enemies.find(e=>e.role==='commander'&&e.leader) || ((enemies[0] && enemies[0].leader) ? enemies[0] : null);
+  for(const 将队 of [commander, rivalCommander]){
     // 关卡模式的敌军开局兵力为 0（不在场），这里不能给它补满——补了它就等于开局站在场上。
     if(!将队 || 将队.hp<=0)continue;
     将队.maxHp = 兵力上限(将队.上限键, 将队.leader);
     将队.hp = 将队.maxHp;
   }
-  // 关卡模式下没有敌主将（五支都不带将），`commanderOf('red')` 必须是 null，
-  //   否则 `commanderDown('red')` 会拿一支没有 leader 的普通部队去判，语义会拧成"敌方主将已阵亡"。
-  const rivalCommander = (enemies[0] && enemies[0].leader) ? enemies[0] : null;
   let rallySeq=0;                // 集结批次号，用来判断"是否到齐"
   let syncSeq=0;                 // 编组序号：同组的部队按最慢者配速，避免添油
   // ── 目标点状态（㊺ / 54 改为五处营地）────────────────────────────
@@ -1621,7 +1621,9 @@
       if(e.auto) e.auto.reached = false;
       n++;
     }
-    if(n) logEvent(`敌军援兵 ${n} 支从三个方向压上。`);
+    // 刷兵文案可由关卡的 `scenario.waveText` 覆盖（`${n}` 替换本次刷出的支数）；
+    //   未提供时保持原句逐字不变（汝南图的"援兵从三个方向压上"）。
+    if(n) logEvent(((SCN && SCN.waveText) || '敌军援兵 ${n} 支从三个方向压上。').replace(/\$\{n\}/g, n));
   }
   // 关卡裁决的输入：只给事实，不给策略。双方存活数按"兵力>0"算——
   //   溃退不算被歼（士气回来还会再上），这与"全歼"的口径一致。
@@ -1631,6 +1633,8 @@
       camps: siteState.map(s => ({ id:s.id, control:s.control })),
       blueAlive: units.filter(u => u.hp > 0).length, blueTotal: units.length,
       redAlive: enemies.filter(u => u.hp > 0).length, redTotal: enemies.length,
+      // 给关卡 judge 提供「主将还在不在」的事实，沿用 commanderDown 一处口径，不另写判据。
+      blueCommanderAlive: !commanderDown('blue'), redCommanderAlive: !commanderDown('red'),
     };
   }
   // 关卡模式下判定"某一方是否已全灭"独立于主将——地图的敌军没有主将队。

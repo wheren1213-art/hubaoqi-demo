@@ -791,6 +791,21 @@
     isRiver, standable,
     roster: rosterOf, generals: side => GENERALS[side].map(g => Object.assign({}, g)),
     scenario: () => SCENARIO, enemySlots, marks, judge, objectives, deployments, world, crossings,
+    // 给 ui 线开局选图界面读的元信息；字段与 map_sishuiguan.js 的 info() 同构。
+    //   文件一载入即可读，不依赖 DOM/SIM/别的地图。
+    info: () => ({
+      id: 'runan', order: 1, name: NAME,
+      difficulty: 'normal', difficultyLabel: '普通',
+      summary: '关羽率军南下，先取三营，再迎击从三个方向压上的夏侯惇援军。',
+      intro: '汝南城外河网交错，五座桥连通四方。先同时占住北营、西营、东北营，九支敌军才会现身；全歼援军且我方无一阵亡方可取胜。',
+      tags: ['夺营', '三组', '9 对 9', '普通'],
+      sides: {
+        blue: { label: '我军', commander: '关羽', generals: ['关羽', '张飞', '赵云'] },
+        red: { label: '曹军援兵', commander: '夏侯惇', generals: ['夏侯惇', '张郃', '高览'] },
+      },
+      forces: { blue: 9, red: 9 },
+      phases: SCENARIO.phases.map(p => ({ title: p.title, goal: p.goal })),
+    }),
   };
   // 旧读口保留：对外接口形状不变，既有测试／探针仍可直接取 MAP_RUNAN。
   globalThis.MAP_RUNAN = MAP_API;

@@ -3053,8 +3053,9 @@
   // 173：每条日志属于哪一局 / 哪一版 / 哪张图。
   //   game：每次 wire()（页面载入＝新开一局；换图/重开都重新载入）现生成一个，模块内唯一；
   //   build：直接读 build.js 挂在全局的唯一真值（缺 build.js 时与 main.js 同口径回落 'dev'，不编版本号）；
-  //   map：从 SIM 现取——scenario.id==='runan' 是默认汝南固定图（种子不参与地图，记 null；
-  //        SIM.SEED 在浏览器无参时是随机数，写进去会误导），其余是生成图，带 SIM.SEED。
+  //   map：从 SIM 现取——关卡图自带 scenario.id（生成图不注入 scenario，只有随机种子），
+  //        按 id 通用记录 kind、名字从 scenario.name 或地图注册表读；种子不参与关卡图，记 null。
+  //        不点名任何具体地图：以后加新图只改关卡文件，不动这里。
   let GAME_ID=null, MAP_INFO=null, GAME_SEQ=0;
   function nextGameId(){
     GAME_SEQ++;
@@ -3068,7 +3069,24 @@
     if(!sim)return null;
     let scn=null;
     try{scn=sim.scenario||(sim.WORLD&&sim.WORLD.scenario)||null;}catch(e){}
-    if(scn&&scn.id==='runan')return {kind:'runan',name:scn.name||'汝南之战',seed:null};
+    // 有 scenario.id 就是关卡图（world 线每张关卡图都自带 id/name）：kind 用 id，名字从
+    //   scenario 读；scenario 没给名字时再查地图注册表（MAP_REGISTRY[id] 的 name/meta()）。
+    //   种子不参与关卡图，记 null。不写死任何地图名——新图上线不用改这个文件。
+    if(scn&&scn.id){
+      let name=(typeof scn.name==='string'&&scn.name)?scn.name:null;
+      if(!name){
+        try{
+          const reg=globalThis.MAP_REGISTRY;
+          const mapApi=reg&&reg[scn.id];
+          if(mapApi){
+            if(typeof mapApi.meta==='function'&&mapApi.meta().name)name=mapApi.meta().name;
+            else if(mapApi.name)name=mapApi.name;
+          }
+        }catch(e){}
+      }
+      return {kind:scn.id,name,seed:null};
+    }
+    // 没有 scenario.id 才是真正的生成图（?map=gen）：记随机种子来源。
     const seed=(typeof sim.SEED==='number'&&Number.isFinite(sim.SEED))?sim.SEED:null;
     return {kind:'gen',name:null,seed};
   }
