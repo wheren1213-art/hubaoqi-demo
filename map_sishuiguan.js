@@ -8,16 +8,17 @@
    地形由代码生成（规则地形），不是逐格量化：北山与东西两岭的森林夹出中央隘口，
    河岸两侧保留平地走廊。营地是本图地标与可选加成点（站营内回血），不是通关条件。
 
-   胜负双轨（judge 纯函数）：
-     ① 主将阵亡/被俘 → 立即终局。scenarioState 的主将存活字段由 d 线补，
-        未合并前 s.blueCommanderAlive / s.redCommanderAlive 为 undefined，这条不触发；
-        合并后自动生效，无需改本文件。
-     ② 双方主将都活着时，一方全军覆没 → 判负/判胜。
+   胜负双轨（judge 纯函数，全军覆没先于主将阵亡判）：
+     ① 一方全军覆没（9 支全灭，主将必在其中）→ 判负/判胜；
+     ② 双方均有余部时，主将阵亡/被俘 → 立即终局（读 scenarioState 的
+        blueCommanderAlive / redCommanderAlive）。
+     同一逻辑步同时触发多条时的取舍见 .workbuddy/_probe_w1_simultaneous.js 对照表，
+     当前判序保留，等产品决定。
 
    "不分阶段"在引擎里的落地：关卡模式下敌军开局 hp:0（sim.js 建 units 的关卡分支），
-   靠 judge 首帧返回 event:'WAVE' 触发 spawnWave 补满兵力到北岸落点。玩家看到的就是
-   开局双方隔河列阵，没有阶段切换提示、没有"先空场再刷兵"。judge 之后只在 phase=2
-   判胜负。
+   靠 judge 在开战后的第一逻辑步返回 event:'WAVE' 触发 spawnWave 补满兵力到北岸落点。
+   玩家看到的就是开战双方隔河列阵，没有阶段切换提示、没有"先空场再刷兵"。
+   judge 之后只在 phase=2 判胜负。
 
    出口形状与 MAP_RUNAN 一致（world()/scenario()/judge()/info() 等），自登记进
    MAP_REGISTRY['sishuiguan']，不碰 index.html。
@@ -242,14 +243,14 @@
 
   // ── 关卡脚本 ────────────────────────────────────────────────────────────
   // 无阶段目标、无敌军刷新条件。wave.groups 只用来在关卡分支建出九支敌军并给落点；
-  //   judge 首帧返回 WAVE 让它们开局满兵力上场（见文件头说明）。
+  //   judge 在开战后的第一逻辑步返回 WAVE 让它们满兵力上场（见文件头说明）。
   const SCENARIO = {
     id: 'sishuiguan',
     name: NAME,
-    // 两段文案只是 UI 取用：首帧 phase 1→2 在玩家看来就是"列阵→接战"，无操作门槛。
+    // 两段文案只是 UI 取用：开战后的第一逻辑步 phase 1→2 在玩家看来就是"列阵→接战"，无操作门槛。
     phases: [
       { id: 1, title: '隔河列阵', goal: '双方隔汜水河列成一线', detail: '三桥跨河；本部居中，两侧是弓兵与骑兵。', camps: [], enemy: null },
-      { id: 2, title: '决战汜水', goal: '全歼九支守军（主将阵亡立即终局）', detail: '据点可驻扎回血，不作通关条件；全军覆没或主将阵亡即分胜负。', camps: [], enemy: { count: 9, commander: true } },
+      { id: 2, title: '决战汜水', goal: '击破或俘获敌主将，或全歼九支守军', detail: '据点可驻扎回血，不作通关条件；敌主将阵亡或被俘即胜，我方主将阵亡或被俘即负，全军覆没同样分胜负。', camps: [], enemy: { count: 9, commander: true } },
     ],
     army: rosterOf('blue').map((u, i) => Object.assign(u, { slot: i })),
     wave: {
@@ -267,7 +268,7 @@
     },
     redCommand: 'autonomous',
     annihilate: 'destroyed-or-captured',
-    // 开局首帧 judge 返回 WAVE 触发 spawnWave，用它替代默认的"援兵/三个方向"文案。
+    // 开战后的第一逻辑步 judge 返回 WAVE 触发 spawnWave，用它替代默认的"援兵/三个方向"文案。
     waveText: '汜水关前两军列阵，守军 ${n} 支已据北岸。',
   };
 
@@ -289,19 +290,19 @@
   }
 
   // ── 裁决：双轨胜负 ──────────────────────────────────────────────────────
-  // state 由 scenarioState() 给：phase / camps / blueAlive|Total / redAlive|Total，
-  //   d 线合并后还会有 blueCommanderAlive / redCommanderAlive。
-  // 返回 { phase, result, why, event }。
+  // state 由 scenarioState() 给：phase / camps / blueAlive|Total / redAlive|Total /
+  //   blueCommanderAlive / redCommanderAlive。返回 { phase, result, why, event }。
+  // 判序固定：全军覆没优先，主将阵亡在后；同时触发的取舍交产品决定，不在此改判序。
   function judge(s) {
     if (s.phase !== 2) {
-      // 首帧：让关卡分支建出的九支敌军满兵力上场，玩家看到的开局就是双方隔河列阵。
+      // 开战后的第一逻辑步：让关卡分支建出的九支敌军满兵力上场，玩家看到的就是双方隔河列阵。
       return { phase: 2, result: null, why: '双方隔河列阵，战斗开始', event: 'WAVE' };
     }
     // 轨道②：一方全军覆没（9 支全灭，主将必在其中）→ 先按"全军覆没"收束。
     //   全军覆没必然让主将存活字段也为 false，若不先判它，"九支守军全歼/我军全军覆没"永远没机会命中。
     if (s.blueAlive <= 0) return { phase: 2, result: 'LOSE', why: '我军全军覆没', event: null };
     if (s.redAlive <= 0) return { phase: 2, result: 'WIN', why: '九支守军全歼', event: null };
-    // 轨道①：主将阵亡/被俘立即终局（此时该方仍有存活部队）。字段未合并时为 undefined，不触发。
+    // 轨道①：双方均有余部时，主将阵亡/被俘立即终局。
     if (s.blueCommanderAlive === false) return { phase: 2, result: 'LOSE', why: '我方主将阵亡或被俘', event: null };
     if (s.redCommanderAlive === false) return { phase: 2, result: 'WIN', why: '守军主将阵亡或被俘', event: null };
     return { phase: 2, result: null, why: null, event: null };
@@ -347,8 +348,8 @@
     return {
       id: 'sishuiguan', order: 2, name: NAME,
       difficulty: 'easy', difficultyLabel: '简单',
-      summary: '刘备率关羽、张飞与华雄守军隔汜水河对峙，三桥争渡，全歼对手。',
-      intro: '汜水关北倚山、南临汜水河，三桥跨河连通两岸。双方各九支三组列成一线，须过桥方能接战；据点可驻扎回血，不作通关条件。主将阵亡立即终局，全歼守军取胜。',
+      summary: '刘备率关羽、张飞与华雄守军隔汜水河对峙，三桥争渡；击破或俘获敌主将，或歼灭守军，均可取胜。',
+      intro: '汜水关北倚山、南临汜水河，三桥跨河连通两岸。双方各九支三组列成一线，开战即隔河对峙，须过桥方能接战；据点可驻扎回血，不作通关条件。击破或俘获敌主将，或全歼守军取胜；我方主将阵亡或被俘、全军覆没则失败。',
       tags: ['攻关', '三组', '9 对 9', '简单'],
       sides: {
         blue: { label: '刘备军', commander: '刘备', generals: ['关羽', '刘备', '张飞'] },
@@ -461,9 +462,9 @@
       const rt = slots.slice(k * 3, k * 3 + 3).map(u => u.type).sort().join(',');
       eq(bt === rt, '第 ' + (k + 1) + ' 组敌我兵种不同构：' + bt + ' / ' + rt);
     }
-    // 裁决边界：首帧刷敌、全军覆没、主将接口（字段合并后生效）。
+    // 裁决边界：开战后的第一逻辑步刷敌、全军覆没、主将阵亡。
     const j1 = judge({ phase: 1, blueAlive: 9, blueTotal: 9, redAlive: 0, redTotal: 9 });
-    eq(j1.event === 'WAVE' && j1.result === null && j1.phase === 2, '首帧应触发 WAVE 且不判胜负');
+    eq(j1.event === 'WAVE' && j1.result === null && j1.phase === 2, '开战后的第一逻辑步应触发 WAVE 且不判胜负');
     const j2 = judge({ phase: 2, blueAlive: 9, blueTotal: 9, redAlive: 0, redTotal: 9 });
     eq(j2.result === 'WIN' && j2.event === null, '守军全歼应判胜');
     const j3 = judge({ phase: 2, blueAlive: 0, blueTotal: 9, redAlive: 9, redTotal: 9 });
@@ -471,9 +472,9 @@
     const j4 = judge({ phase: 2, blueAlive: 5, blueTotal: 9, redAlive: 5, redTotal: 9 });
     eq(j4.result === null, '双方都在时不该有结果');
     const j5 = judge({ phase: 2, blueAlive: 9, blueTotal: 9, redAlive: 9, redTotal: 9, redCommanderAlive: false });
-    eq(j5.result === 'WIN', '主将字段合并后：敌主将阵亡应立即判胜');
+    eq(j5.result === 'WIN', '敌主将阵亡应立即判胜');
     const j6 = judge({ phase: 2, blueAlive: 9, blueTotal: 9, redAlive: 9, redTotal: 9, blueCommanderAlive: false });
-    eq(j6.result === 'LOSE', '主将字段合并后：我主将阵亡应立即判负');
+    eq(j6.result === 'LOSE', '我主将阵亡应立即判负');
     return { ok: errs.length === 0, errs };
   }
 

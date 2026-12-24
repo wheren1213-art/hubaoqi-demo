@@ -184,28 +184,57 @@
     return {x:(a.x+b.x)/2,y:(a.y+b.y)/2};
   }
   let fxT0 = 0;               // 本帧时钟（draw 开头写）
+  let drawSeq = 0;            // U1a：draw() 调用序号——认"上一帧还看得到"（连续可见）用
   let lastMarks = [];         // 上一帧的刀光位置（只给测试看：钉住"打起来真画了刀光"）
 
   // ── 163 ①：兵倒下留尸体。只在渲染层记账，不写回 sim ─────────────────
   //   一个兵 200 血、一刀 10 点：掉 20 次才少一个兵，飘 '-10' 比兵消失快 20 倍，
   //   所以飘字默认关，改成地上留一条灰影，读"谁在掉兵"不用看数字。
-  //   兵位顺序由 troop.js 的 cellsOf 固定，减员是尾部消失（已实测 3200→2600）；
-  //   万一哪天变成重排，这里也只按"上一帧这几处没人了"记，不会读错字段。
+  //   U1a（评审 P0-4）：原来拿"这一帧可绘列表变短"当阵亡——兵位踩到水面/桥上会被
+  //   troop.js 的 walkable 裁掉，列表也会变短，满兵过桥就凭空多 3 具尸体（33.35–33.45 秒）。
+  //   现在只用**未经地形裁剪的人数档**（TROOP.troopFill，读当前视角允许看的那份 view）与
+  //   **将领存活**判真实减员；可绘列表只留作"上一次可见坐标"摆放尸体。
+  //   中间断过（离屏、雾、滞后）就不算连续可见：重新建立基线，不记阵亡。
   const CORPSE_TTL = 30000, CORPSE_MAX = 200;
-  const corpses = [];         // {x,y,t0,unitId,menIndex} 世界像素，位置冻结
-  const menPrev = new Map();  // u.id → [{x,y}...] 上一帧这一个簇的兵位
+  const corpses = [];         // {x,y,t0,unitId,menIndex,leader?} 世界像素，位置冻结
+  const menPrev = new Map();  // u.id → {seq,n,led,men:[{x,y,leader}]} 上一帧可见的基线
   const routSeen = new Map(); // u.id → 第一次看到溃退的模拟时刻（散开幅度随时间涨）
   const lastDrawn = new Map(); // u.id → 这一帧实际画出的兵位（只给验收读，不进 sim）
-  function trackMen(u, men, record){
-    if(!record||!u||u.hp<=0){ menPrev.delete(u&&u.id); return; }
-    const was=menPrev.get(u.id);
-    if(was&&men.length<was.length){
-      for(let i=men.length;i<was.length;i++){
-        corpses.push({x:was[i].x,y:was[i].y,t0:fxT0,unitId:u.id,menIndex:i});
-      }
-      if(corpses.length>CORPSE_MAX)corpses.splice(0,corpses.length-CORPSE_MAX);
+  // 兵尸摆放：取上一次可见兵位（不含将）的末尾 loss 个（原设计的"尾部消失"）。
+  function pushBodies(u, was, loss){
+    const bodies = [];
+    for (let i = 0; i < was.length; i++) if (!was[i].leader) bodies.push({ p: was[i], i });
+    const k = Math.min(loss, bodies.length);
+    for (let j = bodies.length - k; j < bodies.length; j++)
+      corpses.push({ x: bodies[j].p.x, y: bodies[j].p.y, t0: fxT0, unitId: u.id, menIndex: bodies[j].i });
+  }
+  function trackMen(u, men, record, view){
+    if (!u) return;
+    if (!record || u.hp <= 0) { menPrev.delete(u.id); return; }   // 不可见/不确定连续可见：丢掉基线
+    const v = view || u;
+    const list = men.map(m => ({ x: m.x, y: m.y, leader: !!m.leader }));
+    const n = TROOP.troopFill ? TROOP.troopFill(v) : Math.max(0, list.filter(m => !m.leader).length);
+    const led = !!(v.leader && v.leader.alive);
+    const prev = menPrev.get(u.id);
+    if (!prev || prev.seq !== drawSeq - 1) {                      // 首见/断过：只建立基线
+      menPrev.set(u.id, { seq: drawSeq, n, led, men: list });
+      return;
     }
-    menPrev.set(u.id,men.map(m=>({x:m.x,y:m.y})));
+    if (prev.led && !led) {
+      // 将领倒下：1 具将尸。将位空出会由兵位补上（15→16 档），按 n 的减少额记兵损时才不被 +1 抵错；
+      // 满兵将亡（15→16）差额为负取 0 → 只记将 1 具，不重复计数。
+      const lm = prev.men.find(m => m.leader);
+      if (lm) corpses.push({ x: lm.x, y: lm.y, t0: fxT0, unitId: u.id, menIndex: prev.men.indexOf(lm), leader: true });
+      const loss = Math.max(0, prev.n - n);
+      if (loss > 0) pushBodies(u, prev.men, loss);
+    } else if (!prev.led && led) {
+      // 将领重新出现/归队：兵数档少一档是将位换回，不是阵亡——只重建基线
+    } else {
+      const loss = Math.max(0, prev.n - n);
+      if (loss > 0) pushBodies(u, prev.men, loss);
+    }
+    if (corpses.length > CORPSE_MAX) corpses.splice(0, corpses.length - CORPSE_MAX);
+    menPrev.set(u.id, { seq: drawSeq, n, led, men: list });
   }
   function drawCorpses(){
     if(!corpses.length)return;
@@ -537,8 +566,8 @@
           show(ok
             ? `已选中主将${u.name}：点地图即移动。`
             : (far
-                ? `${u.name}不在主将视野里，面板上是它最近一次回报的情况。要调它请点名下令，比如「${u.name}去北桥」。`
-                : `${u.name}只能看，不能拖——它不归鼠标直接指挥。要调它请下令，比如「${u.name}去北桥」。`));
+                ? `${u.name}不在主将视野里，面板上是它最近一次回报的情况。要调它请点名下令。`
+                : `${u.name}只能看，不能拖——它不归鼠标直接指挥。要调它请点名下令。`));
         };
         unitList.appendChild(b);
       }
@@ -656,19 +685,63 @@
     const pool=steady.length?steady:alive;
     return Math.round(pool.reduce((s,u)=>s+u.morale,0)/pool.length);
   }
+  // ── 营地情报（U1c）：主地图 / M 键全图 / 小地图 / 悬停 / 战况栏共用的唯一读取口径 ──
+  //   情报来源沿用现有迷雾 S.getFog()：营地中心格在 clear/bright 里＝有可靠情报；
+  //   否则一律「未探明」——不报归属、不报进度、不画进度条、底色用中性色（不泄露实时敌我归属）。
+  //   归属只看 SIM.sites 的 holder（control>=1 蓝、<=-1 红）；progress=|control| 只是进度。
+  //   未持有时百分比与进度条最多 99%：Math.round(0.995*100)=100 不再提前报满。
+  const SITE_COL={
+    mine:   { line:'#8fc0e4', fill:'rgba(71,138,194,.2)',  full:'rgba(71,138,194,.35)', mini:'#8fc0e4' },
+    foe:    { line:'#d99a8c', fill:'rgba(186,89,75,.2)',  full:'rgba(186,89,75,.35)', mini:'#d99a8c' },
+    neutral:{ line:'#e8d99a', fill:'rgba(232,217,154,.16)',full:'rgba(232,217,154,.28)',mini:'#e8d99a' },
+    unknown:{ line:'#9aa095', fill:'rgba(154,160,149,.14)',full:'rgba(154,160,149,.28)',mini:'#9aa095' },
+  };
+  function siteKnown(s){
+    const fog=S.getFog?S.getFog():null;
+    if(!fog)return false;
+    const x=s.x!=null?s.x:Math.round((Number(s.x1)+Number(s.x2))/2);
+    const y=s.y!=null?s.y:Math.round((Number(s.y1)+Number(s.y2))/2);
+    const k=x+','+y;
+    return !!((fog.clear&&fog.clear.has(k))||(fog.bright&&fog.bright.has(k)));
+  }
+  // 一处营地此刻**可以给人看**的状态：known / holder（blue|red|null）/ progress(0..1) /
+  //   pct（未持有 0..99，持有固定 100）/ state（unknown|mine|foe|progress|neutral）/ col（配色）。
+  function siteView(s){
+    const known=siteKnown(s);
+    const holder=known&&(s.holder==='blue'||s.holder==='red')?s.holder:null;
+    const progress=known?Math.max(0,Math.min(1,Number(s.progress)||0)):0;
+    const pct=holder?100:Math.min(99,Math.floor(progress*100+1e-6));
+    const state=!known?'unknown':holder==='blue'?'mine':holder==='red'?'foe':progress>0.02?'progress':'neutral';
+    return {known,holder,progress,pct,state,
+      col:!known?SITE_COL.unknown:holder==='blue'?SITE_COL.mine:holder==='red'?SITE_COL.foe:SITE_COL.neutral};
+  }
+  // 同一状态的文字口径（各界面按自己的长短取用）：未探明 / 我方控制 / 敌方控制 / 控制进度 N%
+  function siteText(v){
+    if(v.state==='unknown')return '未探明';
+    if(v.state==='mine')return '我方控制';
+    if(v.state==='foe')return '敌方控制';
+    if(v.state==='progress')return `控制进度 ${v.pct}%`;
+    return '';
+  }
+
   function updateWar(){
     const blueAlive=S.units.filter(u=>u.hp>0).length, redAlive=S.enemies.filter(e=>e.hp>0).length;
     const blueRouted=S.units.filter(u=>u.hp>0&&u.isRouted).length, redRouted=S.enemies.filter(e=>e.hp>0&&e.isRouted).length;
-    // 战况面板（54）：营地是**分散五处**，胜负只剩主将一条。
-    //   五处逐条列出来，面板会变成一张表，玩家在战斗里不会读——
-    //   所以报"我几处/敌几处 + 争夺中几处 + 最激烈那处几成"。
+    // 战况面板（54/U1c）：营地逐处看太碎，只报"我几处/敌几处/中立几处/未探明几处 + 进度最高那处多少%"。
+    //   统计只认有可靠情报的营地（siteView）：失视的营地不计入我/敌/中立，只计未探明，不泄露实时归属。
+    //   措辞用中性的「控制进度」——数据分不清有人在推进还是撤空回落，不写"最烈/争夺"。
     const wb=S.baseOf('blue'), eb=S.baseOf('red');
     const sites=S.sites||[];
-    const siteMine=sites.filter(s=>s.holder==='blue').length, siteHis=sites.filter(s=>s.holder==='red').length;
-    const siteHot=sites.filter(s=>!s.holder&&s.progress>0).sort((a,b)=>b.progress-a.progress)[0];
+    const sv=sites.map(s=>({s,v:siteView(s)}));
+    const known=sv.filter(o=>o.v.known);
+    const siteMine=known.filter(o=>o.v.holder==='blue').length, siteHis=known.filter(o=>o.v.holder==='red').length;
+    const siteUnknown=sites.length-known.length;
+    const siteHot=known.filter(o=>!o.v.holder&&o.v.progress>0.02).sort((a,b)=>b.v.progress-a.v.progress)[0];
+    const siteParts=sites.length
+      ? [`我 ${siteMine}`,`敌 ${siteHis}`,`中立 ${known.length-siteMine-siteHis}`].concat(siteUnknown?[`未探明 ${siteUnknown}`]:[])
+      : [];
     const siteTxt=sites.length
-      ? `我 ${siteMine} / 敌 ${siteHis} / 中立 ${sites.length-siteMine-siteHis}`
-        +(siteHot?`（最烈 ${siteHot.name} ${Math.round(siteHot.progress*100)}%）`:'')
+      ? siteParts.join(' / ')+(siteHot?`（${siteHot.s.name} 控制进度 ${siteHot.v.pct}%）`:'')
       : '—';
     const baseTxt=b=>!b?'—':(b.owner===b.side?'完好':'失守');
     // 139：有场景时第一行报"这一阶段要干什么"。文案只从 `S.scenario.phases` 取——
@@ -698,7 +771,7 @@
     // 158 D3：兵身随挤压同比缩（d 线提供的 bodyOf，8 → 6.8px）。d 线未合入时回退常量，
     //   两条线谁先合都不影响运行；兵心距由 troop.js 的模板管，这里只管画多大。
     const B = TROOP.bodyOf ? TROOP.bodyOf(u) : TROOP.BODY, men = TROOP.troopMen(u, ax, ay, d);
-    trackMen(u, men, record);
+    trackMen(u, men, record, d);
     // 163 ⑤：溃退散跑与行军步伐只叠在**画出来的兵位**上，不写回 troopMen 的结果。
     //   sim 里仍是一点一条记录。相位用 id+兵位号的哈希，不用 Math.random。
     const routed=!!(d&&d.isRouted)&&!reducedMotion;
@@ -1612,6 +1685,7 @@
   function draw(){
     const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
     fxT0 = fxT;
+    drawSeq++;             // U1a：帧序号（连续可见基线用）
     // 156：本帧帧长＋场景指纹。帧长只用来算"这一帧最多追多少像素"，不参与任何逻辑；
     //   指纹与地形烘图同一个口径（尺寸＋种子），换了图/开了新局就把坐标缓存清掉。
     drawDt = Math.min(DRAW_JOIN.dtCap, Math.max(0.001, (fxT - fxPrevT) / 1000));
@@ -1695,30 +1769,36 @@
       ctx.strokeStyle=overFoe?'rgba(226,114,106,.85)':'rgba(240,220,131,.5)';ctx.lineWidth=1.5;
       ctx.strokeRect(hx+.75,hy+.75,S.TILE-1.5,S.TILE-1.5);ctx.lineWidth=1;
     }
-    // ── 三处目标点（㊺／54）：营地＝宿营地，本营＝士气命门，主将以金/红框在单位里 ──
-    // 营地 **54 起是分散五处**，逐个画。名字只在"已归某方"或"正在争夺"时写出来：
-    //   五处全写名字，在最小缩放（0.8，一屏五分之一个图）下就是一层噪点，反而看不出哪里在打。
+    // ── 三处目标点（㊺／54／U1c）：营地＝宿营地，本营＝士气命门，主将以金/红框在单位里 ──
+    // 营地：底色/标签/进度条全部走 siteView（五处界面同一口径）。
+    //   未探明→灰色+「未探明」，不报归属也不画进度条；已持有写明我方/敌方；
+    //   未持有最多 99%，措辞用中性的「控制进度」（分不清推进还是回落）。
     for(const site of (S.sites||[])){
       const sx=site.x1*S.TILE,sy=site.y1*S.TILE;
       const sw=(site.x2-site.x1+1)*S.TILE,sh=(site.y2-site.y1+1)*S.TILE;
-      const held=site.holder;
-      ctx.fillStyle=held==='blue'?'rgba(71,138,194,.2)':held==='red'?'rgba(186,89,75,.2)':'rgba(232,217,154,.16)';
+      const v=siteView(site), col=v.col;
+      ctx.fillStyle=col.fill;
       ctx.fillRect(sx,sy,sw,sh);
-      ctx.strokeStyle=held==='blue'?'#8fc0e4':held==='red'?'#d99a8c':'#e8d99a';
+      ctx.strokeStyle=col.line;
       ctx.lineWidth=2;ctx.setLineDash([5,4]);ctx.strokeRect(sx+1,sy+1,sw-2,sh-2);ctx.setLineDash([]);ctx.lineWidth=1;
-      if(held||site.progress>0.02){
+      let label='';
+      if(v.state==='unknown')label=`${site.name} · 未探明`;
+      else if(v.state==='mine')label=`${site.name} · 我方控制 · 营内恢复`;
+      else if(v.state==='foe')label=`${site.name} · 敌方控制`;
+      else if(v.state==='progress')label=`${site.name} · 控制进度 ${v.pct}%`;
+      if(label){
         ctx.fillStyle='#f0e5bd';ctx.font=`${10/cam.zoom}px sans-serif`;
         // 显式左对齐：画布上别处（问号/终局大字）会把 textAlign 改成 center，
         //   靠"后面那行会改回来"是运气，不是约定。营地靠边时标签会被裁掉前半截（实测只剩 "91%"）。
         ctx.textAlign='left';
-        ctx.fillText(held?`${site.name} · 营内恢复`:`${site.name} · 争夺 ${Math.round(site.progress*100)}%`,
-          Math.max(2,sx-1),Math.max(11,sy-3));
+        ctx.fillText(label,Math.max(2,sx-1),Math.max(11,sy-3));
       }
-      // 进度条：只用"争夺中"的力度，归谁的颜色。满了（=1）就是整条，读作"这处已经归他"。
-      if(site.progress>0&&!S.result){
+      // 进度条：已知才画；未持有最多 99%（不提前画满），满了（=1，已持有）才整条。
+      if(v.known&&v.progress>0.02&&!S.result){
+        const k=v.holder?1:Math.min(0.99,v.progress);
         ctx.fillStyle='#2a3128';ctx.fillRect(sx+3,sy+sh-7,sw-6,4);
-        ctx.fillStyle=held==='blue'?'#8fc0e4':held==='red'?'#d99a8c':'#e8d99a';
-        ctx.fillRect(sx+3,sy+sh-7,(sw-6)*Math.min(1,site.progress),4);
+        ctx.fillStyle=col.line;
+        ctx.fillRect(sx+3,sy+sh-7,(sw-6)*k,4);
       }
     }
     // 本营：3×3，颜色跟着**此刻的归属**走（丢了就换色，不用读文字）。
@@ -2191,17 +2271,15 @@
         mctx.fillStyle='rgba(10,14,12,.13)';mctx.fill();
       }
     }
-    // 三处目标点在小地图上也要能看见：营地（按控制方染色）+ 双方本营（按归属染色）
-    // 98：**已知泄漏已修** —— 旧写法按 `sys.holder` 真值染色、完全不过迷雾，等于开图。
-    //   现在只有"清晰"格才报归属，其余一律中性色（Q10 薄雾只压敌情，营地归属是敌情）。
+    // 三处目标点在小地图上也要能看见：营地（按可展示状态染色）+ 双方本营（按归属染色）
+    // U1c：统一走 siteView——未探明用中性灰（#9aa095），已知未持中性的黄，我方蓝、敌方红；
+    //   失视的营地不再按真值染色（旧写法只在这里门控过，其余四处会泄露敌占）。
     for(const sys of (S.sites||[])){
-      const ck=(sys.x!=null?sys.x:Math.round((sys.x1+sys.x2)/2))+','+
-               (sys.y!=null?sys.y:Math.round((sys.y1+sys.y2)/2));
-      const known=(fog.clear&&fog.clear.has(ck))||fog.bright.has(ck);
+      const v=siteView(sys);
       // 158：营地只铺 35%（与全图同一档）。原来是实心块，蓝营 #8fc0e4 与己方部队的
       //   #478ac2 同一色系 → 站在营里的部队点整片糊掉（上司原话「小地图上看不见己方部队」）。
       mctx.globalAlpha=.35;
-      mctx.fillStyle=!known?'#e8d99a':sys.holder==='blue'?'#8fc0e4':sys.holder==='red'?'#d99a8c':'#e8d99a';
+      mctx.fillStyle=v.col.mini;
       mctx.fillRect(sys.x1*cw,sys.y1*ch,(sys.x2-sys.x1+1)*cw,(sys.y2-sys.y1+1)*ch);
       mctx.globalAlpha=1;
     }
@@ -2376,9 +2454,14 @@
     for(const b of (S.bases||[]))if(inBox(b,x,y))
       return {name:b.name,note:b.owner==='blue'?'本营 · 我方':'本营 · 已被敌军占着'};
     for(const s of (S.sites||[]))if(inBox(s,x,y)){
-      const st=s.holder==='blue'?'我方控制':s.holder==='red'?'敌方控制'
-        :(s.progress>0.02?`争夺中 ${Math.round(s.progress*100)}%`:'无主');
-      return {name:s.name,note:'营地 · '+st};
+      // U1c：与主地图/全图/小地图/战况栏同一口径；未探明不报归属与进度。
+      const v=siteView(s);
+      const note=v.state==='unknown'?'营地 · 未探明'
+        :v.state==='mine'?'营地 · 我方控制'
+        :v.state==='foe'?'营地 · 敌方控制'
+        :v.state==='progress'?`营地 · 控制进度 ${v.pct}%`
+        :'营地 · 无主';
+      return {name:s.name,note};
     }
     const lm=mapIndex().get(x+','+y);
     if(lm)return {name:lm.name,note:KIND_NOTE[lm.kind]||''};
@@ -2442,15 +2525,17 @@
     const nameBoxes=[];
     const pendingLabels=[];
     const deferLabel=(g,txt,x,y,col)=>{ const b=labelBox(g,txt,x,y); b.col=col; nameBoxes.push(b); pendingLabels.push(b); };
-    // 营地：矩形 + 归属色 + 名字（营地数 3~6，全写名字不会糊）
+    // 营地：矩形 + 可展示状态色 + 名字/状态（U1c 与主地图/小地图/悬停/战况栏同一口径）
     for(const sys of (S.sites||[])){
       const x=mapOX+sys.x1*mapS,y=mapOY+sys.y1*mapS;
       const w=(sys.x2-sys.x1+1)*mapS,h=(sys.y2-sys.y1+1)*mapS;
-      g.fillStyle=sys.holder==='blue'?'rgba(71,138,194,.35)':sys.holder==='red'?'rgba(186,89,75,.35)':'rgba(232,217,154,.28)';
+      const v=siteView(sys), col=v.col;
+      g.fillStyle=col.full;
       g.fillRect(x,y,w,h);
-      g.strokeStyle=sys.holder==='blue'?'#8fc0e4':sys.holder==='red'?'#d99a8c':'#e8d99a';
+      g.strokeStyle=col.line;
       g.lineWidth=1.4;g.setLineDash([4,3]);g.strokeRect(x+1,y+1,w-2,h-2);g.setLineDash([]);g.lineWidth=1;
-      deferLabel(g,sys.name,x+w/2,y-2,'#f0e5bd');
+      const st=siteText(v);
+      deferLabel(g,st?`${sys.name} · ${st}`:sys.name,x+w/2,y-2,'#f0e5bd');
     }
     for(const b of (S.bases||[])){
       const x=mapOX+b.x1*mapS,y=mapOY+b.y1*mapS;
@@ -2630,8 +2715,8 @@
       const far=best.x<vt.x0||best.x>vt.x1||best.y<vt.y0||best.y>vt.y1;
       show(ok
         ? `已选中主将${best.name}：点地图上的空地就过去，点敌军就打它。`
-        : (far?`${best.name}不在主将视野里，面板上只有它最近一次回报的情况。要调它请点名下令，比如「${best.name}去北桥」。`
-              : `${best.name}只能看，不能拖——它不归鼠标直接指挥。要调它请下令，比如「${best.name}去北桥」。`));
+        : (far?`${best.name}不在主将视野里，面板上只有它最近一次回报的情况。要调它请点名下令。`
+              : `${best.name}只能看，不能拖——它不归鼠标直接指挥。要调它请点名下令。`));
       draw();
     };
     mini.addEventListener('click',pickAt);
@@ -2806,7 +2891,7 @@
       const ok=selectUnit(clicked,event.shiftKey);
       show(ok
         ? `已选中主将${clicked.name}：点地图上的空地就过去，点敌军就打它。`
-        : `${clicked.name}只能看，不能拖——它不归鼠标直接指挥。要调它请下令，比如「${clicked.name}去北桥」。`);
+        : `${clicked.name}只能看，不能拖——它不归鼠标直接指挥。要调它请点名下令。`);
       draw();return;
     }
     // 敌军同理：能点的是"这一份情报里的位置"（live / lagged）；残影是旧位置，点它不算锁定
@@ -2874,8 +2959,12 @@
     if(stanceButton.textContent!==label)stanceButton.textContent=label;
     stanceButton.classList.toggle('selected',on);
     stanceButton.disabled=sealedOff||sealedOn;
+    // U1b：不被锁的时候也要把键位写回来（以前写空串，把 index.html 的静态 Q 提示擦掉了）
+    const key=(stanceButton.dataset&&stanceButton.dataset.key)||'Q';
     stanceButton.title=sealedOff?'已发现敌军，这一波不能收队——要收队先脱离接触'
-      :sealedOn?'未预期遇敌，来不及列阵——这一波只能以未列阵打':'';
+      :sealedOn?'未预期遇敌，来不及列阵——这一波只能以未列阵打'
+      :(on?`戒备中（快捷键 ${key}）：再按一次转为常行（未列阵，遇敌算未预期）`
+           :`戒备（快捷键 ${key}）：列阵，遇敌算有预期；代价是精力`);
   }
   stanceButton.addEventListener('click',()=>{
     const live=liveSelection();
@@ -2893,11 +2982,14 @@
     const st=S.followState();
     followButton.classList.toggle('selected',!!st.on);
     followButton.textContent=st.on?(st.count?`领军中 ${st.count}`:'领军中'):'领军';
-    // 161：领军改成"全图"之后，半径是个哨兵值（1e6），不能原样念出来。
-    const scope = st.radius>=1e5 ? '所有部队' : `主将 ${st.radius} 格内的部队`;
+    // U1b：键位与范围都从同一处读——字母取按钮自己的 data-key（E＝领军、F＝冲锋），
+    //   范围取 sim 的 scope 口径（163 起是"主地图一屏"，radius 只是 16 哨兵）。
+    const key=(followButton.dataset&&followButton.dataset.key)||'E';
+    const scope = st.scope==='主地图一屏' ? '主将一屏内（视野里）的部队'
+      : (st.radius>=1e5 ? '所有部队' : `主将 ${st.radius} 格内的部队`);
     followButton.title=st.on
       ? `领军开着：${scope}自动跟上，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离。身边都跟着时再按一次＝关掉。`
-      : `领军（快捷键 F）：开启后${scope}自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
+      : `领军（快捷键 ${key}）：开启后${scope}自动跟随主将行动，主将冲锋时一起冲；语音/打字点名叫到谁，谁就脱离`;
   }
   if(followButton)followButton.addEventListener('click',()=>{
     // 161：按下＝"从现在起跟我走"，不是"把开关取反"。取反的写法在"已经开着、
@@ -2918,9 +3010,11 @@
     const label=p==='sortie'?'出击':'坚守';
     if(btn.textContent!==label)btn.textContent=label;
     btn.classList.toggle('selected',p==='sortie');
+    // U1b：键位取按钮自己的 data-key（W），不再靠静态 title 或另抄一份
+    const key=(btn.dataset&&btn.dataset.key)||'W';
     btn.title=p==='sortie'
-      ? '领军部队现在是出击：看见视野内敌人就压上去，追到看不见为止。点一下转坚守。'
-      : '领军部队现在是坚守：不主动向视野内敌人移动，只在射程内还击。点一下转出击。';
+      ? `领军部队现在是出击（快捷键 ${key}）：看见视野内敌人就压上去，追到看不见为止。点一下转坚守。`
+      : `领军部队现在是坚守（快捷键 ${key}）：不主动向视野内敌人移动，只在射程内还击。点一下转出击。`;
   }
   const postureButton=document.getElementById('postureButton');
   if(postureButton)postureButton.addEventListener('click',()=>{
@@ -3062,7 +3156,123 @@
     if(btn.textContent!==label)btn.textContent=label;
   });
 
+  // ── U1b：开屏示范 / 帮助文案按当前地图、关卡与按键数据现填 ─────────────
+  //   index.html 里的静态字只作兜底；目标、援军数、固定图名、营地说明、示例与快捷键
+  //   都在这里从 SIM.scenario / MAP_REGISTRY / S.sites / S.BRIDGES / 按钮 data-key 取，
+  //   不另抄一份硬编码表（改图或改键时这里跟着变）。
+  function escCopy(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+  function mapInfoNow(){
+    const scn=S.scenario;
+    if(!scn||!scn.id)return null;
+    try{const reg=globalThis.MAP_REGISTRY,m=reg&&reg[scn.id];
+      if(m&&typeof m.info==='function')return m.info();}catch(_){}
+    return {id:scn.id,name:scn.name||'',phases:scn.phases||[]};
+  }
+  function introExample(){
+    // 以当前局实际编成为准：有将名（u.person）才点将，没有就退回通用兵种示例。
+    const byGroup=new Map();
+    for(const u of (S.units||[])){
+      const k=u.group||u.id; let g=byGroup.get(k);
+      if(!g){g={role:'',person:null,x:0,y:0,n:0};byGroup.set(k,g);}
+      if(u.role==='commander'||u.role==='leader'){g.role=u.role;g.person=u.person||null;}
+      g.x+=u.x;g.y+=u.y;g.n++;
+    }
+    const groups=[...byGroup.values()];
+    const named=groups.filter(g=>g.person);
+    const cmdGroup=groups.find(g=>g.role==='commander')||null;
+    const commander=(cmdGroup&&cmdGroup.person)||null;
+    const deputies=groups.filter(g=>g!==cmdGroup&&g.person&&g.person!==commander);
+    const scn=S.scenario, ph=scn&&Array.isArray(scn.phases)?scn.phases:[];
+    const capture=ph.some(p=>Array.isArray(p.camps)&&p.camps.length>0);
+    const sites=(S.sites||[]).map(s=>({id:s.id,name:s.name,cx:(Number(s.x1)+Number(s.x2))/2,cy:(Number(s.y1)+Number(s.y2))/2}))
+      .filter(s=>s.name&&isFinite(s.cx)&&isFinite(s.cy));
+    const nearest=(list,g)=>{const gx=g.x/g.n,gy=g.y/g.n;return list.slice().sort((a,b)=>((a.cx-gx)**2+(a.cy-gy)**2)-((b.cx-gx)**2+(b.cy-gy)**2))[0];};
+    const br=(S.BRIDGES||[]).filter(b=>b&&b.name&&isFinite(b.cx));
+    let gen=null, dest=null, ex=null;
+    if(named.length&&deputies.length){
+      const dg=deputies.find(g=>g.person==='张飞')||deputies[0];
+      gen=dg.person;
+      let camps=null;
+      if(capture){
+        const ids=new Set(); for(const p of ph) for(const id of (p.camps||[])) ids.add(id);
+        camps=sites.filter(s=>!ids.size||ids.has(s.id));
+        if(!camps.length)camps=sites;
+      }
+      if(capture&&camps.length){const s=nearest(camps,dg);dest=s&&s.name;}
+      else if(br.length){dest=br.slice().sort((a,b)=>b.cx-a.cx)[0].name;}
+      else if(sites.length){const s=nearest(sites,dg);dest=s&&s.name;}
+      if(gen&&dest)ex=`${gen}去${dest}`;
+    }
+    if(!ex){ex='枪兵队和骑兵队去北桥';gen=null;dest='北桥';}
+    const cmd2=gen&&dest?`${gen}先去${dest}再驻守`:(ex==='枪兵队和骑兵队去北桥'?'枪兵队先去北桥再驻守':'全军戒备');
+    const alt=gen&&dest?`不用全军，${gen}去${dest}就行`:'只要枪兵队乙去北桥';
+    const boundary=named.length&&commander
+      ? (deputies.length
+          ? `你是${commander}：点地移动本部，领军带上一屏内的部队；${deputies.map(g=>g.person).join('、')}部不归鼠标直接指挥，要点名下令（如「${ex}」）。`
+          : `你是${commander}：鼠标直接指挥主将本部，其它部队要点名下令。`)
+      : `鼠标只直接指挥主将本部（点地移动、点敌攻击）；其它部队点了只能看，请用文字或语音点名下令。`;
+    const mapName=(()=>{const info=mapInfoNow();return (info&&info.name)||(scn&&scn.name)||'程序生成的随机图';})();
+    return {ex,cmd2,alt,boundary,mapName,named:named.length>0,hasScenario:!!(scn&&scn.id),dest};
+  }
+  function wireCopy(){
+    const ex=introExample();
+    // 开屏列表示例（桌面/手机同一句，按当前地图填）
+    const setT=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t;};
+    setT('introExDesk',ex.ex);
+    setT('introExMob',ex.ex);
+    // 开屏同屏简报（U1b）：地图身份（生成图没有本局任务块，这里补上）+ 示例 + 手控边界。
+    //   单独一块 #introBrief，不去改 main.js 写的 #introGoal（main 在 UI.boot 之后才填它）。
+    const brief=document.getElementById('introBrief');
+    if(brief){
+      const scn=S.scenario, ph=scn&&Array.isArray(scn.phases)?scn.phases:null;
+      const idLine=(scn&&scn.id&&ph&&ph.length)?''
+        :`<b>本图 · ${escCopy(ex.mapName)}${ex.named?'':'（无将名）'}</b>｜`;
+      brief.innerHTML=idLine+`示例：「${escCopy(ex.ex)}」（只下令前往，不保证占下；到位后要不要驻守由你决定）`
+        +'<br>'+escCopy(ex.boundary);
+      brief.hidden=false;
+    }
+    // 帮助：目标、固定图、营地、文字命令示例、快捷键
+    const setH=(id,h)=>{const el=document.getElementById(id);if(el)el.innerHTML=h;};
+    const scn=S.scenario, ph=scn&&Array.isArray(scn.phases)?scn.phases:null;
+    if(ph&&ph.length){
+      setH('helpGoal',`本图「${escCopy(scn.name||ex.mapName)}」分步目标：`+ph.map((p,i)=>
+        `第 ${i+1} 步 ${escCopy(p.title)}——${escCopy(p.goal)}`).join('；'));
+    }else{
+      setH('helpGoal','本图没有关卡任务，按一般条件判定');
+    }
+    if(scn&&scn.id){
+      setH('helpMapLine',`本图固定为「${escCopy(ex.mapName)}」（${S.COLS}×${S.ROWS} 格，不随种子变）：点页头「系统」→「再来一局」就是这一张重开；要看程序生成的随机图用 <code>?map=gen</code> ＋ <code>&amp;seed=数字</code> 固定。`);
+    }else{
+      setH('helpMapLine',`当前是程序生成的随机图（<code>?map=gen</code>）：点页头「系统」→「再来一局」重开；加 <code>&amp;seed=数字</code> 可固定同一张图。`);
+    }
+    const sites=(S.sites||[]).map(s=>s.name).filter(Boolean);
+    const siteBase=sites.length?`营地（${escCopy(sites.join('／'))}）：控住后营内缓慢回血回气；`:'营地：控住后营内缓慢回血回气；';
+    const capPhase=ph&&ph.find(p=>Array.isArray(p.camps)&&p.camps.length);
+    if(capPhase){
+      const campNames=capPhase.camps.map(id=>{const s=(S.sites||[]).find(x=>x.id===id);return s?s.name:id;}).join('、');
+      setH('helpSitesLegend',siteBase+`<b>本局第 ${ph.indexOf(capPhase)+1} 步要求 ${escCopy(campNames)} 同时占满</b>（人一撤控制度就回落）`);
+    }else if(scn&&scn.id){
+      setH('helpSitesLegend',siteBase+'本局只作驻扎回血，不作通关条件');
+    }else{
+      setH('helpSitesLegend',siteBase+'是否算胜利目标看本局任务');
+    }
+    setT('helpCmdEx1',ex.ex);
+    setT('helpCmdEx2',ex.cmd2);
+    setT('helpCmdEx3',ex.alt);
+    const keys=[];
+    try{
+      const btns=document.querySelectorAll?document.querySelectorAll('button[data-key]'):[];
+      for(let i=0;i<(btns?btns.length:0);i++){
+        const b=btns[i],k=b&&b.dataset&&b.dataset.key; if(!k)continue;
+        const label=String(b.textContent||'').trim();
+        if(label)keys.push(`${k} ${label}`);
+      }
+    }catch(_){}
+    setH('helpKeys',keys.length?`快捷键：${escCopy(keys.join(' / '))}`:'快捷键：Q 戒备 / W 出击 / E 领军 / F 冲锋');
+  }
+
   function boot(){
+    wireCopy();
     resetCamera();         // 开局：画面落在主将身上（62 起这是唯一的取景方式）
     camFromQuery();        // 截图验收可指定取景，生产页面没有这个参数
     // 129：先把已有日志当成"看过"，再把带语音窗的渲染挂上去——
@@ -3116,7 +3326,7 @@
     // 160 U3：箭在飞也算"还有东西在动"，否则两帧之间箭会冻在半空（同一个坑，见 README ⑤）。
     fxBusy:()=>floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
     // 163 ①：只给验收读的展示账（世界坐标、生成时刻），不参与任何判定
-    corpses:()=>corpses.map(c=>({x:Math.round(c.x),y:Math.round(c.y),t:Math.round(c.t0),unitId:c.unitId,menIndex:c.menIndex})),
+    corpses:()=>corpses.map(c=>({x:Math.round(c.x),y:Math.round(c.y),t:Math.round(c.t0),unitId:c.unitId,menIndex:c.menIndex,leader:!!c.leader})),
     floaterCount:()=>floaters.length,
     stuckArrows:()=>stuckArrows.map(a=>({x:Math.round(a.x),y:Math.round(a.y),t:Math.round(a.t0)})),
     // 163 ⑤：这一帧实际画出的兵位，与 TROOP.troopMen 原值对照量散开/步伐

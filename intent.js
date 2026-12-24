@@ -304,7 +304,12 @@
         unsupported:(cmd.unsupported||[]).slice()});
       const second=Object.assign({},cmd,{ops:null,
         unsupported:(cmd.unsupported||[]).slice()});
-      return {steps:[stepOf(first),stepOf(second)]};
+      const plan={steps:[stepOf(first),stepOf(second)]};
+      // C1R：只有**单条命令内部展开**的同主体、同站点 MOVE→CAPTURE 才带这个标记。
+      //   显式两段（"张飞去北营，再占领西营"）走 planOfSteps，不会带上它——
+      //   快照层仍摊成两段给表示/断言语义，执行层凭这个标记决定能不能折叠成一次调度。
+      if(cmd.action==='CAPTURE')plan.opsSingle='CAPTURE';
+      return plan;
     }
     return {steps:[stepOf(cmd)]};
   }
@@ -623,6 +628,100 @@
   //   所以「守在那儿」「继续」「追上他」全都接不住。
   // 三条边界：**只有 c 写**、d 不感知、b 只读且拿浅拷贝视图（`ctxView()` 每次现拼）。
   let taskSeq=0;
+  const coverLinks=new Map();
+  function coverTask(ids,afterSeq=0){
+    const t=[...CTX.taskings].reverse().find(t=>t.phase!=='superseded'&&t.phase!=='lost'
+      &&t.seq>afterSeq&&t.units.some(id=>ids.includes(id)));
+    if(!t||!['MOVE','CAPTURE'].includes(t.kind)||!t.dest)return null;
+    if(t.phase==='issued'||(t.phase==='paused'&&t.kind!=='CAPTURE'))return null;
+    if(t.kind==='CAPTURE'){
+      if(!t.dest.siteId)return null;
+      return {taskId:t.id,kind:t.kind,destination:{siteId:t.dest.siteId},phase:t.phase==='done'?'done':'active'};
+    }
+    if(!Number.isFinite(t.dest.x)||!Number.isFinite(t.dest.y))return null;
+    return {taskId:t.id,kind:t.kind,destination:{x:Math.round(t.dest.x),y:Math.round(t.dest.y)},phase:t.phase==='done'?'done':'active'};
+  }
+  function syncCovers(){
+    if(!coverLinks.size||!api?.sim?.getTaskCover)return;
+    syncPhase();
+    for(const [id,link] of coverLinks){
+      const state=api.sim.getTaskCover(id);
+      if(state.state==='ended'){coverLinks.delete(id);continue;}
+      const task=coverTask(link.protectedIds,link.afterSeq), signature=JSON.stringify(task);
+      if(signature!==link.signature){
+        const previous=JSON.parse(link.signature);
+        if(task?.phase==='done'&&previous?.taskId!==task.taskId){
+          const bind=api.sim.updateTaskCover(id,{...task,phase:'active'});
+          if(bind.reason)continue;
+        }
+        const result=api.sim.updateTaskCover(id,task);
+        if(!result.reason)link.signature=signature;
+      }
+    }
+  }
+  function stopCoversFor(ids,reason){
+    for(const [id,link] of coverLinks){
+      if(link.coverIds.some(u=>ids.includes(u))){
+        api.sim.cancelTaskCover(id,reason);coverLinks.delete(id);
+      }
+    }
+  }
+  function coverUnits(word){
+    const c=U.parse(word).cmd;
+    const ids=c.explicitNamed?.unitIds?.length?c.explicitNamed.unitIds:
+      c.explicitNamed?.leaderId?[c.explicitNamed.leaderId]:c.explicitCollective?['ALL']:[];
+    return expandGroups(cmdResolveUnits({unitIds:ids,unsupported:[]}),{unsupported:[]})
+      .filter(u=>u.hp>0&&!u.isRouted&&u!==api.sim.commander);
+  }
+  function submitCover(src,subject,target,prior){
+    const sim=api.sim, ui=api.ui;
+    const covers=coverUnits(subject);
+    let protectedUnits=[];
+    if(/^(他|他们|他们俩|该部)$/.test(target)){
+      syncPhase();
+      const focus=CTX.focus;
+      if(focus&&focus.phase!=='superseded'&&focus.phase!=='lost'){
+        const units=focus.units.map(simUnit).filter(unitAlive);
+        if(new Set(units.map(u=>u.group||u.id)).size===1)protectedUnits=units;
+      }
+    }else if(target)protectedUnits=coverUnits(target);
+    if(!protectedUnits.length){
+      const c={action:'FOLLOW',unitIds:covers.map(u=>u.id),__missing:'cover',unsupported:[]};
+      cmdClarify(c,'掩护谁？',src);
+      cmdPending.coverSubject=subject;
+      cmdLogCommit({at:sim.simTime,text:src,status:'CLARIFY',interp:'',feedback:'掩护谁？'});
+      ui.flush();return;
+    }
+    const ids=protectedUnits.map(u=>u.id);
+    const eligible=covers.filter(u=>!ids.includes(u.id)&&!inCommanderCoverGroup(u));
+    if(!eligible.length){
+      const feedback='无法掩护自己，或没有可受令的掩护部队。';
+      emit(src,feedback);cmdLogCommit({at:sim.simTime,text:src,status:'FAILED',interp:'',feedback});ui.flush();return;
+    }
+    syncPhase();
+    const failedPrior=prior&&!['EXECUTED','PARTIAL'].includes(prior.status);
+    const afterSeq=failedPrior?taskSeq:0;
+    const task=failedPrior?null:coverTask(ids);
+    const r=sim.orderTaskCover(eligible.map(u=>u.id),ids,task);
+    if(r.coverId&&r.acceptedIds.length){
+      coverLinks.set(r.coverId,{coverIds:r.acceptedIds.slice(),protectedIds:ids,afterSeq,signature:JSON.stringify(task)});
+    }
+    const who=r.acceptedIds.map(simUnit).filter(Boolean);
+    const targetName=adj()?.grp(protectedUnits)||protectedUnits.map(u=>u.name).join('、');
+    const whoName=adj()?.grp(who)||who.map(u=>u.name).join('、');
+    const stateText={guarding:'正在就近警戒',advancing:'正在前出掩护',engaging:'正在迎敌',perimeter:'正在营外警戒'};
+    const coverFeedback=who.length
+      ?`${whoName}已受令掩护${targetName}。${stateText[r.state]||''}`
+      :(r.reason||'没有部队接受掩护命令。');
+    const feedback=failedPrior?`前令未下达：${prior.feedback||'任务未执行'}；${coverFeedback}`:coverFeedback;
+    lastIntents.push({act:'TASK_COVER',ids:r.acceptedIds.slice(),protectedIds:ids,task,coverId:r.coverId});
+    emit(src,feedback);
+    cmdLogCommit({at:sim.simTime,text:src,status:who.length?(who.length<eligible.length?'PARTIAL':'EXECUTED'):'FAILED',interp:feedback,feedback});
+    ui.flush();
+  }
+  function inCommanderCoverGroup(u){
+    return u===api.sim.commander||!!(u.group&&u.group===api.sim.commander?.group);
+  }
   const CTX={taskings:[],focus:null};
   // 会变成"一件事"的动作。REPORT/STOP 不算：前者是问话，后者是收摊（它要清掉任务，不是新建）。
   const TASK_KINDS=['MOVE','DEFEND','ATTACK','CAPTURE','RALLY','STANCE_ON','STANCE_OFF','RETREAT','FOLLOW','GUARD_ME'];
@@ -631,6 +730,32 @@
   const TASK_STICKY=['STANCE_ON','STANCE_OFF','FOLLOW','GUARD_ME'];
   function simUnit(id){return api.sim.units.find(u=>u.id===id)||null;}
   function unitAlive(u){return !!u&&u.hp>0&&!u.isRouted;}
+  // C1：占领据点只认 sim.sites 里的真实站点（ID / holder / control）。
+  //   地标别名与默认据点（OBJ）在这里映射到真实站点；查不到就返回 null，由调用方追问，
+  //   不给任意 MOVE 猜占领意图，也不许拿坐标矩形代替站点的实际控制。
+  function siteById(sim,id){
+    const sites=(sim&&sim.sites)||[];
+    return id?sites.find(s=>s.id===id)||null:null;
+  }
+  function captureSiteOf(sim,lm,locId){
+    if(!sim||!sim.sites||!sim.sites.length)return null;
+    const id=(lm&&lm.id)||locId;
+    const byId=siteById(sim,id);
+    if(byId)return byId;
+    if(lm){
+      const byName=sim.sites.find(s=>s.name===lm.name);
+      if(byName)return byName;
+      const cx=Math.round(lm.x),cy=Math.round(lm.y);
+      if(Number.isFinite(cx)&&Number.isFinite(cy)){
+        const byRect=sim.sites.find(s=>cx>=s.x1&&cx<=s.x2&&cy>=s.y1&&cy<=s.y2);
+        if(byRect)return byRect;
+      }
+    }
+    return null;
+  }
+  function siteCapturedByBlue(sim,site){
+    return !!(site&&site.holder==='blue'&&site.control>=1);
+  }
   // phase 的**唯一**推导点（契约 §3.2）。判据全部读 d 层事实，不用时钟——
   //   66 定的时间纪律是"只有一条时间路径"，再引入一套倒计时就是第二套真相。
   //   也不许有 expired：只有"办完了"和"没了"。
@@ -648,6 +773,19 @@
         const foe=t.foe?api.sim.enemies.find(e=>e.id===t.foe):null;
         t.phase=(foe&&foe.hp>0)?(engaged?'engaged':'moving'):'done';
         continue;
+      }
+      // C1：占领任务的完成只认指定营地我方实际控制（SIM.sites 的 ID/holder/control）。
+      //   不看 progress 绝对值，也不看"全员距中心 1.5 格"——那是到达，不是占领完成。
+      //   敌方已占满、部队受阻或阵亡都不能算完成，也不积压为稍后误执行的计划。
+      if(t.kind==='CAPTURE'){
+        const sid=t.dest&&(t.dest.siteId||t.dest.id);
+        const site=siteById(api.sim,sid);
+        if(site){
+          if(siteCapturedByBlue(api.sim,site)){t.started=true;t.phase='done';continue;}
+          if(moving){t.started=true;t.phase=engaged?'engaged':'moving';continue;}
+          if(engaged||site.holder==='red'){t.phase='engaged';continue;}
+          t.phase=t.started?'paused':'issued';continue;
+        }
       }
       if(moving){t.started=true;t.phase=engaged?'engaged':'moving';continue;}
       if(engaged){t.phase='engaged';continue;}
@@ -675,9 +813,12 @@
     if(i<0)return;
     const ids=list.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id);
     if(!ids.length)return;
+    stopCoversFor(ids,'掩护部队已接到新令');
     for(const t of CTX.taskings)
       if(TASK_FINAL.indexOf(t.phase)<0&&t.units.some(id=>ids.indexOf(id)>=0))t.phase='superseded';
-    const dest=lm?{type:'place',id:lm.id,x:lm.x,y:lm.y}:(cmd.locId?{type:'place',id:cmd.locId}:null);
+    const site=cmd.action==='CAPTURE'?captureSiteOf(api.sim,lm,cmd.locId):null;
+    const dest=lm?{type:'place',id:site?site.id:lm.id,x:lm.x,y:lm.y,siteId:site?site.id:null}
+      :(cmd.locId?{type:'place',id:cmd.locId,siteId:site?site.id:null}:null);
     const t={id:'T'+(++taskSeq),seq:taskSeq,kind:cmd.action,units:ids,
       dest:dest,foe:cmd.foeId||null,phase:'issued',
       src:{text:src||'',logN:CMD_LOG.length},
@@ -690,6 +831,7 @@
   }
   // 撤销/取消时把受影响的任务标掉：不清掉的话，下一句「继续」会把它复活（契约 §3.6）。
   function dropTasks(ids){
+    stopCoversFor(ids,'掩护部队任务已取消');
     for(const t of CTX.taskings)
       if(TASK_FINAL.indexOf(t.phase)<0&&t.units.some(id=>ids.indexOf(id)>=0))t.phase='superseded';
   }
@@ -885,6 +1027,33 @@
   function submitText(raw, opts){
     const src=(raw||'').trim();
     if(!src)return;
+    if(api.sim.orderTaskCover){
+      if(/^取消掩护[。！!]*$/.test(src)){
+        for(const id of coverLinks.keys())api.sim.cancelTaskCover(id,'玩家取消掩护');
+        coverLinks.clear();
+        const feedback='已取消掩护。';
+        emit(src,feedback);cmdLogCommit({at:api.sim.simTime,text:src,status:'CANCELLED',interp:feedback,feedback});
+        api.ui.flush();return;
+      }
+      const cover=src.match(/^(.*?)掩护(.*?)[。！!]*$/);
+      if(cover){
+        const parts=cover[1].split(/[，,；;]/);
+        const subject=parts.pop().trim();
+        let prior=null;
+        if(parts.length){submitText(parts.join('，'),opts);prior=CMD_LOG.at(-1);}
+        if(subject){submitCover(src,subject,cover[2].trim(),prior);return;}
+      }
+      if(cmdPending?.cmd.__missing==='cover'){
+        const next=U.parse(src).cmd;
+        if(next.action&&(next.explicitNamed||next.explicitCollective)){
+          cmdClearPending();
+        }else{
+        const subject=cmdPending.coverSubject, original=cmdPending.src;
+        cmdClearPending();
+        submitCover(original+'（补充：'+src+'）',subject,src);return;
+        }
+      }
+    }
     const sim=api.sim,ui=api.ui;
     // 172：每条新提交从空意图/空段摘要开始（多段下发由 issueCommand 逐段 push）。
     lastIntents=[];lastSegments=null;
@@ -1036,16 +1205,17 @@
       //   58 起从 hasActionWord 放宽到 looksLikeCommand：短口令（"冲""跟我来""向左"）
       //   没有正规动作词，但玩家显然在下令；判成"补充没听懂"等于把他的命令吃掉。
       //   "原地/待命"在 looksLikeCommand 里被排除——它们是追问地点时最该被当答案接住的词。
-      // 171/172：打断旧追问的判据用**原话点名**，不用 U.parse 的 leaderId——后者先过
-      //   resolveEllipsis，会把上一批主语补进「守住」这类短令，于是被当成新命令冲掉追问。
-      //   复现：「张飞往西过桥」被问"哪座桥"后说「张飞到我这来」——原话点名张飞→打断、走 FOLLOW；
-      //   对照「守住」「西北桥」「1」原话没点名→当补充，不改派也不冲掉追问。
+      // c/B1b：打断旧追问只看 b 给的**原话显式来源字段**（省略还原之前），不看补全后的
+      //   leaderId/unitIds——后者会把上一批主语补进「守住」这类短令，于是被误判成新命令。
+      //   explicitNamed（原话点名）／explicitCollective（显式集体主语）／explicitFoe（原话敌方目标）
+      //   任一非空，且这句话本身是个命令 → 退出旧追问、按新命令解释，不再走"补充"路径。
+      //   对照：「1」「西北桥」「取消」与普通补充回答原话都没带这些显式字段，保持旧用途。
       let np=null;try{np=U.parse(src).cmd;}catch(_){}
-      const rawNamed=namedLeaderInRaw(src);
-      if(rawNamed&&np&&np.action){
+      const spokenSubj=!!(np&&(np.explicitNamed||np.explicitCollective));
+      const spokenFoe=!!(np&&(np.explicitFoe||np.foeNeedsBranch));
+      if((spokenSubj||spokenFoe)&&((np&&np.action)||U.looksLikeCommand(t))){
         cmdClearPending();dispatchOrClarify(src,false);return;
       }
-      if(rawNamed&&U.looksLikeCommand(t)){cmdClearPending();dispatchOrClarify(src,false);return;}
       const missing=cmdPending.cmd.__missing;
       // 172：多段里 complete:false 的裸主语段（缺的是动作）——把挂起段的主语和回答拼回去
       //   当一条新命令走完整链路（「张飞」+「去西营」→「张飞去西营」）。
@@ -1060,6 +1230,28 @@
         const row=CMD_LOG[CMD_LOG.length-1];
         if(row&&CMD_LOG.length>before){row.text=src;row.followUp=true;row.mergedFrom=orig;}
         if(rest.length)askNextIncomplete(rest,orig);
+        ui.flush();return;
+      }
+      // FOLLOW 追问的是"被跟随者"：按选项或点名填 followId，原主语照旧重走，
+      //   不走 extractAnswer 的敌军槽（那会把回答塞进 foeId）。
+      if(missing==='follow'){
+        const c=cmdPending.cmd,orig=cmdPending.src,q=cmdPending.question;
+        const num=U.numberAnswer(t);
+        let fid=(num&&cmdPending.options&&cmdPending.options[num-1])?cmdPending.options[num-1].id:null;
+        if(!fid){
+          const p=U.parse(src).cmd;
+          if(p&&p.explicitNamed&&p.explicitNamed.leaderId)fid=p.explicitNamed.leaderId;
+        }
+        cmdClearPending();
+        if(!fid){
+          tell(`没听懂跟随谁。${q}`);
+          cmdLogCommit({at:sim.simTime,text:src,status:'FAILED',interp:'',feedback:`补充没听懂：${q}`});
+          ui.flush();return;
+        }
+        c.followId=fid;
+        const out=execPlan(planOf(c),`${orig}（补充：${src}）`,{followUp:true});
+        cmdLogCommit({at:sim.simTime,text:src,status:out.status,interp:out.interp,
+          feedback:out.feedback,followUp:true,mergedFrom:orig});
         ui.flush();return;
       }
       // 62：矛盾类追问**没有缺的槽**（missing=null，见 b 层 selfConflict）。
@@ -1368,6 +1560,13 @@
   }
   const ARRIVED_STATES=['待命','驻守','集结待命','埋伏'];
   function stepArrived(st){
+    // C1：CAPTURE 段的"完成"是指定营地归我方（holder=blue 且 control>=1），
+    //   不是全员驻守到位；否则「占领后再…」会在营地还没占满时提前解锁。
+    const cmd=st&&st.cmd;
+    if(cmd&&cmd.action==='CAPTURE'){
+      const site=captureSiteOf(api.sim,null,cmd.locId);
+      return siteCapturedByBlue(api.sim,site);
+    }
     const list=stepUnits(st).filter(u=>u.hp>0);
     if(!list.length)return true;
     return list.every(u=>!u.isRouted&&!u.path.length&&ARRIVED_STATES.includes(u.state));
@@ -1436,6 +1635,7 @@
   }
   function tickQueue(){
     if(!api||!api.sim)return;
+    syncCovers();
     if(api.sim.result){dropQueue(null);return;}
     const q=activeQueue;
     if(!q)return;
@@ -1600,7 +1800,20 @@
     //   `opt.explicit` ＝ 这张计划的每一段都是**玩家自己明说的几件事**（组合句），
     //   它们各自都要真发生一次，不能压成"最后那件事"。与 ops 那种"一句话隐含的阶段"
     //   是两种东西：前者是玩家的两句话，后者是一句话的两个阶段。
-    const split=opt.explicit?(steps.length>1):steps.some((st,k)=>k>0&&(st.when||isSwitchStep(st)));
+    // C1/C1R：只折叠**单条命令内部展开**的同主体、同站点 MOVE→CAPTURE（plan.opsSingle 标记）。
+    //   「张飞占领西营」这一句的两段由同一 cmd 复制而来（同主语、同 locId），d 层一次
+    //   groupAssign 带真实 captureSiteId 走过去并进圈，前段没有独立时序可丢。
+    //   显式多段（「张飞去北营，再占领西营」「张飞去西营，到了就占下来」）是玩家的两件事：
+    //   压成最后一段会把前段目的地与主语一起丢掉，退回按"当前画面"兜底→误派六支。必须按段放行，
+    //   第二段由 pinPlan 用第一段实际受令者继承主语。
+    const sameSubj=(a,b)=>JSON.stringify(a.unitIds||[])===JSON.stringify(b.unitIds||[])
+      &&(a.leaderId||null)===(b.leaderId||null)&&!!a.allDeputies===!!b.allDeputies;
+    const captureCollapse=plan.opsSingle==='CAPTURE'&&steps.length===2
+      &&steps[0].cmd&&steps[0].cmd.action==='MOVE'&&steps[1].cmd&&steps[1].cmd.action==='CAPTURE'
+      &&!steps[1].when&&!steps[1].now
+      &&!!steps[0].cmd.locId&&steps[0].cmd.locId===steps[1].cmd.locId
+      &&sameSubj(steps[0].cmd,steps[1].cmd);
+    const split=!captureCollapse&&(opt.explicit?(steps.length>1):steps.some((st,k)=>k>0&&(st.when||isSwitchStep(st))));
     if(!split){
       const last=steps[steps.length-1];
       const out=last.cmd?issueCommand(last.cmd,src):issueStep(last,src);
@@ -1874,6 +2087,19 @@
       api.ui.flush();
     }
     function runIssued(){
+      // 空动作（b 只解出主语/目标，没解出动作，如「赵云队」「张飞」「1」单说）：
+      //   不落到 cmdValidate 报"这个动作没有执行方式（null）"——那是内部空值，不是玩家能修的话。
+      //   改成正常追问动作，并把原话主语挂成 subjectText，下一句补动作时拼回去重走。
+      if(!parsed.cmd.action){
+        parsed.cmd.__missing='action';
+        const q=parsed.assistantQuestion
+          ||'要部队做什么？可以说：移动 / 攻击 / 驻守 / 占领 / 集结 / 撤退 / 戒备 / 常行 / 停止 / 报告。';
+        cmdClarify(parsed.cmd,q,src,parsed.options);
+        cmdPending.subjectText=(parsed.cmd.explicitNamed&&parsed.cmd.explicitNamed.raw)
+          ||(parsed.cmd.explicitCollective&&parsed.cmd.explicitCollective.raw)||'';
+        cmdLogCommit({at:sim.simTime,text:src,status:'CLARIFY',interp:'',feedback:q,followUp});
+        api.ui.flush();return;
+      }
       if(activeQueue&&!followUp)parsed.cmd.unsupported.push('新命令已取消此前的排队步骤');
       // 96：单条命令也先摊成 plan 再执行（一段＝一次下发，两段＝排队）。
       //   以前这里直接 `issueCommand(cmd)`——b 层说了"这条命令是两件事"，产品仍只做一次下发。
@@ -2125,19 +2351,26 @@
       emit(src,msg);
       return {status:'FAILED',interp:'',feedback:msg,violation:bad};
     }
+    if(cmd.action==='FOLLOW'&&!cmd.followId&&!cmd.followAnchor&&cmd.explicitNamed?.spans){
+      const spans=cmd.explicitNamed.spans;
+      if(spans.length===2){
+        cmd.leaderId=spans[0].id;
+        cmd.followId=spans[1].id;
+      }else if(spans.length===1&&cmd.explicitCollective){
+        cmd.followId=spans[0].id;cmd.leaderId=null;cmd.unitIds=['ALL'];
+      }
+    }
     // 166：b 只交「哪位将」（`leaderId`）与「全部副将」（`allDeputies`），**不认识部队结构**；
     //   把它翻成执行主语是 c 的唯一接口。合并当天实测：这一段原来不存在——b 给了 leaderId、
     //   c 只读 unitIds（而 b 已经清空它），于是「张飞去北桥」按"画面内全部"执行成 8 支。
     //   参数也各写各的：两条线的探针都绿，因为各自造了各自形状的数据。
     //   放在 cmdValidate 之后：上面那道只管"id 在不在表里"，主语归一属于执行层的事。
     if(cmd.leaderId && !(cmd.unitIds||[]).length){
-      // 「全军跟着张飞」这类：真正的宾语是**那位将**（b 只交了 leaderId，被跟随者字段空着），
-      //   执行者是"全军"（两员副将）。不补这一条，FOLLOW 会退化成"只点名了被跟随者"，
-      //   回一句「护卫这事得说两头」——而玩家明明说了两头。
-      //   「张飞跟着我」不带这一条：锚点是主将本人（followAnchor），主语才是那位将。
-      if(cmd.action==='FOLLOW' && !cmd.followAnchor){
-        cmd.followId=cmd.leaderId;
-        cmd.unitIds = cmd.allDeputies ? ['ALL'] : [cmd.leaderId];
+      // FOLLOW 的被跟随者必须由 b 明确给出（followId / followAnchor），不能拿主语顶替——
+      //   否则「张飞跟随」会把 leaderId 当成 followId，执行成"张飞部领军张飞部"的自跟随。
+      //   没有明确对象时不补 unitIds，交给 FOLLOW 分支统一追问"谁跟谁"。
+      if(cmd.action==='FOLLOW' && !cmd.followId && cmd.followAnchor!=='COMMANDER'){
+        // 留空，由 FOLLOW 分支追问
       } else cmd.unitIds=[cmd.leaderId];
     }
     if(cmd.allDeputies && !(cmd.unitIds||[]).length) cmd.unitIds=['ALL'];
@@ -2183,6 +2416,22 @@
       const ask=groupWordClarify(cmd,rawSubject,src); if(ask)return ask;
     }
     let list=expandGroups(newGroups()?rawSubject:cmdResolveUnits(cmd),cmd);
+    // ── c/B1b：原话点了敌方目标、却没说谁去打 → 必要确认，不默认全军/沿用上一条 ──
+    //   只看 b 的原话来源字段：completedSubject 是省略还原／上下文补全，不能冒充玩家点了名。
+    //   「进攻张郃队」与「所有人进攻」的缺件分开：前者问"哪位武将去打张郃队？"，
+    //   后者主体已明（ALL），按现有 ATTACK 分支的目标追问走。
+    if(cmd.action==='ATTACK'&&!cmd.tactics?.length
+       &&/^[A-Z][A-Z_]+$/.test(cmd.explicitFoe?.group||'')&&cmd.foeNeedsBranch
+       &&!cmd.explicitNamed&&!cmd.explicitCollective&&!cmd.completedSubject
+       &&!(cmd.unitIds||[]).length&&!cmd.leaderId
+       &&!api.ui.liveSelection().some(u=>u.hp>0&&!u.isRouted&&u!==sim.commander
+          &&!(u.group&&u.group===sim.commander?.group))){
+      cmd.__missing='unit';
+      const foeWord=(cmd.explicitFoe&&(cmd.explicitFoe.raw||cmd.explicitFoe.person||cmd.explicitFoe.group))||'那支敌军';
+      const q=`哪位武将去打${foeWord}？当前可选：${unitChoiceText()}。`;
+      cmdClarify(cmd,q,src,unitChoiceOptions());
+      return {status:'CLARIFY',interp:'',feedback:q};
+    }
     // ── 167：侦察不沿用、不选中、不按画面兜底 ─────────────────────────────
     // 上面那几条回退是为"短令"设计的（"戒备""去北桥"不点名就对着眼前这些喊）。
     //   侦察不适用：它是**派一支出去**，沿用上一条的部队或按画面全抓，结果都是"把家底挪走"。
@@ -2220,12 +2469,13 @@
       STANCE_OFF:'转常行',CAPTURE:'占领营地',RALLY:'到北桥集合',RECON:'去侦察',FOLLOW:'跟着我',
       GUARD_ME:'护驾',STOP:'原地停止',FORCED_ON:'加速行军',FORCED_OFF:'转常速'};
     const unitless=!cmd.unitIds.length||cmd.subjectAuto;              // 没点名（"全军"有 ALL，算点名）
-    const scoped=cmd.action!=='REPORT'&&!!SCOPE_VERB[cmd.action]&&unitless;
+    const namedAttack=cmd.action==='ATTACK'&&!cmd.tactics?.length&&!!cmd.explicitFoe;
+    const scoped=cmd.action!=='REPORT'&&!!SCOPE_VERB[cmd.action]&&unitless&&!namedAttack;
     // 战斗口令（放箭/冲锋）与其它短令的区别，63 定：
     //   · 放箭/冲锋是**集体喊**，天生没有"单数主语"，所以取画面内**全部**（62 就是这口径，不变）；
     //   · 去/驻守/撤退/戒备是**对某个主语下的令**，所以先认选中、再认上一条，都没有才取画面内全部。
     //   两条都受同一条约束：画面外的一律不认，要认必须点名。
-    const attackCry=scoped&&cmd.action==='ATTACK';
+    const attackCry=scoped&&cmd.action==='ATTACK'&&!cmd.explicitFoe&&!cmd.foeId;
     const verb=cmd.action==='ATTACK'?(cmd.arrow?'放箭':'冲锋'):(SCOPE_VERB[cmd.action]||'');
     let fromView=false;   // 主语是不是"画面内全部"补出来的（决定要不要写那条注记）
     if(!list.length){
@@ -2234,7 +2484,8 @@
       else if(attackCry){list=unitsInView();fromView=true;}           // 战斗口令：就是眼前这些，不看选中
       else{
         let via='';
-        if(ui.isSelectionFresh&&ui.isSelectionFresh()){list=ui.liveSelection();via='selection';}
+        if(namedAttack){list=ui.liveSelection();via='selection';}
+        else if(ui.isSelectionFresh&&ui.isSelectionFresh()){list=ui.liveSelection();via='selection';}
         else if(lastSubjects&&lastSubjects.length){
           list=lastSubjects.filter(u=>u.hp>0&&!u.isRouted);
           if(list.length)via='last';
@@ -2277,6 +2528,38 @@
     //   两件事必须分开：判分器比的是"玩家说的主语"与"系统认的主语"，
     //   而"主将受不受令"是执行侧的产品规则。混在一起会让「全军去打他们」被记成 7 支，
     //   与金标的 ALL（8 支）对不上——那是规则变更，不是系统变笨。
+    // Resolve explicit targets before changing any existing task state.
+    if(cmd.action==='ATTACK'&&!cmd.tactics?.length
+       &&(/^[A-Z][A-Z_]+$/.test(cmd.explicitFoe?.group||'')||cmd.explicitFoe?.raw?.includes('·'))
+       &&(cmd.explicitFoe||cmd.foeId)){
+      const known=new Map(knownFoes().filter(f=>f.mode==='live'||f.mode==='lagged').map(f=>[f.id,f]));
+      const ids=cmd.foeId?[cmd.foeId]:(cmd.explicitFoe.candidates||[]);
+      const candidates=ids.map(id=>sim.enemies.find(e=>e.id===id&&e.hp>0&&!e.isRouted&&known.has(id))).filter(Boolean);
+      const live=list.filter(u=>u.hp>0&&!u.isRouted);
+      const own=cmd.explicitNamed?.kind==='leader'&&cmd.leaderId&&live.find(u=>u.id===cmd.leaderId);
+      const refs=own?[own]:live;
+      if(!refs.length||!candidates.length){
+        const name=cmd.explicitFoe?.raw||(sim.enemies.find(e=>e.id===cmd.foeId)?.name)||'指定敌军';
+        const msg=!refs.length?'没有可受令的部队。':`当前没有可攻击的${name}（目标已失去目击或无法作战）。`;
+        emit(src,msg);
+        return {status:'FAILED',interp:'',feedback:msg};
+      }
+      const distance=e=>Math.min(...refs.map(u=>Math.hypot(u.x-known.get(e.id).x,u.y-known.get(e.id).y)));
+      candidates.sort((a,b)=>distance(a)-distance(b)||(a.id<b.id?-1:a.id>b.id?1:0));
+      cmd.foeId=candidates[0].id;
+    }
+    if(cmd.action==='ATTACK'&&!cmd.foeId&&!cmd.explicitFoe&&!cmd.locId&&!cmd.dir
+       &&!cmd.arrow&&!cmd.autoTarget&&!cmd.nearScope&&!cmd.tactics?.length){
+      const known=knownFoes().filter(f=>f.mode==='live'||f.mode==='lagged');
+      if(!known.length){
+        const msg='现在视野里没有敌军，无法攻击。';
+        emit(src,msg);return {status:'FAILED',interp:'',feedback:msg};
+      }
+      cmd.__missing='target';
+      const q=`要攻击哪个目标？视野里的敌军：${U.numbered(known.map(f=>f.name))}。`;
+      cmdClarify(cmd,q,src,known.map(f=>({id:f.id,label:f.name})));
+      return {status:'CLARIFY',interp:'',feedback:q};
+    }
     const subjectResolved=(cmd.action==='REPORT')?[]:list.slice();
     // 134→158：主将队只能鼠标手动控制，命令一律调不动它——语音、打字、**点名**都不行。
     //   158 上司更正作废了原来"点名主将队照旧受命"的例外：说了也不可以。
@@ -2554,9 +2837,14 @@
             const place=U.landmarkById(locId);
             if(!place){failed+=us.length;detail.push(`${us.map(u=>u.name).join('、')}去${locId}（没这个地方）`);continue;}
             const spot=crossXY(place);
-            const r=sim.groupAssign(us,spot.x,spot.y,kind,{strictSingle:false});
+            const opts={strictSingle:false};
+            if(cmd.action==='CAPTURE'){
+              const site=captureSiteOf(sim,spot,locId);
+              if(site)opts.captureSiteId=site.id;
+            }
+            const r=sim.groupAssign(us,spot.x,spot.y,kind,opts);
             total+=r.n;failed+=r.failed;
-            detail.push(`${us.map(u=>u.name).join('、')}去${place.name}`);
+            detail.push(`${us.map(u=>u.name).join('、')}去${place.name}`+(r&&r.why?`（${r.why}）`:''));
           }
           const ord=orderOf({head:'分兵',parts:detail});
           const st=total>0?(failed>0?'PARTIAL':'EXECUTED'):'FAILED';
@@ -2625,11 +2913,16 @@
         }
         const kind=cmd.action==='RALLY'?'RALLY':cmd.action==='DEFEND'?'DEFEND':'MOVE';
         const ns=notes();
+        // C1：只有显式占领才把真实站点 ID 交给 d 层（约定 opts.captureSiteId）；
+        //   普通移动、驻守、集合不传该字段，不给任意 MOVE 猜占领意图。
+        const opts={strictSingle:false};
         if(cmd.action==='CAPTURE'){
+          const site=captureSiteOf(sim,target,cmd.locId);
+          if(site)opts.captureSiteId=site.id;
           if(!lm)ns.push('占领目标默认为中央据点');
-          ns.push('部队站上据点 10 秒即占领，敌军同站在场时进度暂停');
+          ns.push('已领命前往该营地占领；占领完成以该营地实际控制为准，敌军同站在场时进度暂停');
         }
-        const r=sim.groupAssign(list,target.x,target.y,kind,{strictSingle:false});
+        const r=sim.groupAssign(list,target.x,target.y,kind,opts);
         // 驻守要说清"守多大一块地"（73）：只报"驻守北桥"，玩家没法判断敌人走到
         //   两格之外算不算"来了"。防区是这条命令的实际含义，不是参数细节。
         //   ★ 这句必须在 orderOf 之前 push：orderOf 会复制 notes，
@@ -2643,8 +2936,11 @@
         if(cmd.bankTo&&cmd.action==='MOVE')ns.push(`落点是我方这一侧的 ${target.name}桥头，不过河`);
         const ord=orderOf({who:list,act:U.CMD_VERBS[cmd.action],tgt:target.name,notes:ns});
         const st=r.n>0?(r.failed>0?'PARTIAL':'EXECUTED'):'FAILED';
-        emit(src, ord, st, lastToast());
-        return {status:st,interp:orderText(ord),feedback:lastToast()};
+        // C1：d 层占领失败的可读原因（r.why）要进回执，不许只报一句"已领命"就盖过失败。
+        const tt=lastToast()||'';
+        const fb=(r&&r.why&&tt.indexOf(r.why)<0)?(tt?`${tt}；${r.why}`:r.why):tt;
+        emit(src, ord, st, fb);
+        return {status:st,interp:orderText(ord),feedback:fb};
       }
       case 'ATTACK':{
         // 97：活捉是**这一道攻击令的收场方式**，不是永久姿态——下一道普通攻击令就复位。
@@ -2652,8 +2948,8 @@
         //   玩家说过一次「活捉」，此后每一仗都只能抓活的，想杀人却没有话能收回。单向门比缺功能更坏。
         //   同刻下发时顺序天然对：`ATTACK` 先复位（silent，不出声），`CAPTURE_ON` 再打开。
         //   复位是 d 层执行器调用，不是 c 层去改单位字段——c↔d 契约那一层不许越。
-        sim.setCapture(list,false,true);
         let foe=cmd.foeId?sim.enemies.find(e=>e.id===cmd.foeId&&e.hp>0):null;
+        sim.setCapture(list,false,true);
         // ── 合围（72）：一条指令、一个阶段、N 个同步主谓宾 ────────────────
         //   「合围敌弓兵队」不是"打它"，是"你、你、你，各守它周围一个方位"。
         //   每支部队的主语不同、宾语也不同（同一个目标的第 i 个环位），
@@ -2783,7 +3079,18 @@
             return {status:'FAILED',interp:'',feedback:'画面里没有敌军'};
           }
         }
+        if(!foe&&!cmd.foeId&&cmd.explicitFoe&&cmd.foeNeedsBranch){
+          // B1b：原话点了一整部敌军（如「张郃队」）却没点兵种 → 由 c 层追问打哪一支，
+          //   候选只取 b 给的 explicitFoe.candidates，不擅自挑一支，也不拿视野里别的敌军顶替。
+          const msg=`这张图上没有${cmd.explicitFoe.raw||cmd.explicitFoe.person||cmd.explicitFoe.group||'那支部队'}，没法指定打哪一支。`;
+          emit(src,msg);
+          return {status:'FAILED',interp:'',feedback:msg};
+        }
         if(!foe){
+          if(cmd.explicitFoe&&cmd.foeNeedsBranch){
+            const msg=`当前没有可攻击的${cmd.explicitFoe.raw||'指定敌军'}队伍。`;
+            emit(src,msg);return {status:'FAILED',interp:'',feedback:msg};
+          }
           // 102：候选只列**迷雾里认得的**。以前列全 `sim.enemies`——迷雾 0 条也把 8 支敌军的
           //   名册念一遍，那是整张战斗序列；玩家照着答一句就能锁定看不见的目标（审查实测 193 格）。
           const known=knownFoes();
@@ -2800,9 +3107,12 @@
         const ord=orderOf({who:list,act:'攻击',tgt:foe.name,notes:notes()});
         const r=sim.orderAttackGroup(list,foe);
         // 先执行再回执：抗命（士气<50）是 d 层说了算，副将不能抢在它前面说"得令"
-        const st=r.ok>0?(r.defied>0?'PARTIAL':'EXECUTED'):'FAILED';
-        emit(src, ord, st, lastToast());
-        return {status:st,interp:orderText(ord),feedback:lastToast()};
+        const st=r.ok>0?(r.ok<list.length?'PARTIAL':'EXECUTED'):'FAILED';
+        const fb=r.ok
+          ?`${r.ok}/${list.length} 支受令攻击${foe.name}${r.defied?`，${r.defied} 支抗命`:''}。已下令，尚未确认接战。`
+          :`未能下令攻击${foe.name}：${lastToast()||'没有部队接受命令'}`;
+        emit(src, ord, st, fb);
+        return {status:st,interp:orderText(ord),feedback:fb};
       }
       case 'STANCE_ON':{
         const r=sim.stanceUnitsOn(list);
@@ -2938,6 +3248,15 @@
         return {status:st,interp:orderText(ord),feedback:lastToast()};}
       }
       case 'FOLLOW':{
+        // c/B1b：没有明确跟随对象时追问，不许把主语当目标、不许默默执行成"跟随自己"。
+        //   明确对象只有两种：b 给 followId（友军逐支 ID）或 followAnchor==='COMMANDER'。
+        if(!cmd.followId&&cmd.followAnchor!=='COMMANDER'){
+          cmd.__missing='follow';
+          const q=(cmd.pronounResolution&&!cmd.pronounResolution.resolved&&cmd.pronounResolution.ask)
+            ||`跟随谁？请说清"谁跟谁"，比如「张飞跟随赵云」「全军向我靠拢」。当前可选：${unitChoiceText()}。`;
+          cmdClarify(cmd,q,src,unitChoiceOptions());
+          return {status:'CLARIFY',interp:'',feedback:q};
+        }
         // 跟随/护卫：cmd.followId 是被跟随者（b 层语义）；执行者=list（c 层回退/追问）
         // 锚点（2026-10-28 ㊷）：被跟随者是**主将本人**，坐标由 d 层每帧现取——这就是"持续跟随"。
         const isAnchor=cmd.followAnchor==='COMMANDER';

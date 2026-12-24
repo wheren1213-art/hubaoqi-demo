@@ -118,6 +118,10 @@
                   background:#262420; font-size:12px; line-height:1.7; color:#d8cfb8; }
     .intro-goal b { color:#f0d9a4; }
     .intro-goal .ph { color:#9d9484; }
+    /* U1b：开屏同屏简报（示例 + 手控边界；生成图还带地图身份） */
+    .intro-brief { margin:0 0 14px; padding:9px 12px; border-left:2px solid #7fae7a;
+                   background:rgba(127,174,122,.08); color:#d6ddcb; font-size:12px; line-height:1.65; }
+    .intro-brief b { color:#cfe3c2; }
     /* 手机上的位置在下面手机段里统一排（141：任务块挪到左列，不再占满整行把按钮顶出屏） */
     /* 130：开屏自检区自己带话筒。以前这块只有一句"按住右下 🎤 试一句"——
        而 #mMic 是 z-index 15 的浮层，开屏卡片是 z-index 60 盖在它上面，
@@ -494,18 +498,20 @@
   body.is-mobile .intro-card .intro-sub { grid-column:1/-1; grid-row:2; font-size:11px; margin:0; }
   body.is-mobile .intro-card .intro-goal { grid-column:1; grid-row:3; align-self:start;
                                            font-size:10.5px; line-height:1.5; margin:0; padding:6px 8px; }
+  body.is-mobile .intro-card .intro-brief { grid-column:1/-1; grid-row:4; align-self:start;
+                                            font-size:10.5px; line-height:1.45; margin:0; padding:4px 8px; }
   body.is-mobile .intro-card .intro-note.only-mob { grid-column:2; grid-row:3; align-self:start;
                                                     font-size:10.5px; line-height:1.45;
                                                     padding:6px 8px; margin:0; }
-  body.is-mobile .intro-card ul.only-mob { grid-column:1; grid-row:4; align-self:start;
+  body.is-mobile .intro-card ul.only-mob { grid-column:1; grid-row:5; align-self:start;
                                            font-size:11.5px; gap:5px; margin:0; }
-  body.is-mobile #introVoice { grid-column:2; grid-row:4; align-self:start;
+  body.is-mobile #introVoice { grid-column:2; grid-row:5; align-self:start;
                                min-height:40px; margin:0; padding:6px 8px; font-size:11px; gap:5px; }
   /* 130：手机上这个话筒是开屏里唯一能按到的语音入口（局内的 #mMic 被 z-index 60 的开屏盖住）。
      手指目标按 40px 起算，比文字行高得多；撑满整格宽度，别让人找。 */
   body.is-mobile #introMic { align-self:stretch; justify-content:center; min-height:40px; font-size:12px; }
   body.is-mobile #introMic small { display:none; }
-  body.is-mobile .intro-actions { grid-column:1/-1; grid-row:5; align-items:center;
+  body.is-mobile .intro-actions { grid-column:1/-1; grid-row:6; align-items:center;
                                   justify-content:flex-end; gap:10px; margin-top:2px; }
   body.is-mobile .intro-actions .linkbtn { margin-right:auto; }
   .linkbtn { background:none; border:none; padding:4px 2px; font:inherit; font-size:11px;
@@ -561,16 +567,17 @@
       <h2>冷兵器战术指挥 · 试玩</h2>
       <p class="intro-sub">你是主将。全军听你的话，但得先让他们听懂你说什么。</p>
       <p class="intro-goal" id="introGoal" hidden></p>
+      <p class="intro-brief" id="introBrief" hidden></p>
       <ul class="intro-list only-desk">
         <li><b>点地图</b>＝主将过去；<b>点敌军</b>＝打它</li>
-        <li><b>打字下令</b>，如「枪兵队和骑兵队去北桥」「全军戒备」「报告」</li>
+        <li><b>打字下令</b>，如「<span id="introExDesk">张飞去西营</span>」「全军戒备」「报告」</li>
         <li><b>按住 <span class="intro-key">Ctrl</span> 说话</b>，松开即下令（也可以按住下面面板里的 🎤 按钮）</li>
         <li><b>看全图</b>＝点右下小地图，或按 <span class="intro-key">M</span>；鼠标移到哪片地就报哪片的名字（<span class="intro-key">Esc</span> 关）</li>
       </ul>
       <!-- 手机端（123）：没有 Ctrl、没有鼠标，讲点地图和打字只会让人找不到地方 -->
       <ul class="intro-list only-mob">
         <li><b>左下摇杆</b>推着走：推住主将队就朝那个方向走，<b>松手即停</b></li>
-        <li><b>按住右下 🎤 说话</b>，松开即下令，如「全军戒备」「枪兵队去北桥」「报告」</li>
+        <li><b>按住右下 🎤 说话</b>，松开即下令，如「全军戒备」「<span id="introExMob">张飞去西营</span>」「报告」</li>
         <li><b>看全图</b>＝点右上角的小地图（它右上有个 ⤢ 角标）</li>
         <li><b>满屏</b>＝点右上 <b>⛶</b>；iPhone 没有这个键，用「分享 → 添加到主屏幕」打开就满屏</li>
       </ul>
@@ -637,7 +644,7 @@
   <div id="joyZone"><div id="joyBase"><div id="joyKnob"></div></div></div>
   <div id="mSkills">
     <button id="mCharge" type="button" title="按住往外拖出方向，松手即冲">冲锋</button>
-    <button id="mFollow" type="button" title="主将附近 25 格内的部队自动领军">领军</button>
+    <button id="mFollow" type="button" title="主将一屏内的部队自动领军">领军</button>
     <button id="mPosture" type="button" title="领军部队：坚守＝不主动出击；出击＝看见敌人就压上去">出击</button>
     <button id="mStance" type="button" title="转入戒备（列阵）">戒备</button>
   </div>
@@ -682,7 +689,7 @@
         <button class="action" data-mode="RETREAT">撤退</button>
         <button class="action" id="stanceButton" data-key="Q" title="戒备（快捷键 Q）：列阵，遇敌算有预期；代价是精力">戒备</button>
         <button class="action" id="postureButton" data-key="W" title="出击（快捷键 W）：领军部队看见敌人就压上去，再按切回坚守">出击</button>
-        <button class="action" id="followButton" data-key="E" title="领军（快捷键 E）：主将 25 格内的部队自动跟上主将；语音/打字点名叫到谁，谁就脱离">领军</button>
+        <button class="action" id="followButton" data-key="E" title="领军（快捷键 E）：主将一屏内（视野里）的部队自动跟上主将；语音/打字点名叫到谁，谁就脱离">领军</button>
         <button class="action" id="chargeButton" data-key="F" title="冲锋（快捷键 F）：按住往外拖出方向、松手即冲；冲的时候可用方向键/WASD 微调，再按一次收住">冲锋</button>
         <button class="action" id="commanderButton">设为将旗</button>
         <button class="action stop" id="stopButton">停止</button>
@@ -719,7 +726,7 @@
         <button class="action mini" id="helpClose" type="button">✕ 关闭</button>
       </div>
       <h4>怎么操作</h4>
-      <p class="help-op">点击左侧列表或己方兵簇选择部队。选中主将后<b>点地图就下令</b>：点空地＝过去，点敌军＝打它，不用先切模式（鼠标指着哪一格，框会变色：金色＝过去，红色＝打它）。<b>驻守/集结是一次性的</b>，点完一个位置自动回到默认；撤退和“设为将旗”点按钮即执行。按住 <code>Ctrl</code> 说话，或按住面板里的 🎤，松开即识别下令；也可以直接在“文字命令”里输入一句话。<b>看全图</b>＝点右下小地图或按 <code>M</code>，鼠标移到哪片地就报哪片名字，<code>Esc</code> 关；<code>R</code> 回主将，<code>G</code> 整队。</p>
+      <p class="help-op">点地图上的己方兵簇选择部队——<b>鼠标只直接指挥主将本部</b>：选中主将后<b>点地图就下令</b>（点空地＝过去，点敌军＝打它，不用先切模式；鼠标指着哪一格，框会变色：金色＝过去，红色＝打它），<b>驻守/集结是一次性的</b>，点完一个位置自动回到默认；撤退、停止和“设为将旗”点按钮即执行。其它友军（副将各部）点了只能看情报，不归鼠标直接指挥，要在面板顶部的输入框里打字或按住 <code>Ctrl</code> / 面板里的 🎤 点名下令。<b>看全图</b>＝点右下小地图或按 <code>M</code>，鼠标移到哪片地就报哪片名字，<code>Esc</code> 关；<code>R</code> 回主将，<code>G</code> 整队。<span id="helpKeys">快捷键：Q 戒备 / W 出击 / E 领军 / F 冲锋</span>。</p>
       <h4>地图图例</h4>
       <div class="legend">
         <span><i class="swatch" style="background:#82935a"></i>平地</span>
@@ -740,17 +747,17 @@
         <span><i class="swatch" style="background:#7fae7a"></i>簇右侧竖条＝精力（戒备中转金）</span>
         <span><i class="swatch" style="background:#3a443c"></i>迷雾＝未探索/薄雾（友军小视野，敌军只显残影）</span>
         <span style="opacity:.75"><b>主视图就是主将的视野</b>：一屏 20×15 格，跟着主将走，不能缩放／平移；全貌只在右下小地图上</span>
-        <span style="opacity:.75"><b>短令只喊给画面里的部队</b>：「放箭」「冲锋」「往前走」「驻守」「撤退」「戒备」不点名时只对画面内生效；画面外的部队要点名（「弓兵队放箭」）。「放箭」不用报目标——打射程内最近的那支</span>
-        <span><i class="swatch" style="background:#e8d99a"></i>营地 ×3（北营／西营／东北营）：控住后营内缓慢回血回气；<b>本图阶段 1 的胜利目标就是三营同时占满</b>（人一撤控制度就回落）</span>
-        <span><i class="swatch" style="background:#7fb2dc"></i>本营（只有我方，图在左下）：营内同样回血；被对方占领 → 全军士气重挫并持续低迷</span>
-        <span><i class="swatch" style="background:#d68d7c"></i>胜负：<b>地图自带条件优先</b>——本图＝三营→全歼五支援军且我方无部队阵亡；没有关卡数据的地图才按一般条件（任一方主将阵亡／被捉即结束）</span>
+        <span style="opacity:.75;display:block"><b>短令只喊给画面里的部队</b>：「放箭」「冲锋」「往前走」「驻守」「撤退」「戒备」不点名时只对画面内生效；画面外的部队要点名（按兵簇名牌/部队列表上的名字喊）。「放箭」不用报目标——打射程内最近的那支</span>
+        <span><i class="swatch" style="background:#e8d99a"></i><span id="helpSitesLegend">营地：控住后营内缓慢回血回气；是否算胜利目标看本局任务</span></span>
+        <span><i class="swatch" style="background:#7fb2dc"></i>本营：营内同样回血；被对方占领 → 全军士气重挫并持续低迷</span>
+        <span style="display:block"><i class="swatch" style="background:#d68d7c"></i>胜负：<b>有本局任务时以本局任务为准</b>（开屏「本局任务」与状态栏顶部逐阶段列出；<span id="helpGoal">本图目标以状态栏为准</span>）；没有关卡数据的地图（<code>?map=gen</code> 随机图）才按一般条件（任一方主将阵亡／被捉即结束）</span>
         <span style="opacity:.75">选中部队后脚下的虚线＝视野环：缺口就是山脊或树冠挡住的方向</span>
-        <span style="opacity:.75">本图是固定的（汝南，224×168 逐格手绘，不随种子变）：点右侧<b>「再来一局」就是这一张重开</b>；要看程序生成的随机图用 <code>?map=gen</code> ＋<code>&amp;seed=数字</code> 固定</span>
+        <span style="opacity:.75;display:block" id="helpMapLine">固定地图不随种子变：点页头「系统」→「再来一局」就是这一张重开；要看程序生成的随机图用 <code>?map=gen</code> ＋<code>&amp;seed=数字</code> 固定</span>
       </div>
       <h4>机制</h4>
       <p class="hint"><b>士气</b>决定伤害，线性 ×0.55（崩溃）～ ×1.15（满）；局部以多打少士气升，被多个方向围攻掉得快。士气低于 50 会抗命拒战，低于 25 溃退，退到后方重整才能归队。<b>集结</b>让多支部队各自就位、同组按最慢者配速，到齐后统一进攻，避免添油。<b>将旗</b>给 6 格内友军 +10 士气，主将被击破全军 −15。<br><br><b>戒备</b>是一个开关：开了行军速度 ×0.8、自动摆战斗队形、遇敌算“有预期”；关着撞上就是“未预期”。它<b>不加视野</b>。代价是<b>精力</b>——交战本身 0.7/秒，戒备再按相位附加（推进 1.0、驻守 0.8、打起来 0.3），全力冲锋 4.0/秒；只有静止回 3.0，行军回 0.5。精力低于 35 反应变慢，低于 15 强制打回常行，要回升到 30 才能重新戒备。所以“全程戒备”在数学上不成立，你得决定哪一段路值得绷紧。<br><br><b>敌情只有三档</b>，在第一次看见敌人那一刻定一次：看见时距离 &gt; 8 格＝<b>已发现</b>（从容列阵，不扣士气）；≤ 8 格且当时开着戒备＝<b>有预期</b>（士气 −10）；关着＝<b>未预期</b>（士气 −30）。之后整场遭遇不变，脱敌 6 秒才清零、下一波重新判。这里没有“遭遇伤害倍率”，也没有反应延迟——未预期的代价只有士气。小地图与兵簇上的灰点＝未预期、黄点＝有预期、红杠＝已目视。<br><br><b>视野</b>是几何算出来的：正面 12 格，侧面 8.4 格，背后 4.8 格；站高地上每级 +1.5 格，洼地 −1.5 格；自己站在林子里视距 ×0.55；<b>森林能藏兵</b>，藏在林中的目标要贴到 3 格才暴露，从侧翼林子摸过去是拿先手的主要手段。单次伤害封顶在目标最大生命的 40%，防止叠乘一击秒杀。</p>
       <h4>文字命令与语音回执</h4>
-      <p class="hint"><b>文字命令</b>：输入一句话即可下令，例如“枪兵队和骑兵队去北桥”“全军戒备”“弓兵队攻击敌弓兵”“报告”。系统会回显命令解读（保留最近几条，旧的淡出）；缺部队、地点或目标时追问一句——选项带编号，回答“2”“第二个”或“弓兵”这类兵种名都行，说“取消”放弃。<b>组合句</b>可以排队：“枪兵队先去北桥再驻守”，到位后自动执行下一段。<b>改口也认得</b>：“撤销上一条”“别守了，上桥”“不用全军，骑兵队去就行”。<b>“别过河”</b>让部队只在西岸活动（东岸蒙淡红），说“可以过河”解除。常见错字（如“急结”“警备”）会自动纠正并注明。文字与按钮走同一套校验，抗命、地形限制同样生效。<br><br><b>指令与回执卡</b>（面板顶部）：逐条记下你说的话（🎤 开头＝语音识别的原文）和系统怎么答，最新一行亮边。系统反馈的权威口径看每条前面的状态标记：✅已执行 / ❌未执行 / ❓请确认。</p>
+      <p class="hint"><b>文字命令</b>：输入一句话即可下令，例如“<span id="helpCmdEx1">张飞去西营</span>”“全军戒备”“报告”。系统会回显命令解读（保留最近几条，旧的淡出）；缺部队、地点或目标时追问一句——选项带编号，回答“2”“第二个”或“弓兵”这类兵种名都行，说“取消”放弃。<b>组合句</b>可以排队：“<span id="helpCmdEx2">张飞先去西营再驻守</span>”，到位后自动执行下一段。<b>改口也认得</b>：“撤销上一条”“别守了”“<span id="helpCmdEx3">不用全军，张飞去西营就行</span>”。<b>“别过河”</b>让部队留在本岸（对岸蒙淡红），说“可以过河”解除。常见错字（如“警备”）会自动纠正并注明。文字与按钮走同一套校验，抗命、地形限制同样生效。<br><br><b>指令与回执卡</b>（面板顶部）：逐条记下你说的话（🎤 开头＝语音识别的原文）和系统怎么答，最新一行亮边。系统反馈的权威口径看每条前面的状态标记：✅已执行 / ❌未执行 / ❓请确认。</p>
     </div>
   </div>
   <!-- 系统面板：与游戏指挥键分开。放「再来一局」「部队名」，点页头「系统」才出现。
@@ -776,15 +783,15 @@
        改版本时这条命令一次改完：sed -i 's/\.js?v=[0-9]*/.js?v=<新号>/g' cold_age_demo/index.html -->
   <!-- 版本指纹（143 起独立成文件）：必须是第一个 script，main.js 从 globalThis.BUILD 读它。
        升版只改这一行 + 下面所有 `?v=`，由 .workbuddy/_bump.js 一次改完。 -->
-  <script src="build.js?v=173"></script>
-  <script src="worldgen.js?v=173"></script>
+  <script src="build.js?v=174"></script>
+  <script src="worldgen.js?v=174"></script>
   <!-- 主图：汝南（224×168 手绘逐格图 ＋ 两阶段关卡）。**139 起它是默认地图**——
        载入即把世界交给 sim.js，不带任何参数进游戏就是这一张。
        必须排在 sim.js 之前：sim 在载入时就把世界定下来了（`__SIM_WORLD__`）。
        它自己在文件末尾登记 MAP_REGISTRY['runan']；下面的选图逻辑只查注册表，不点名具体模块。
        还留着生成器 `?map=gen`（worldgen 程序生成图）：它没有关卡数据、不走两阶段，
        用途是给"换一张随机图"和 node 侧 62 套测试当基准，不是玩家入口。 -->
-  <script src="map_runan.js?v=173"></script>
+  <script src="map_runan.js?v=174"></script>
   <script>
     // 关卡注册表加载器（多图扩展）：各关卡文件往 globalThis.MAP_REGISTRY[<id>] 登记地图接口。
     //   按 ?map=<id>（缺省 'runan'）查表；若表里还没有、且 id 合法，按文件命名约定
@@ -814,51 +821,51 @@
       }
     })();
   </script>
-  <script src="sim.js?v=173"></script>
+  <script src="sim.js?v=174"></script>
   <!-- e1 表现层：编制/阵型模板/九兵位次。只读 sim.js 的状态，不回写一个字段；
        必须排在 sim.js 之后（要读 SIM.TILE / SIM.allUnits / SIM.foesWithin）、ui.js 之前。 -->
-  <script src="troop.js?v=173"></script>
+  <script src="troop.js?v=174"></script>
   <!-- 86：BattleContext（d→b 的事实装配）。必须在 sim.js 之后（要读 SIM.read）、
        intent.js 之前（初始化时把它注进 b 层）。这一轮只注入，b 层不消费。 -->
-  <script src="battle_ctx.js?v=173"></script>
+  <script src="battle_ctx.js?v=174"></script>
   <!-- 152：拼音表与同音纠错。必须排在 understand.js 之前——understand.js 的 fixHeard
        在建词表索引时要读 SOUNDFIX（缺了会静默降级成 144 的手工变体表，不报错）。 -->
-  <script src="pinyin.js?v=173"></script>
-  <script src="soundfix.js?v=173"></script>
-  <script src="understand.js?v=173"></script>
+  <script src="pinyin.js?v=174"></script>
+  <script src="soundfix.js?v=174"></script>
+  <script src="understand.js?v=174"></script>
   <!-- c 层子件：副将（对外人格）。必须在 intent.js 之前——命令层的对外出口要用它。
        e′ 语音层（speech.js）排在副将之前：副将只产出话语对象，出声归它，两层互不认识。 -->
-  <script src="recorder.js?v=173"></script>
-  <script src="speech.js?v=173"></script>
+  <script src="recorder.js?v=174"></script>
+  <script src="speech.js?v=174"></script>
   <!-- e″ 音效层（164）：纯表现层，只读 SIM/SPEECH/CMD，顶层零副作用。
        排在 speech.js 之后（要用它的只读口判优先级）、main.js 之前（装配层调 attach）。
        不发版当轮不加 ?v=，由发版那一步统一补。 -->
-  <script src="sfx.js?v=173"></script>
-  <script src="adjutant.js?v=173"></script>
-  <script src="intent.js?v=173"></script>
-  <script src="enemy_commander.js?v=173"></script>
-  <script src="ui.js?v=173"></script>
+  <script src="sfx.js?v=174"></script>
+  <script src="adjutant.js?v=174"></script>
+  <script src="intent.js?v=174"></script>
+  <script src="enemy_commander.js?v=174"></script>
+  <script src="ui.js?v=174"></script>
   <!-- 语音界面（143 拆分自 ui.js）：语音窗、🎤 按钮外观、模型下载进度。
        必须在 ui.js 之后：ui.js 的 UI.voiceXxx 转发到这里，顶层不互相调用，
        顺序只是为了「少引一个文件时静默降级」不会把 ui.js 的初始化带崩。 -->
-  <script src="voice_ui.js?v=173"></script>
+  <script src="voice_ui.js?v=174"></script>
   <!-- a 层语音：只产出文本，由 main.js 接到 CMD.submit；与 b/c/d 无代码依赖 -->
-  <script src="voice.js?v=173"></script>
+  <script src="voice.js?v=174"></script>
   <!-- a 层接线（143 从 main.js 搬出）：VOICE → CMD.submit / UI，以及 PTT 的 press/release。
        不认识战场与命令；依赖在 main.js 里注入（VOICE/UI/SPEECH/CMD/UNDERSTAND/SIM/INTRO）。
        排序只要在 main.js 之前：本文件顶层不执行接线，只暴露 VOICEWIRE.attach。 -->
-  <script src="voice_wire.js?v=173"></script>
+  <script src="voice_wire.js?v=174"></script>
   <!-- 开屏（149 从 main.js 搬出）：模型下载、话筒自检、放行条件。**进局前的闸门**，
        必须在 main.js 之前——装配层调 INTROWIRE.attach({unitSetup}) 拿句柄挂到 globalThis.INTRO。
        页面上的文案与样式仍在 index.html（这文件只管流程）。 -->
-  <script src="intro.js?v=173"></script>
+  <script src="intro.js?v=174"></script>
   <!-- 手机端适配（123）：只在识别为手机时生效，桌面端一进来就 return。
        必须排在 ui.js 之后（要调 UI.layout / UI.setLabelScale）、main.js 之前（要接 PTT）。 -->
-  <script src="mobile.js?v=173"></script>
-  <script src="main.js?v=173"></script>
+  <script src="mobile.js?v=174"></script>
+  <script src="main.js?v=174"></script>
   <!-- 语义兜底层：ES 模块 + 本地模型文件，需要经本地 http 服务打开才会加载；
        file:// 直开或文件缺失时静默缺席，demo 自动退回纯规则解析（node 测试即此路径）。 -->
-  <script type="module" src="semantic.js?v=173"></script>
+  <script type="module" src="semantic.js?v=174"></script>
   <!-- 说明弹窗（2026-12-05）的开关：只操作 #helpOverlay / #helpBtn / #helpClose，
        不碰 ui.js 的任何状态，也不改地图弹窗的 M/Esc 逻辑。内联脚本不计入 node 测试桩（见 load_demo.js）。 -->
   <script>

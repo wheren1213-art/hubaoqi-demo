@@ -158,6 +158,17 @@
   function visibleFrom(e) {
     return S.units.filter(u => u.hp > 0 && S.canSee(e, u));
   }
+  // E1b：军团可见并集（各支 visibleFrom 的并集；L 缺省＝全体军团）。
+  //   告警、守要点只认这个，不认 S.units 全量——否则藏在森林/雾里的敌军也会触发警报。
+  function seenByLegion(L) {
+    const ls = L ? [L] : legions;
+    const seen = [];
+    for (const lg of ls) for (const e of (lg.troops || [])) {
+      if (e.hp <= 0) continue;
+      for (const u of visibleFrom(e)) if (seen.indexOf(u) < 0) seen.push(u);
+    }
+    return seen;
+  }
   // ── 主将与本营（㊺）：一律走 d 层契约，c′ 不读 terrain、不猜坐标 ──
   // 契约缺席时返回 null 而不是抛错：这份 c′ 要能在"没有主将/本营概念"的假 d 层上单独测，
   //   否则每加一条 d 层查询，单测就得跟着改一遍假 S——测试会变成契约的影子。
@@ -239,21 +250,51 @@
     cx /= alive.length; cy /= alive.length;
     return cx >= Z.x1 && cx <= Z.x2 && cy >= Z.y1 && cy <= Z.y2;
   }
-  // 局部兵力对比（㊾ 1a）：d 层的 localBalance 只数 7 格内的人，正合适——
-  //   "远处还有两支友军"救不了这一拍，AI 也不该拿全局兵力给自己壮胆。
-  //   契约缺席（假 d 层）返回 null，打分时按"1 对 1"处理。
-  const balanceOf = u => (S.localBalance ? S.localBalance(u) : null);
+  // 局部兵力对比（㊾ 1a / E1b）：d 层的 localBalance 只数 5 格（MORALE.RADIUS）内的人，
+  //   但它是按 allUnits 全量统计——不看视野，会把森林/雾里的隐蔽敌军也数进来。
+  //   E1b 起：敌我双方都只认**本域可见信息**——友军照旧按半径计（士气/站位口径不变），
+  //   敌军只数 `S.canSee(e, …)` 看得见的；半径沿用 d 层 MORALE.RADIUS。
+  //   契约缺席（假 d 层单测没有 S.MORALE/S.allUnits）退回旧 localBalance，保持单测口径。
+  const balanceRadius = () => ((S.MORALE && S.MORALE.RADIUS) || 5);
+  const legacyBalance = u => (S.localBalance ? S.localBalance(u) : null);
+  function ownLocalBalance(e) {
+    if (!S.MORALE || !S.allUnits) return legacyBalance(e);
+    const r = balanceRadius();
+    let allies = 1, foes = 0;
+    for (const o of S.allUnits) {
+      if (o === e || o.hp <= 0 || dist(e, o) > r) continue;
+      if (o.team === e.team) { if (!o.isRouted) allies++; }
+      else if (S.canSee(e, o)) foes++;
+    }
+    return { allies, foes };
+  }
+  // 目标附近护卫数（targetValue 的"孤立"项）：只数 e 看得见的、与目标同阵营的存活单位。
+  //   不得借 S.localBalance(u) 把藏在目标旁边的护卫数出来（否则"孤立"加成泄密）。
+  function targetGuardCount(e, u) {
+    if (!S.MORALE || !S.allUnits) { const b = legacyBalance(u); return b ? b.allies : null; }
+    const r = balanceRadius();
+    let n = 1;
+    for (const o of S.allUnits) {
+      if (o === u || o.hp <= 0 || o.isRouted || o.team !== u.team) continue;
+      if (dist(u, o) > r) continue;
+      if (!S.canSee(e, o)) continue;
+      n++;
+    }
+    return n;
+  }
 
   // ── 告警评估：只回答"哪里着火了"，不做移动、不改任何状态 ──
   // ㊾ 每条告警带 hard 标记：hard＝真在丢（兵已进营 / 本营已失守），软＝逼近。
   //   主攻队只认 hard 的那几条，否则"玩家在主将身边晃一下"就能把整条战线叫回家。
-  function assessBase(P) {
+  function assessBase(P, L) {
     const home = homeBase();
     if (!home) return null;
-    const foes = S.units.filter(u => u.hp > 0);
-    if (!foes.length) return null;
     const c = baseCenter(home);
+    // 已失守是合法据点状态告警：先判它，不能因"可见敌人为零"被提前返回吞掉。
     if (home.owner !== home.side) return { why: '本营失守', at: c, hard: true };
+    // E1b：只认军团可见的敌军——隐蔽单位仅靠近本营不得触发警报。
+    const foes = seenByLegion(L);
+    if (!foes.length) return null;
     const inside = S.inRect ? foes.some(u => S.inRect(u, home)) : false;
     const nearN = P.defendBaseDist > 0
       ? foes.filter(u => Math.hypot(u.x - c.x, u.y - c.y) <= P.defendBaseDist).length : 0;
@@ -261,17 +302,18 @@
     if (nearN > 0) return { why: '本营受威胁', at: c, hard: false, troops: nearN };
     return null;
   }
-  function assessCommander(P) {
+  function assessCommander(P, L) {
     const g = ownCommander();
     if (!g || g.hp <= 0 || !(P.guardCommanderDist > 0)) return null;
-    const near = S.units.some(u => u.hp > 0 && dist(u, g) <= P.guardCommanderDist);
+    // E1b：只认军团可见的敌军——隐蔽单位仅靠近主将不得触发警报。
+    const near = seenByLegion(L).some(u => dist(u, g) <= P.guardCommanderDist);
     return near ? { why: '主将受逼', at: { x: g.x, y: g.y }, hard: true } : null;
   }
-  function assessHome(P) {
+  function assessHome(P, L) {
     const g = ownCommander();
     // 主将已经倒了就不再"回救"（本局已经结束，回救没有意义）
-    if (g && g.hp > 0) { const a = assessCommander(P); if (a) return a; }
-    return assessBase(P);
+    if (g && g.hp > 0) { const a = assessCommander(P, L); if (a) return a; }
+    return assessBase(P, L);
   }
   // 这支军团该不该管这条告警
   function dutyFor(L, alarm) {
@@ -299,12 +341,140 @@
   // 2026-12-04 上司定的行为，按顺序三档：
   //   ① 看见我方部队 → 压上去打（射程内站住打，射程外走近再打）
   //   ② 没看见 → 先压向**刷出时最近的那座营地**
-  //   ③ 到了营地还看不见 → 全图找我方部队（朝最近的一支走）
+  //   ③ 抵营后无视野：只认本单位「当时」的接触快照 + 公开任务点巡查（见下）
   // 与军团档的区别：不集结、不等齐、不守区、不撤。它不读 L（军团），
   //   也**不能**走 advancePhase——那条路的第一步就是"所有人到集结点"，
   //   而这五支恰恰不该先集合。
   // 触发条件是部队上的 `auto` 字段（地图的 wave 给每支挂一份），
   //   没有这个字段的敌军仍然走军团档，军团档一行没改。
+  //
+  // 2026-12-23 E1a（视野公平性）：
+  //   旧 ③ 扫 S.units 全量按真实距离选最近一支 → 玩家藏在林子里也被精确追踪。
+  //   现在分三件事，只用公开信息：
+  //     · 目视：只按本单位 S.canSee(e,u) 选目标；失去视野的下一拍清 targetId；
+  //     · 查证：只用 e.contact 快照（d 层在"看见"或"挨打"时写下的当时坐标 + 时刻），
+  //       不按 ID 去查实时位置；沿用 AWARE.HOLD 时效，过期/到达/受阻后恢复巡查；
+  //     · 巡查：公开任务点＝营地中心 + 通路两端桥头（S.sites / crossingList），
+  //       按刷出时的分组错开、逐点轮换，不依赖任何敌方位置。
+  const AUTO_ARRIVE = 2.0;     // 到点判定（格）；与营地判定原值一致
+  const AUTO_DWELL = 2.0;      // 到点停留（秒）：别一到就走
+  const AUTO_STUCK = 6.0;      // 朝同一目的地走这么久还没近身 → 判受阻换点
+
+  // 自主档只给 S.sites（无 S.sites 的旧假 d 层退回 S.site）；不走全图扫描。
+  function autoSites() {
+    if (S.sites && S.sites.length) return S.sites;
+    return S.site ? [S.site] : [];
+  }
+  function autoCampCenter(s) {
+    return { x: Math.round((s.x1 + s.x2) / 2), y: Math.round((s.y1 + s.y2) / 2) };
+  }
+  // 记录依据（只留最近 12 条，供探针/自检读；不参与决策）
+  function autoNote(A, msg) {
+    A.why = msg;
+    A.log = A.log || [];
+    const last = A.log[A.log.length - 1];
+    const t = Math.round(S.simTime * 100) / 100;
+    if (last && last.m === msg) { last.t = t; return; }
+    A.log.push({ t, m: msg });
+    if (A.log.length > 12) A.log.shift();
+  }
+  // 到达判定：advanceTo 已把部队送到落点（_advGoal 命中且 state 驻守），
+  //   或已经进入 2 格内。多支同去一个营地时后来者站在旁边空位——旧代码只认
+  //   "距营心 ≤2"，于是站在 3-4 格空位的部队永远不算抵营、反复重发同一目标。
+  function autoArrived(e, pt) {
+    const gx = Math.round(pt.x), gy = Math.round(pt.y);
+    if (e._advGoal && e._advGoal.x === gx && e._advGoal.y === gy && e.state === '驻守') return true;
+    return S.distance(e, { x: gx, y: gy }) <= AUTO_ARRIVE;
+  }
+  // 可达性：优先问 d 层公开读数 S.read.reach（带缓存），没有该口就不拦
+  function autoReachable(e, p) {
+    const r = RD();
+    if (r && typeof r.reach === 'function') {
+      try { const q = r.reach(e, p); if (q && q.ok === false) return false; } catch (_) {}
+    }
+    return true;
+  }
+  // 公开巡查点：营地中心（公开任务点）+ 通路两端桥头（公开地形读数，S.read.crossings）
+  function autoPatrolPoints() {
+    const out = [], seen = new Set();
+    const add = (x, y, kind, id) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const rx = Math.round(x), ry = Math.round(y);
+      const k = rx + ',' + ry;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ x: rx, y: ry, kind, id: id || k });
+    };
+    for (const s of autoSites()) {
+      const c = autoCampCenter(s);
+      add(c.x, c.y, '营地', s.id);
+    }
+    for (const c of crossingList()) {
+      const cy = c.cy != null ? c.cy : (c.y1 + c.y2) / 2;
+      if (c.west) add(c.west.x, c.west.y != null ? c.west.y : cy, '桥头', 'w' + Math.round(cy));
+      if (c.east) add(c.east.x, c.east.y != null ? c.east.y : cy, '桥头', 'e' + Math.round(cy));
+    }
+    return out;
+  }
+  // 每支自己的巡查环：从自己营心由近到远排序（分组从各自营地出发）
+  function autoRing(e, A) {
+    if (A.ring && A.ring.length) return A.ring;
+    const pts = autoPatrolPoints();
+    let c = A.campPt;
+    if (!c) {
+      const list = autoSites();
+      const s = list.find(x => x.id === A.camp) || list[0];
+      c = s ? autoCampCenter(s) : { x: Math.round(e.x), y: Math.round(e.y) };
+    }
+    A.ring = pts.slice().sort((a, b) => {
+      const da = Math.hypot(a.x - c.x, a.y - c.y), db = Math.hypot(b.x - c.x, b.y - c.y);
+      return da - db || a.x - b.x || a.y - b.y;
+    });
+    return A.ring;
+  }
+  // 分组错开：同组三支取相邻的巡查点，不同组错开；只由「刷出分组 + 名单顺序」派生
+  function autoStartIdx(A, e, n) {
+    const list = S.enemies || [];
+    const groups = [];
+    for (const o of list) {
+      const g = o.auto && o.auto.group;
+      if (g != null && groups.indexOf(g) < 0) groups.push(g);
+    }
+    let gi = groups.indexOf(A.group); if (gi < 0) gi = 0;
+    let mi = 0;
+    for (const o of list) {
+      if (o === e) break;
+      if (o.auto && o.auto.group === A.group) mi++;
+    }
+    return (1 + gi * 3 + mi) % Math.max(1, n);
+  }
+  // 下一个可达巡查点；全不可达就原地驻留（降级行为），不瞎走
+  function autoNextPatrol(e, A, ring, advance) {
+    if (!ring.length) { autoNote(A, '无公开巡查点:原地驻留'); return null; }
+    const n = ring.length;
+    const base = A.patrolIdx == null ? autoStartIdx(A, e, n) : (A.patrolIdx % n);
+    const start = advance ? (base + 1) % n : base;
+    for (let k = 0; k < n; k++) {
+      const p = ring[(start + k) % n];
+      if (autoReachable(e, p)) { A.patrolIdx = (start + k) % n; return p; }
+      autoNote(A, '不可达换点:' + p.kind + '@' + p.x + ',' + p.y);
+    }
+    autoNote(A, '无可达巡查点:原地驻留');
+    return null;
+  }
+  // 走既有移动接口；同一目的地重复下发不会重置路径（advanceTo 自带换目标判定）。
+  // 返回 true＝朝同一目的地走了 AUTO_STUCK 秒还没近身（受阻），交给上层换点。
+  function autoMove(e, A, dest) {
+    if (!A.move || A.move.x !== dest.x || A.move.y !== dest.y) {
+      A.move = { x: dest.x, y: dest.y, since: S.simTime, best: S.distance(e, dest) };
+    } else {
+      const d = S.distance(e, dest);
+      if (d < A.move.best - 0.5) { A.move.best = d; A.move.since = S.simTime; }
+    }
+    S.advanceTo(null, e, dest);
+    return S.simTime - A.move.since > AUTO_STUCK;
+  }
+
   function tickAutonomous(dt) {
     if (!S || !S.enemies) return;
     for (const e of S.enemies) {
@@ -323,30 +493,98 @@
       }
       if (target) {
         A.hunting = true;
+        autoNote(A, '目视接敌:' + target.id);
+        A.dest = { x: Math.round(target.x), y: Math.round(target.y) };
+        A.move = null; A.patrolPt = null; A.atSince = 0;
         if (bd > e.range + 0.5) S.advanceTo(null, e, { x: target.x, y: target.y });
         e.targetId = target.id;
         e.stance = 'FORMED';
         continue;
       }
-      // ② 先去营地。camp 在刷出时定死，不随当前距离改——"先压向最近的营地"是那一刻的决定。
+
+      // ② 无可见目标：下一决策拍清掉失效攻击锁定（旧 ID 可能已不可见，不能再按它锁/读位置）
+      if (e.targetId) { S.orderHoldFire(e); autoNote(A, '失去视野:清攻击锁定'); }
+      A.hunting = false;
+
+      // ②b 未抵营：原固定营地任务仍有效（先压向刷出时定死的营地）
       if (!A.reached) {
-        const list = S.sites || [];
+        const list = autoSites();
         const c = list.find(s => s.id === A.camp) || list[0];
         if (!c) { A.reached = true; }
         else {
-          const cx = Math.round((c.x1 + c.x2) / 2), cy = Math.round((c.y1 + c.y2) / 2);
-          if (S.distance(e, { x: cx, y: cy }) <= 2) A.reached = true;
-          else { S.advanceTo(null, e, { x: cx, y: cy }); continue; }
+          const pt = autoCampCenter(c);
+          A.campPt = pt;
+          A.dest = pt;
+          if (autoArrived(e, pt)) {
+            A.reached = true;
+            autoNote(A, '抵营:' + (c.id || c.name || ''));
+          } else {
+            autoNote(A, '赴营:' + (c.id || c.name || ''));
+            autoMove(e, A, pt);
+            continue;
+          }
         }
       }
-      // ③ 全图找：按当前位置取最近的一支，不要求看得见。找不到就原地待着（本图不存在这种情况）。
-      let foe = null, fd = Infinity;
-      for (const u of S.units) {
-        if (u.hp <= 0) continue;
-        const d = S.distance(e, u);
-        if (d < fd) { fd = d; foe = u; }
+
+      // ③ 查证：只用本单位 contact 快照（看见 / 受击时 d 层写下的当时坐标 + 时刻），
+      //    不按 contact.id 去 S.units 查实时位置；沿用 AWARE.HOLD 的时效。
+      const ct = e.contact;
+      const hold = (S.AWARE && S.AWARE.HOLD) || 6;
+      const age = (ct && Number.isFinite(ct.t)) ? S.simTime - ct.t : Infinity;
+      if (ct && Number.isFinite(ct.x) && Number.isFinite(ct.y) && age <= hold) {
+        const cp = { x: Math.round(ct.x), y: Math.round(ct.y) };
+        const key = cp.x + ',' + cp.y + '@' + Math.round(ct.t * 100);
+        if (A.invDone !== key) {
+          if (autoArrived(e, cp) || !autoReachable(e, cp)) {
+            A.invDone = key;
+            autoNote(A, autoArrived(e, cp) ? '查证到达:无发现' : '查证点不可达:' + cp.x + ',' + cp.y);
+          } else {
+            if (A.invKey !== key) {
+              A.invKey = key; A.patrolPt = null; A.atSince = 0; A.move = null;
+              autoNote(A, '查证快照:' + cp.x + ',' + cp.y);
+            }
+            A.dest = cp;
+            A.why = '查证快照:' + cp.x + ',' + cp.y;
+            const stuck = autoMove(e, A, cp);
+            if (!stuck) continue;
+            A.invDone = key; A.move = null;
+            autoNote(A, '查证受阻换点:' + cp.x + ',' + cp.y);
+          }
+        }
       }
-      if (foe) { A.hunting = true; S.advanceTo(null, e, { x: foe.x, y: foe.y }); }
+
+      // ④ 无情报 → 公开任务点有限巡查：既定营地 + 其他可达公开任务点（桥头），
+      //    按原分组错开、逐点轮换；到点停留后换下一处，受阻/不可达就跳过。
+      const ring = autoRing(e, A);
+      if (A.patrolPt) {
+        const pt = A.patrolPt;
+        A.dest = { x: pt.x, y: pt.y };
+        if (autoArrived(e, pt)) {
+          if (!A.atSince) { A.atSince = S.simTime; autoNote(A, '巡查到达:' + pt.kind + '@' + pt.x + ',' + pt.y); }
+          if (S.simTime - A.atSince < AUTO_DWELL) {
+            A.why = '巡查驻留:' + pt.kind + '@' + pt.x + ',' + pt.y;
+            continue;
+          }
+          A.patrolPt = null; A.atSince = 0; A.move = null;
+        } else {
+          autoNote(A, '巡查:' + pt.kind + '@' + pt.x + ',' + pt.y);
+          const stuck = autoMove(e, A, A.dest);
+          if (!stuck) continue;
+          A.patrolPt = null; A.move = null;
+          autoNote(A, '巡查受阻换点:' + pt.kind + '@' + pt.x + ',' + pt.y);
+        }
+      }
+      if (!A.patrolPt) {
+        const pt = autoNextPatrol(e, A, ring, A.patrolIdx != null);
+        if (!pt) { A.dest = null; A.why = '无可达巡查点:原地驻留'; continue; }
+        A.patrolPt = pt;
+        A.atSince = 0;
+        A.dest = { x: pt.x, y: pt.y };
+        A.move = null;
+        autoNote(A, '巡查出发:' + pt.kind + '@' + pt.x + ',' + pt.y);
+        autoMove(e, A, A.dest);
+        A.why = '巡查:' + pt.kind + '@' + pt.x + ',' + pt.y;
+      }
     }
   }
 
@@ -388,7 +626,7 @@
     if (engaged.length) { L.underAttackSince = S.simTime; L.lastThreatAt = S.simTime; }
 
     // 旁路：本营告警（本营失守 > 本营受威胁 > 主将受逼，全在 dutyFor 里按角色分流）
-    const alarm = assessHome(P);
+    const alarm = assessHome(P, L);
     if (alarm && dutyFor(L, alarm)) {
       L.phase = 'DEFEND_HOME'; L.rallyAt = alarm.at; L.alarm = alarm.why;
       return;
@@ -441,7 +679,7 @@
           L.phase = 'HOLD_POST'; L.post = baseCenter(hb); L.rallyAt = null; break;
         }
         // 威胁判定：有人能看见，或有人已经压到要点上（营地被踩/桥头被贴）
-        const post = pickPost(P);
+        const post = pickPost(P, L);
         if (engaged.length || engageThreat || post) {
           L.rallyAt = engageThreat ? clampRally(L, engageThreat) : (post ? { x: post.x, y: post.y } : clampRally(L, engaged[0] || alive[0]));
           L.phase = 'RALLYING';
@@ -514,13 +752,13 @@
         const ready = alive.filter(u => !u.targetId && Math.hypot(u.x - L.rallyAt.x, u.y - L.rallyAt.y) <= 2.5).length;
         // 到位（≥2 支或全军团）→ 反扑。**不是**回防：集结点就在威胁处，下一步就是压上去。
         if (engaged.length + ready >= Math.min(2, alive.length)) L.phase = 'ASSAULT';
-        else if (!threat && !engaged.length && !pickPost(P)) { L.phase = 'PATROL'; L.rallyAt = null; }
+        else if (!threat && !engaged.length && !pickPost(P, L)) { L.phase = 'PATROL'; L.rallyAt = null; }
         break;
       }
       case 'ASSAULT':
         // 连续 4 秒既看不见人也没被咬 → 打完了：有要点就守要点，没有就回巡逻
         if (S.simTime - (L.lastThreatAt || 0) > 4 && !engaged.length) {
-          const post = pickPost(P);
+          const post = pickPost(P, L);
           if (post) { L.phase = 'HOLD_POST'; L.post = post; }
           else { L.phase = 'PATROL'; L.rallyAt = null; L.post = null; }
         }
@@ -532,7 +770,7 @@
         if (L.role !== 'home' && L.intent === INTENT.REGROUP && hb2) {
           L.post = baseCenter(hb2); L.rallyAt = null; break;
         }
-        const post = pickPost(P);
+        const post = pickPost(P, L);
         if (threat || engaged.length) { L.phase = 'ASSAULT'; break; }   // 送上门就先打
         if (!post) { L.phase = 'PATROL'; L.post = null; break; }
         L.post = post;
@@ -848,6 +1086,34 @@
     L.pressStage = null;            // 换了意图就得重新在桥头等齐：方向变了，等齐点也变了
   }
 
+  // E1b：主将的"已知位置"只来自查证记忆（L.foeMem，TTL 内）或本方单位
+  //   目视/受击写下的 contact 快照（AWARE.HOLD 内）——不按 id 回读真实坐标。
+  function knownFoePos(L, id) {
+    if (!id) return null;
+    const now = S.simTime || 0;
+    if (L && L.foeMem) {
+      const m = L.foeMem.get(id);
+      if (m && Number.isFinite(m.t) && now - m.t <= FOE_MEM_TTL) return { x: m.x, y: m.y };
+    }
+    const hold = (S.AWARE && S.AWARE.HOLD) || 6;
+    let best = null;
+    for (const u of (L && L.troops) || []) {
+      if (u.hp <= 0) continue;
+      const c = u.contact;
+      if (!c || c.id !== id || !Number.isFinite(c.t)) continue;
+      if (now - c.t > hold) continue;
+      if (!best || c.t > best.t) best = c;
+    }
+    return best ? { x: best.x, y: best.y } : null;
+  }
+  // 无可靠情报时的公开任务点：最近一处未拿下的营地 → 敌本营。
+  function publicTaskPoint(L) {
+    const g = nextSite(L);
+    if (g && g.at) return { kind: '营地', at: g.at, site: g.site.id };
+    const fb = foeBase();
+    if (fb) return { kind: '本营', at: centerOf(fb) };
+    return null;
+  }
   function pressGoal(L) {
     const it = (L && L.intent) || INTENT.RAZE_BASE;
     // 固守/整补：不出门。**返回 null 本身就是门禁**——不是"给低分"。
@@ -860,9 +1126,14 @@
       if (g) return { kind: '营地', at: g.at, site: g.site.id };
     }
     // ② 斩将：只在"营已破"或"敌将孤立"时才会被选到（门禁在 chooseIntent 里）
+    //   E1b：目标消失时只能用查证过的记忆坐标或公开任务，不得凭主将仍存活锁定真坐标。
     if (it === INTENT.HUNT) {
       const fc = foeCommander();
-      if (fc && fc.hp > 0) return { kind: '斩将', at: { x: fc.x, y: fc.y } };
+      if (fc && fc.hp > 0) {
+        const k = knownFoePos(L, fc.id);
+        if (k) return { kind: '斩将', at: k };
+      }
+      return publicTaskPoint(L);
     }
     // ③ 决战：打看得见的那一团主力
     if (it === INTENT.DECISIVE) { const m = visibleMainBody(L); if (m) return m; }
@@ -873,7 +1144,11 @@
     if (!pb) return null;
     if (pb.owner !== pb.side) {
       const fc = foeCommander();
-      return (fc && fc.hp > 0) ? { kind: '斩将', at: { x: fc.x, y: fc.y } } : null;
+      if (fc && fc.hp > 0) {
+        const k = knownFoePos(L, fc.id);
+        if (k) return { kind: '斩将', at: k };
+      }
+      return publicTaskPoint(L);
     }
     return { kind: '本营', at: centerOf(pb) };
   }
@@ -927,10 +1202,11 @@
     if (hot) hot.block = true;        // "堵他回程"的那座桥
     return out;
   }
-  function pickPost(P) {
+  function pickPost(P, L) {
     const posts = postsFor();
     if (!posts.length) return null;
-    const foes = S.units.filter(u => u.hp > 0);
+    // E1b：只认军团可见的敌军——桥头附近藏着的蓝军不得把主队拉去守要点。
+    const foes = seenByLegion(L);
     if (!foes.length) return null;
     let best = null, bs = -Infinity;
     for (const p of posts) {
@@ -982,7 +1258,7 @@
     //   实机挖出来的坑：1 支残兵撞见对方主将 +2 支护卫（1v3），斩将 +3 把接战分抬到 11，
     //   压过了避战 8.7，于是它一头撞进三倍兵力里送死。"机会"不能盖过"能力"：
     //   兵力不吃亏（我方不少于对方）时斩将才加分，否则这支部队连自身都保不住。
-    const mb = balanceOf(e);
+    const mb = ownLocalBalance(e);
     const outmatched = mb ? mb.foes >= mb.allies + 2 : false;
     if (P.huntCommander && u === foeCommander() && !outmatched) v += 3;
     // 兵种克制：1.6→+1.2 / 1.5→+1.0 / 1.35→+0.7 / 0.75→−0.5
@@ -990,9 +1266,9 @@
     // 可击杀：血越少越值钱（满血 0，残血最高 +2）
     const pct = u.hp / (u.maxHp || 100);
     v += (1 - Math.min(1, Math.max(0, pct))) * 2;
-    // 孤立：目标自己 7 格内没有别的友军 → 好咬（围杀孤兵不会招来援军）
-    const tb = balanceOf(u);
-    if (tb && tb.allies <= 1) v += 0.8;
+    // 孤立：目标自己 5 格内没有别的**可见**友军 → 好咬（围杀孤兵不会招来援军）
+    const tb = targetGuardCount(e, u);
+    if (tb != null && tb <= 1) v += 0.8;
     return v;
   }
   // 同一目标已经咬了几支（㊾ 1d）
@@ -1063,7 +1339,10 @@
     const target = cand.slice().sort((a, b) =>
       (targetValue(e, P, b) - dist(e, b) / 6) - (targetValue(e, P, a) - dist(e, a) / 6))[0];
     if (!target) return null;
-    const cur = e.targetId ? S.units.find(u => u.id === e.targetId && u.hp > 0) : null;
+    // E1b：旧目标只有在**当前仍可见**时才能参与距离迟滞；失视的旧目标（身份引用还在）
+    //   一律先清锁，不得凭它的真实距离决定"保持攻击"。
+    const cur = e.targetId ? visible2.find(u => u.id === e.targetId && u.hp > 0) : null;
+    if (e.targetId && !cur) S.orderHoldFire(e);
     // 现目标没有显著更差 → 迟滞期内不换（easy 换得慢，hard 换得快）。
     //   sticky＝"保持，别重新下令"：重发 engage 会把 d 层的路径与 state 打回原点。
     if (cur && cur !== target && dist(e, cur) <= dist(e, target) * P.swapTarget + 1)
@@ -1163,7 +1442,7 @@
   function optionsFor(L, e, visible) {
     const P = L.prof, out = [];
     const guard = ownCommander(), home = homeBase();
-    const bal = balanceOf(e);
+    const bal = ownLocalBalance(e);
     const allies = bal ? bal.allies : 1, foes = bal ? bal.foes : (visible.length || 1);
     // 兵力项：局部友军−敌军。夹在 −6..+2，别让"优势巨大"把接战分吹到压倒战略项。
     const balTerm = Math.max(-6, Math.min(2, (allies - foes) * P.balanceW));

@@ -170,9 +170,12 @@
   //   所以放在开局、语音自检之后——玩家刚试过说话，知道名字是要喊出来的。
   // 校验不在界面里写：`UNDERSTAND.checkUnitRename` 手里有全部词表（兵种别名、主将身份词、
   //   敌军叫法），界面只负责把 reason 显示出来。两套规则必然漂移，这是 90/118 的老教训。
+  // G1（2026-12-23）：首次起名流程是否已经结束——确认「开始游戏」或 Esc 关闭起名屏即算结束。
+  //   只在「首次开战前」有意义；局中再打开改名窗（部队名按钮）不参与开战时钟，也不暂停游戏。
+  let setupFinished = false;
   function wireUnitSetup(){
     const el=document.getElementById('unitSetup');
-    if(!el||!el.classList) return {open(){},close(){},isOpen:()=>false};
+    if(!el||!el.classList) return {open(){},close(){},isOpen:()=>false,ready:false};
     const rowsEl=document.getElementById('unitRows');
     const errEl=document.getElementById('unitSetupErr');
     const saveBtn=document.getElementById('unitSetupSave');
@@ -238,6 +241,7 @@
     }
     function hide(){
       open=false;
+      setupFinished=true;   // G1：首次起名结束（确认/跳过）信号；局中改名重复置真无副作用
       el.style.display='none';
       if(el.hidden!==undefined)el.hidden=true;
       try{document.body.classList.remove('sheet-open');}catch(_){}
@@ -260,7 +264,7 @@
     if(resetBtn&&resetBtn.addEventListener)resetBtn.addEventListener('click',reset);
     if(openBtn&&openBtn.addEventListener)openBtn.addEventListener('click',show);
     if(el.addEventListener)el.addEventListener('keydown',ev=>{ if(ev.key==='Escape')hide(); });
-    return {open:show,close:hide,isOpen:()=>open,validate,commit};
+    return {open:show,close:hide,isOpen:()=>open,validate,commit,ready:true};
   }
   const UNIT_SETUP = wireUnitSetup();
 
@@ -295,6 +299,37 @@
   //   现在卡在哪一步，外面必须看得到——否则测试只能靠 style.display 猜。
   //   和 PTT 一样是装配层故意露出来的一个口子，不给业务代码用。
   try { globalThis.INTRO = INTRO; } catch (_) {}
+
+  // ── G1 首次开战时钟（2026-12-23，与 voice V1 b5f07cb 的契约对接）───────────────
+  // 首次进游戏要经过开屏和起名（中间约 240ms 转场仍属于战前）。这段时间 rAF 照常跑，
+  //   但 SIM/CMD/COMMANDER 一步不走——所以不掉血、不刷兵、不占领、不计时、不播报。
+  //   同标签重开（requiresInitialSetup()===false）与没有开屏时（普通测试/无开屏）照旧立刻开战。
+  //   这里不猜 240ms：起名结束只认起名屏真正关闭（wireUnitSetup 的 hide）或 V1 给出的异常兜底。
+  const needsFirstSetup = !!(INTRO && typeof INTRO.requiresInitialSetup === 'function' && INTRO.requiresInitialSetup());
+  function firstSetupPending(){
+    if (!needsFirstSetup || setupFinished) return false;
+    try { if (INTRO.isOpen()) return true; } catch (_) {}
+    // 开屏/起名挂载异常（缺 #intro、unitSetup 打开抛错等）：V1 的 initialSetupError() 给出原因，立刻放行。
+    try { if (typeof INTRO.initialSetupError === 'function' && INTRO.initialSetupError()) return false; } catch (_) {}
+    // 起名控件缺失（#unitSetup 不在）：没有可等的界面，放行避免永久卡死。
+    if (!UNIT_SETUP || !UNIT_SETUP.ready) return false;
+    // 开屏已关、正在 240ms 转场或起名屏打开：等首次起名结束信号。
+    return true;
+  }
+  // 战前不接受部队指令：指令入口统一收口在 CMD.submit（手动打字与语音共用），战前截住并提示，
+  //   不让命令进队列或改动部队。开战后照常放行（局中改名、帮助、系统面板都不暂停）。
+  try {
+    if (typeof CMD.submit === 'function') {
+      const rawSubmit = CMD.submit;
+      CMD.submit = function (text, opts) {
+        if (firstSetupPending()) {
+          try { UI.echo('还没开战：先完成开屏和部队起名，再下令。'); } catch (_) {}
+          return;
+        }
+        return rawSubmit.call(this, text, opts);
+      };
+    }
+  } catch (_) {}
 
   // a 层接线（实现在 voice_wire.js）：递依赖，露 PTT 与热词刷新。
   //   PTT 给手机话筒与开屏话筒共用一套 press/release；refreshVoiceHotwords 给起名屏在改名后重取。
@@ -333,14 +368,28 @@
   try { wireRestart(); } catch (_) {}
 
   let lastTime=performance.now();
+  let battleOn=false;        // G1：是否已开战（一次性；开战后永不为假）
+  let pendingDiscard=false;  // 战前挂起过 → 开战第一帧丢弃此前累计时长（不补步）
+  let frozenDrew=false;      // 战前静态画面画一次即可，其余交给界面自己的事件重绘
   function tick(now){
     // 真实时间不再直接当模拟步长（66）：它只回答"这一帧该推进几步、插值多少"。
     //   0.25 秒上限＝MAX_CATCHUP 步，切标签页回来最多补 5 步，不会一帧跑上千步卡死。
     const dt=Math.min((now-lastTime)/1000,.25);lastTime=now;
+    // G1 首次开战时钟：开屏／转场／首次起名期间整段挂起模拟，但真实时间每帧照走（lastTime 照更新）。
+    if(!battleOn && firstSetupPending()){
+      pendingDiscard=true;
+      if(!frozenDrew){try{UI.draw();UI.renderList();UI.updateInfo();UI.updateWar();}catch(_){}frozenDrew=true;}
+      try{if(typeof SPEECH!=='undefined'&&SPEECH)SPEECH.tick(dt*1000);}catch(_){}
+      try{UI.flush();}catch(_){}
+      requestAnimationFrame(tick);
+      return;
+    }
+    battleOn=true;
+    const simDt=pendingDiscard?0:dt;pendingDiscard=false;
     // c / c′ 与 d 层走**同一个逻辑步**（102）：以前它们拿"这一帧共补了几步"的合计，
     //   一帧里补 2 步时只跑一次，补步越多越慢半拍——10fps 与 20fps 同种子轨迹不同，
     //   而 `?seed=` 复现是硬约束。现在交给 sim 在每一步之后回调一次，合计一秒仍是 1 秒。
-    const f=SIM.tick(dt,stepSec=>{
+    const f=SIM.tick(simDt,stepSec=>{
       CMD.tick(stepSec);        // c 层：组合句排队
       COMMANDER.tick(stepSec);  // c′ 层：敌军指挥决策
     });

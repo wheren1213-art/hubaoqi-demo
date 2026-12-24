@@ -402,6 +402,10 @@
     const t={};
     for(const L of (REG.leaders||[])){
       if(!L||!L.id)continue;
+      // B1b：武将表按 side 分开。敌军武将（张郃/胡轸/华雄…）是**目标**，不是我方可点名的主语；
+      //   它们原来混进 leaderWords()，于是「赵云队攻击张郃队」在 169 被当成"点了两位将"。
+      //   只收 blue（含未写 side 的老注入），红将走下面的 foeWords()。
+      if(L.side==='red')continue;
       const w=[];
       if(L.name)w.push(L.name);           // 姓名：张飞、赵云
       if(L.courtesy)w.push(L.courtesy);   // 字：翼德、子龙、云长
@@ -429,7 +433,75 @@
     }
     return t;
   }
-  function foeWords(){const t={};for(const e of REG.enemies)t[e.id]=[e.name,...(FOE_ALIASES[e.id]||[])];return t;}
+  // B1b：敌军词表 = 敌军逐支全名 + 红将口语称呼（张郃/张郃队/张郃部 → G:ZHANGHE 组）。
+  //   组 id 带 'G:' 前缀，只作"原话点了一整部"的证据，绝不写进 cmd.foeId（那只认逐支真 id）。
+  //   没点兵种时由 c 层追问打哪一支，b 层不替玩家挑。
+  function foeGroupIds(name){
+    if(!name)return [];
+    return REG.enemies.filter(e=>e.person===name||(e.name&&e.name.indexOf(name+'部')===0)).map(e=>e.id);
+  }
+  function foeWords(){
+    const t={};
+    for(const e of REG.enemies)t[e.id]=[e.name,...(FOE_ALIASES[e.id]||[])];
+    for(const L of (REG.leaders||[])){
+      if(!L||L.side!=='red'||!L.name)continue;
+      const ids=foeGroupIds(L.name);
+      if(!ids.length)continue;
+      const w=[L.name,L.name+'队',L.name+'部'];
+      if(L.courtesy)w.push(L.courtesy);
+      t['G:'+(L.group||L.name)]=w;
+    }
+    return t;
+  }
+  // B1b：把「<将名>部·<兵种>」这类精确敌军单位圈出来（包括本图没有这位红将时的写法）。
+  //   长词优先：精确全名（如「胡轸部·枪兵」）会压过「胡轸部」与里面的「枪兵」，
+  //   于是玩家点名兵种时不会降级成笼统武将名，也不会被我方兵种词抢走。
+  function namedFoeSpans(text){
+    const table=foeWords();
+    const exactIds=new Set(REG.enemies.map(e=>e.id));
+    const raw=cmdFindSpans(text,table);
+    const spans=raw.filter(s=>exactIds.has(s.id)||/^E_(INF|ARC|CAV)$/.test(s.id));
+    const groups=raw.filter(s=>s.id.indexOf('G:')===0);
+    const synthetic=[];
+    const re=/[\u4e00-\u9fa5]{1,4}部·(枪兵|弓兵|骑兵)/g;
+    let m;
+    while((m=re.exec(text))){
+      // 正则可能把前面的动词一起吞进来（「攻击胡轸部·枪兵」→「攻击胡轸」），
+      //   把动作词与引导虚字从人名前缀剥掉，再圈「胡轸部·枪兵」这一段。
+      const tail='部·'+m[1];
+      let name=m[0].slice(0,m[0].length-tail.length),start=m.index;
+      // 正则最多回看 4 字，可能把「攻击」「击」切进前缀；反复剥动作词与虚字，
+      //   再按人名的常见长度（≤3 字，如「夏侯惇」）取末段，保证精确 span 不被拉长。
+      for(let k=0;k<4;k++){
+        let changed=false;
+        for(const [,ws] of TXT_ACTIONS)for(const w of ws){
+          while(name.length>w.length&&name.indexOf(w)===0){name=name.slice(w.length);start+=w.length;changed=true;}
+        }
+        const lead=/^(?:的|让|叫|命令|命|请|给|把|打|攻|击|去|跟|掩护|护卫|保护|对|向|朝|往|和|与|及)+/.exec(name);
+        if(lead){name=name.slice(lead[0].length);start+=lead[0].length;changed=true;}
+        if(!changed)break;
+      }
+      if(name.length>3){const cut=name.length-3;name=name.slice(cut);start+=cut;}
+      if(!name)continue;
+      const w=name+tail;
+      // 我方默认名也是「赵云部·骑兵」这种形状，不能当敌军
+      if(REG.units.some(u=>u.name===w))continue;
+      const s={id:'RAW:'+w,w,start,end:start+w.length,branch:m[1]};
+      if(spans.some(x=>x.start<=s.start&&x.end>=s.end))continue;
+      synthetic.push(s);
+    }
+    // 全名已覆盖的组内简称不再单独留（否则「胡轸部·枪兵」还会带出「胡轸部」）
+    const all=[...spans,...synthetic,...groups].sort((a,b)=>b.w.length-a.w.length||a.start-b.start);
+    const kept=[];
+    for(const h of all)if(!kept.some(k=>h.start<k.end&&k.start<h.end))kept.push(h);
+    return {spans:kept,
+      exactSpans:kept.filter(s=>exactIds.has(s.id)||/^E_(INF|ARC|CAV)$/.test(s.id)),
+      groupSpans:kept.filter(s=>s.id.indexOf('G:')===0),
+      rawSpans:kept.filter(s=>s.id.indexOf('RAW:')===0)};
+  }
+  // B1b：显式集体主语（玩家原话字面说的，不是补全/继承出来的）
+  const COLLECTIVE_WORDS=['全员','所有人','所有部队','全体将士','全体','全军','全部','全都','各队',
+    '三军','众将','诸位','各位','弟兄们','兄弟们','大家'];
   // ── 168：未识别的将军名不许静默开走全军 ─────────────────────────────
   // 166 之后玩家惯用将军名下令。点了一个"像人名、却不在 leaders 表"的名字时，
   // 老行为是当成"没点名"→ c 层按"画面内全部"执行，8 支一起走且无提示（12-12 实测）。
@@ -451,6 +523,8 @@
     for(const id in uw)if(uw[id].indexOf(w)>=0)return true;
     if(landmarkNames().indexOf(w)>=0)return true;
     for(const e of REG.enemies)if(e.name===w)return true;
+    const fw=foeWords();
+    for(const id in fw)if(fw[id].indexOf(w)>=0)return true;
     const all=[];
     for(const k in UNIT_ALIASES)all.push(...UNIT_ALIASES[k]);
     if(all.indexOf(w)>=0)return true;
@@ -496,13 +570,53 @@
   //   界面只负责把 reason 显示出来，不自己写一套规则（第二套规则必然和第一套漂移）。
   const NAME_MAX_LEN=6;
   const NAME_CHARS=/^[\u4e00-\u9fa5A-Za-z0-9]+$/;
+  // ── B1a（173）：地图原始默认名带「·」，不是玩家自定义格式 ──────────────
+  //   两图编成都是 `<武将名>部·<兵种>`（关羽部·枪兵）。NAME_CHARS 有意不收标点，
+  //   自定义名仍只许汉字/字母/数字；这里只给**本单位自己的原始默认名**开精确豁免：
+  //   不全局放开「·」，也不让别支部队的默认名或任意含标点的输入混过去。
+  //   注册表注入的对象只带 id/name/aliases/role/person/type（没有 baseName），
+  //   所以原名按可信事实复原：① 若带 baseName 就直接用；② 否则由编成规则反推——
+  //   组前缀取 id 的 `<组>_<序号>`，`<组>_1` 的现名/旧名、或武将表里形如
+  //   `<将名>部·<其兵种>` 的名字给出将名，再拼回 `将名部·<本支兵种>`。
+  //   只与复原出的那一个字符串比全等，不把当前输入本身当白名单。
+  function generalOfDefaultName(s,type){
+    const m=/^([\u4e00-\u9fa5]{1,4})部·(枪兵|弓兵|骑兵)$/.exec(String(s||'').trim());
+    return m&&m[2]===type?m[1]:'';
+  }
+  function originUnitName(u){
+    if(!u)return '';
+    if(typeof u.baseName==='string'&&u.baseName)return u.baseName;
+    const type=u.type;
+    if(!type)return '';
+    const gm=/^(.+)_(\d+)$/.exec(String(u.id||''));
+    if(!gm)return '';
+    const gid=gm[1];
+    // ① 武将表还在时最直接：组 -> 将名（只认本单位里那位将该组组长）
+    for(const L of (REG.leaders||[])){
+      if(L&&L.group===gid&&L.name&&REG.units.some(x=>x&&x.id===L.id))return L.name+'部·'+type;
+    }
+    // ② 全组改名后 leaders() 会被清空：从组长支（<组>_1）的现名/旧名恢复将名
+    const head=REG.units.find(x=>x&&x.id===gid+'_1');
+    if(head){
+      for(const s of [head.name,...(head.aliases||[])]){
+        const g=generalOfDefaultName(s,head.type);
+        if(g)return g+'部·'+type;
+      }
+    }
+    // ③ 兜底：改过名的本支旧名里仍留着原默认名
+    for(const s of [u.name,...(u.aliases||[])]){
+      const g=generalOfDefaultName(s,type);
+      if(g)return g+'部·'+type;
+    }
+    return '';
+  }
   function checkUnitRename(id,name){
     const raw=String(name==null?'':name).trim();
     const self=REG.units.find(u=>u.id===id);
     if(!self)return{ok:false,reason:'没有这支部队'};
     if(!raw)return{ok:false,reason:'名字不能为空'};
     if(raw.length>NAME_MAX_LEN)return{ok:false,reason:`最多 ${NAME_MAX_LEN} 个字`};
-    if(!NAME_CHARS.test(raw))return{ok:false,reason:'只用汉字、字母或数字'};
+    if(!NAME_CHARS.test(raw)&&raw!==originUnitName(self))return{ok:false,reason:'只用汉字、字母或数字'};
     // "敌"开头是敌军的构词法（敌骑兵队）；允许它等于把两边的叫法搅在一起
     if(/^敌/.test(raw))return{ok:false,reason:'「敌」开头是敌军的叫法'};
     if(UNIT_ALIASES.ALL.indexOf(raw)>=0)return{ok:false,reason:`「${raw}」指的是全军`};
@@ -2992,7 +3106,11 @@
     acts.sort((a,b)=>a.i-b.i);
     const a=acts[0];
     if(!ups.some(sp=>sp.start>a.i))return false;      // 部队都在动作前：正常语序
-    const pre=t.slice(0,a.i);
+    let pre=t.slice(0,a.i);
+    // B1b：「关羽」的「关」正好在 PLACE_KIND_WORDS 里，会把「关羽攻击胡轸部·枪兵」误判乱序。
+    //   先把已知我方武将称呼从动作前摘掉，再判这个地方类别词是不是真在讲地点。
+    const lw=leaderWords();
+    for(const id in lw)for(const w of lw[id])pre=pre.split(w).join('');
     if(!PLACE_KIND_WORDS.test(pre))return false;      // 动作前不是"地点＋的"：放行
     if(PREP_WORDS.test(t))return false;               // 句中有方位介词：有骨架，放行
     return true;
@@ -3002,7 +3120,63 @@
   // 缺件主要由 c 层在执行前统一校验并追问；**例外是成句性**（115 `clauseGate`）——
   //   一句话缺的是"必需成分"（打谁/占哪儿）时，那不是"待补的槽"，而是这句话没成立，
   //   必须在 b 层就回"听不懂并说明缺哪一问"，否则 c 层只能用默认值替玩家补上。
-  function parseCommand(raw,opt){
+  // B1b：把原话里的敌方 span 写成 c 层能用的形状。
+  //   exact=true 才给 foeId（逐支真 id）；只点了一整部时给 group/branch/candidates、foeId=null。
+  function describeFoeSpan(sp){
+    if(!sp)return null;
+    const exact=REG.enemies.find(e=>e.id===sp.id)||null;
+    const isExact=!!exact||/^E_(INF|ARC|CAV)$/.test(sp.id);
+    const groupKey=sp.id.indexOf('G:')===0?sp.id.slice(2):null;
+    let person=null,group=groupKey,branch=sp.branch||null,candidates=[];
+    if(exact){
+      person=exact.person||null;
+      group=person||null;
+      const typ=/枪兵|弓兵|骑兵/.exec(exact.name||'');
+      branch=branch||(typ&&typ[0])||null;
+      candidates=person?foeGroupIds(person):[exact.id];
+    }else if(groupKey){
+      const L=(REG.leaders||[]).find(l=>l.side==='red'&&(l.group||l.name)===groupKey);
+      person=L?L.name:null;
+      candidates=foeGroupIds(person||groupKey);
+    }else if(sp.id.indexOf('RAW:')===0){
+      const m=/^([\u4e00-\u9fa5]+?)部·(枪兵|弓兵|骑兵)$/.exec(sp.w);
+      person=m?m[1]:null;
+      group=person||null;
+      candidates=foeGroupIds(person);
+    }
+    return {source:'spoken',raw:sp.w,exact:isExact,foeId:isExact?sp.id:null,
+      group:group||null,person:person||null,branch:branch||null,candidates};
+  }
+  // B1b：指代消解依据。无论解出与否都给出可核验的来源，c 层/日志据此判断信不信这一次补全。
+  //   spoken 只看**原话**（cmdNorm 后、省略还原前），不拿补全结果反推"玩家说了代词"。
+  function pronounOf(spoken,ell,cmd,refuse){
+    const m=ELL_PRONOUN.exec(String(spoken||''));
+    if(!m)return null;
+    const pronoun=m[0];
+    const snap=ctxSnapshot();
+    const f=snap&&snap.focus;
+    if(ell&&ell.text&&f){
+      const targetId=(cmd&&cmd.foeId)||(cmd&&cmd.leaderId)||f.foe||null;
+      const targetName=targetId?(cmd&&cmd.foeId?foeName(targetId):unitName(targetId)):null;
+      const kind=ell.kind||'ctx';
+      const reason=f.foe
+        ?`上一句任务（${ell.from}）的目标是「${foeName(f.foe)}」，本句「${pronoun}」按上下文还原指向它`
+        :(f.units&&f.units.length
+          ?`上一句任务（${ell.from}）派出的部队是「${ellUnits(f.units)}」，本句「${pronoun}」按上下文还原指向它`
+          :`上一句任务（${ell.from}）提供了上下文，本句「${pronoun}」据此还原`);
+      return {pronoun,resolved:true,targetId,targetName,from:ell.from,kind,reason,
+        evidence:{focusId:ell.from,focusKind:f.kind||null,focusFoe:f.foe||null,
+          focusUnits:(f.units||[]).slice(),ellipsisKind:kind,completedText:ell.text}};
+    }
+    const ask=(cmd&&cmd.action==='FOLLOW')
+      ?`掩护谁？「${pronoun}」没有可沿用的上文目标，请说个部队名或地名。`
+      :`「${pronoun}」是指哪一支、还是哪一处？请说个部队名或地名。`;
+    return {pronoun,resolved:false,reason:'没有可沿用的上一条目标，不替玩家猜',
+      ask,refusal:refuse||null,evidence:{focusId:null,hasFocus:!!f}};
+  }
+  // B1b：parseCommandCore 的现场证据，由外壳同步取走并写到 cmd 的三类来源字段上。
+  let curProvenance=null;
+  function parseCommandCore(raw,opt){
     // 170：口水前缀要在任何归一之前从**最原始**的话里取，后半段由 cmdNorm 剥掉后再解析。
     const fillerPrefix=fillerPrefixOf(raw);
     // 115：`opt.chain` ＝"这是组合句里的一段"。**成句性判据要看整句**——
@@ -3023,6 +3197,7 @@
     //   94 实测：拿补全后的 text 兜底，A03/A06/B06 三句省略句会被误标，93 金标当场报 7 条红。
     //   走 cmdNorm 是为了让 92 的同音纠正生效（「住守」→「驻守」），它不碰省略还原。
     const spokenText=cmdNorm(raw);
+    curProvenance={spokenText,ellInfo:null};
     // 116：语序闸放在省略还原**之前**——乱序句不该被"补全"救活，补全只会让它更像命令。
     if(illOrdered(spokenText))
       return {cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[]},
@@ -3032,13 +3207,17 @@
     //   ① 在域外判定之前：省略句没有实体、没有动作词，domainEvidence 一定返回空，
     //     放后面等于永不执行；② 在动作识别之前：还原产物要重新走一遍同一个识别，不能绕过；
     //   ③ 在 normalizeRoles 之后：「追上他」的"他"要指向归一后的实体名，顺序反了就对不上。
+    let ellInfo=null;
     if(ctxReader){
       const ell=resolveEllipsis(raw,ctxSnapshot());
       if(ell&&ell.refuse)
-        return {cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[]},
+        return {cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[],
+          explicitNamed:null,explicitCollective:null,completedSubject:null,
+          explicitFoe:null,foeNeedsBranch:false,pronounResolution:pronounOf(spokenText,null)},
           clarification_required:true,missing:'ctx',assistantQuestion:ell.refuse};
-      if(ell&&ell.text)raw=ell.text;
+      if(ell&&ell.text){raw=ell.text;ellInfo=ell;}
     }
+    if(curProvenance)curProvenance.ellInfo=ellInfo;
     let text=cmdNorm(raw);
     // 开场白剥离：**保留主语词**。"各队注意，向北撤退"原来把"各队注意"整段删掉，
     //   主语跟着没了，等于玩家点了名却没人受命（61 改）。
@@ -3097,7 +3276,14 @@
       text=text.replace(/(休要|不得|不许|不要)?放走/g,'');
       var noEscape=true;
     }
-    const cmd={action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[]};
+    const cmd={action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[],
+      // B1b：三类主语来源（各自独立，不合并成一个"主语"字段）。
+      //   explicitNamed      = 原话点名（字面出现了我方武将/部队/序号）
+      //   explicitCollective = 显式集体主语（字面出现「全员/所有人/全军…」）
+      //   completedSubject   = 上下文补全（省略还原/代词/弓兵自动补，字面没有）
+      explicitNamed:null,explicitCollective:null,completedSubject:null,
+      // B1b：原话点名的敌方目标；foeNeedsBranch 表示只点了一整部、没点兵种，交 c 层追问。
+      explicitFoe:null,foeNeedsBranch:false,pronounResolution:null};
     // 170：被丢掉的前半段写进注记——不静默丢弃（"无静默改写"口径）。
     if(fillerPrefix)cmd.unsupported.push(`已忽略前面的话：「${fillerPrefix}」`);
     // 域外：这句话里一个战场成分都没有 → 根本不进解析，直接交回 c 层按"不是命令"回应。
@@ -3236,7 +3422,8 @@
       const type={枪兵:'INF',弓兵:'ARC',骑兵:'CAV',步兵:'INF'}[m[2]];
       return {id:'E_'+type,start:m.index,end:m.index+m[0].length,w:m[0]};
     })();
-    const foeSpans=cmdFindSpans(text,foeWords());
+    const nf=namedFoeSpans(text);
+    const foeSpans=nf.spans.slice();
     if(foeOf&&!foeSpans.some(f=>f.start<foeOf.end&&foeOf.start<f.end))foeSpans.push(foeOf);
     const friendSpans=cmdFindSpans(text,unitWords())
       .filter(s=>!foeSpans.some(f=>s.start<f.end&&f.start<s.end)&&text[s.start-1]!=='敌');
@@ -3245,9 +3432,17 @@
     //   这不是特判主将，规则是**一个集合和它的子集同时出现时取集合**。
     // 158 b：兵种词在派令时展开成同兵种全部部队。展开只发生在这一步——
     //   词表、起名屏、domainEvidence 都不动（141 的真名特例由 armIdsOfWord 判）。
-    const rawUnitIds=[...new Set(friendSpans.flatMap(s=>armIdsOfWord(s.w)||[s.id]))];
+    let rawUnitIds=[...new Set(friendSpans.flatMap(s=>armIdsOfWord(s.w)||[s.id]))];
+    // B1b：「全员」这类显式集体词在 COLLECTIVE_WORDS 里、未必在 UNIT_ALIASES.ALL 里，
+    //   玩家明说了全员就按 ALL 执行，不留空让 c 层改按选中/画面猜。
+    if(cmdFindSpans(spokenText,{ALL:COLLECTIVE_WORDS}).length)rawUnitIds=['ALL'];
     const unitIds=rawUnitIds.includes('ALL')?['ALL']:rawUnitIds;
-    const foeIds=[...new Set(foeSpans.map(s=>s.id))];
+    // B1b：组/RAW 记号不是逐支敌军 id，只进 explicitFoe，绝不进 foeIds → cmd.foeId。
+    const exactSet=new Set(REG.enemies.map(e=>e.id));
+    const foeIds=[...new Set(foeSpans.map(s=>s.id).filter(id=>exactSet.has(id)||/^E_(INF|ARC|CAV)$/.test(id)))];
+    const spokenFoeMain=namedFoeSpans(spokenText).spans[0]||null;
+    cmd.explicitFoe=describeFoeSpan(spokenFoeMain);
+    cmd.foeNeedsBranch=!!(cmd.explicitFoe&&!cmd.explicitFoe.exact);
     // ── 166：主语改写（只在注入了 leaders 的图上生效；老图逐字不变）──────────
     // 老部队名（枪兵队乙／一队／二队）已不是合法主语：它们命中了 unitWords 里的旧词，
     // 但 166 只认武将。兵种词单独做主语也不落命令，要追问是哪位将军的。
@@ -3714,13 +3909,72 @@
     //   而"上一条说过"对所有动作都一样该补（B10「用箭射」、B19「继续打」都靠这一步）。
     //   补完仍没有目标是 c 层的事（点名下令→追问；喊话→打眼前那支，62）。
     if(!chainSeg){
-      if(cmd.action==='ATTACK'&&!cmd.foeId&&!cmd.dir&&!cmd.locId&&!(cmd.ops&&cmd.ops.length))
+      // B1b：原话已经点了敌军（哪怕是整部）时不从上下文继承旧 foeId——那是替玩家换目标
+      if(cmd.action==='ATTACK'&&!cmd.foeId&&!cmd.foeNeedsBranch&&!cmd.dir&&!cmd.locId&&!(cmd.ops&&cmd.ops.length))
         valveFromCtx(cmd,text);
       const g=clauseGate(cmd,text);
       if(g)return {cmd,clarification_required:true,missing:g.need==='target'?'target':'location',
         assistantQuestion:g.question};
     }
     return {cmd,clarification_required:false};
+  }
+  // B1b：三类来源字段统一在出口贴到 cmd 上，所有早退路径都覆盖。
+  //   判据只用 spokenText（原话，省略还原前）与 ellInfo（上下文补全记录），
+  //   绝不看补全后的 text 来推"玩家自己说了主语"——那是 172 多段命令的教训。
+  function attachProvenance(cmd,pv){
+    if(!cmd||!pv)return;
+    const spoken=pv.spokenText||'',ell=pv.ellInfo||null;
+    const fSpans=namedFoeSpans(spoken).spans;
+    if(!cmd.explicitFoe&&fSpans.length){cmd.explicitFoe=describeFoeSpan(fSpans[0]);cmd.foeNeedsBranch=!cmd.explicitFoe.exact;}
+    const leaders=cmdFindSpans(spoken,leaderWords())
+      .filter(s=>!fSpans.some(f=>s.start<f.end&&f.start<s.end)&&spoken[s.start-1]!=='敌');
+    // 「所有人/全军/各队…」是 UNIT_ALIASES.ALL 里的词，归显式集体，不重复算作"原话点名"
+    const collWords=new Set(COLLECTIVE_WORDS);
+    const friends=cmdFindSpans(spoken,unitWords())
+      .filter(s=>!fSpans.some(f=>s.start<f.end&&f.start<s.end)&&spoken[s.start-1]!=='敌'
+        &&s.id!=='ALL'&&!collWords.has(s.w));
+    const coll=cmdFindSpans(spoken,{ALL:COLLECTIVE_WORDS});
+    if(leaders.length){
+      cmd.explicitNamed={source:'spoken',kind:'leader',raw:leaders.map(s=>s.w).join('、'),
+        leaderId:leaders[0].id,unitIds:[],
+        spans:leaders.map(s=>({word:s.w,id:s.id,start:s.start,end:s.end}))};
+    }else if(friends.length){
+      const ids=[...new Set(friends.flatMap(s=>armIdsOfWord(s.w)||[s.id]))];
+      cmd.explicitNamed={source:'spoken',kind:ids.some(id=>/^#\d+$/.test(id))?'ordinal':'unit',
+        raw:friends.map(s=>s.w).join('、'),leaderId:null,unitIds:ids,
+        spans:friends.map(s=>({word:s.w,id:s.id,start:s.start,end:s.end}))};
+    }
+    if(coll.length){
+      cmd.explicitCollective={source:'spoken',raw:coll.map(s=>s.w).join('、'),unitIds:['ALL'],
+        spans:coll.map(s=>({word:s.w,start:s.start,end:s.end}))};
+    }
+    if(cmd.explicitNamed||cmd.explicitCollective)cmd.completedSubject=null;
+    else if(ell&&ell.text){
+      const addedIds=[...new Set(cmdFindSpans(ell.text,subjectWords())
+        .filter(s=>!namedFoeSpans(ell.text).spans.some(f=>s.start<f.end&&f.start<s.end))
+        .map(s=>s.id))];
+      cmd.completedSubject={source:'ctx',kind:ell.kind,from:ell.from||null,
+        ids:addedIds,unitIds:(cmd.unitIds||[]).slice(),leaderId:cmd.leaderId||null,
+        reason:`原话未点名，按上一句上下文（${ell.from||'CTX'}）的「${ell.kind}」还原补出`,
+        evidence:{ellipsisKind:ell.kind,focusId:ell.from||null,completedText:ell.text}};
+    }else if(cmd.subjectAuto){
+      cmd.completedSubject={source:'auto',kind:'arrow',unitIds:(cmd.unitIds||[]).slice(),leaderId:null,
+        reason:'「放箭」按产品规则自动锁弓兵，原话未点名',evidence:{ellipsisKind:null,focusId:null}};
+    }else if(cmd.unitIds&&cmd.unitIds.indexOf('ALL')>=0&&GROUP_SUBJ.test(spoken)){
+      cmd.completedSubject={source:'auto',kind:'group',unitIds:['ALL'],leaderId:null,
+        reason:'原话只有群体词，按全体执行',evidence:{ellipsisKind:null,focusId:null}};
+    }
+    cmd.pronounResolution=pronounOf(spoken,ell,cmd);
+    if(cmd.pronounResolution&&!cmd.pronounResolution.resolved
+       &&(cmd.action==='FOLLOW'||/掩护|护卫|保护|跟着|跟随|领军/.test(spoken)))
+      cmd.pronounResolution.ask=`掩护谁？「${cmd.pronounResolution.pronoun}」没有可沿用的上文目标，请说个部队名或地名。`;
+  }
+  function parseCommand(raw,opt){
+    curProvenance=null;
+    const res=parseCommandCore(raw,opt);
+    if(res&&res.cmd&&curProvenance)attachProvenance(res.cmd,curProvenance);
+    curProvenance=null;
+    return res;
   }
 
   // ── 自相矛盾的军令（62，上司给的例子：「全军撤退并按兵不动」）────────────────
@@ -3813,7 +4067,8 @@
       }
       return null;
     }
-    const spans=cmdFindSpans(t,foeWords());
+    const exactIds=new Set(REG.enemies.map(e=>e.id));
+    const spans=cmdFindSpans(t,foeWords()).filter(s=>exactIds.has(s.id)||/^E_(INF|ARC|CAV)$/.test(s.id));
     if(spans.length)return {ok:true,value:spans[0].id};
     const uid=typeCharHit(t);
     if(uid){

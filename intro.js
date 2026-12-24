@@ -23,8 +23,27 @@ globalThis.INTROWIRE = (function () {
   //   真的入口：卡片里自带 🎤（#mMic 在 z-index 15 的浮层上，被 z-index 60 的开屏盖住，
   //   手指根本按不到），识别原文与系统回执都回到这一栏，模型没就绪「下一步」不放行。
   function wireIntro(dep) {
+    dep = dep || {};
+    // V1（173）：这里原来直接写 `unitSetup.open()`，但函数作用域从没接过 dep.unitSetup，
+    //   240ms 后必定 ReferenceError 被 catch 吞掉——开屏关了，起名屏永远不出现。
+    //   同时把"本次是不是首次流程"在 attach 时定死，后续 close/重开不改变。
+    const unitSetup = dep.unitSetup || null;
+    let seen = false;
+    try { seen = sessionStorage.getItem('hbq.intro.seen') === '1'; } catch (_) {}
+    const initial = !seen;
+    let setupError = initial && (!unitSetup || typeof unitSetup.open !== 'function')
+      ? '起名屏未装配（unitSetup.open 不可用）' : null;
     const el = document.getElementById('intro');
-    if (!el || !el.classList) return null;
+    if (!el || !el.classList) {
+      // 没有开屏 DOM 时保留只读契约：首次仍报 requiresInitialSetup=true 并给出阻塞原因，
+      //   共用线不用等一个永远不会出现的起名屏；同标签重开则照旧 false。
+      const why = initial ? '开屏节点缺失（#intro）' : null;
+      return {
+        isOpen: () => false, close() { }, speech() { }, status() { }, download() { }, note() { }, hearing() { },
+        requiresInitialSetup: () => initial,
+        initialSetupError: () => why,
+      };
+    }
     // 130 的坑：这块**只能是文字行**。以前拿 #introVoice（整个容器）当写入目标，
     //   加了 🎤 之后一次 setLine 就把按钮从 DOM 里擦掉——点了没反应的第二种死法。
     const lineEl = document.getElementById('introVoiceLine') || document.getElementById('introVoice');
@@ -93,19 +112,34 @@ globalThis.INTROWIRE = (function () {
       //   这样进局后第一次按 🎤 不用再等。prep() 自带去重，重复调用不会再开一趟。
       setTimeout(() => { prep().catch(() => {}); }, 300);
       // 121：开屏关掉之后进部队设置——语音自检过、人就在局里了，先把自己的部队叫顺口，再开打。
-      setTimeout(() => { try { unitSetup.open(); } catch (_) {} }, 240);
+      // 173 V1：close 有 open 守卫，整趟装配只会排一次；这里再兜住 open 缺失/抛错的情况，
+      //   把阻塞原因留给 initialSetupError() 上给共用线，别让异常被静默吞掉。
+      setTimeout(() => {
+        try {
+          if (!unitSetup || typeof unitSetup.open !== 'function') {
+            setupError = setupError || '起名屏未装配（unitSetup.open 不可用）';
+            return;
+          }
+          unitSetup.open();
+        } catch (e) {
+          setupError = '起名屏打开异常：' + String((e && e.message) || e);
+        }
+      }, 240);
     };
 
     // 同一个标签页里只显示一次：点「再来一局」是整页重载，不该把开屏再甩一遍。
     //   但预热照旧——重载后引擎要重新实例化，不预热的话第一次按 🎤 又变回 6 秒。
-    let seen = false;
-    try { seen = sessionStorage.getItem('hbq.intro.seen') === '1'; } catch (_) {}
     if (seen) {
       open = false;
       el.style.display = 'none';
       try { document.body.classList.remove('intro-open'); } catch (_) {}
       setTimeout(() => { prep().catch(() => {}); }, 800);
-      return { isOpen: () => false, close() { }, speech() { }, status() { }, download() { }, note() { } };
+      return {
+        isOpen: () => false, close() { }, speech() { }, status() { }, download() { }, note() { },
+        hearing() { },
+        requiresInitialSetup: () => false,
+        initialSetupError: () => null,
+      };
     }
 
     // 130：设备根本不支持录音（非 https / 无 getUserMedia）时，先说清楚，别让人对着 🎤 按半天。
@@ -177,6 +211,12 @@ globalThis.INTROWIRE = (function () {
     return {
       isOpen: () => open,
       close,
+      // 173 V1 与共用线 G1 的约定：本次装配是否必须走首次开屏+起名。
+      //   首次为 true、同标签重开为 false，生命周期内固定不变（关屏、进起名都不改）。
+      requiresInitialSetup: () => initial,
+      // 只读的阻塞原因：正常为 null；起名屏未装配或 open() 抛错时给出可定位的文本。
+      //   G1 用它决定是否走兜底，避免空等一个永远不会出现的起名屏。
+      initialSetupError: () => setupError,
       // 给 wireVoice 用的"非识别结果"提示：麦克风刚就绪要重按、上一句还在识别之类。
       note(text) { if (open && text) setLine(esc(text)); },
       // 134：边说边显示。开屏是这个 demo 里玩家第一次说话的地方，识别文本必须在这里就看得见——
