@@ -455,6 +455,7 @@
       off: { x: 0, y: 0 },
       // ── 108 新增：都是**纯画面**的量，d 层一个都不读 ──────────────────
       spd: 0,          // 平滑后的实际速度（格/秒），用于纵向拉伸与微摆幅度
+      poseSpd: 0,      // 仅控制停步时的姿态收稳
       goAt: -1e9,      // 起步那一帧的 clock（起步延迟的基准）
       pushSpan: 0,     // 这一次起步的错峰跨度（秒，按剩余路程缩放，见 update）
       stopAt: -1e9,    // 上一次开始站立的那一帧（判"停够 REST 没"）
@@ -519,6 +520,7 @@
   // 用途只有两个：开局铺位，以及测试里造"已经站在某套阵型上"的假单位。
   function setFormation(u, key) {
     const st = stateOf(u);
+    if (!u.spd) { st.spd = 0; st.poseSpd = 0; }
     const k = FORM_SLOTS[key] ? key : 'BLOCK';
     const cells = cellsOf(u, k);
     const T = tile();
@@ -675,6 +677,7 @@
       //   107 立的规矩（朝向只能有一个账本）在这里同样成立，所以由积分器写、这里只读。
       //   剩下的台阶（20Hz 写 / 60fps 读）用 SPD_TAU 低通，仍是同一份数据。
       const rawSpd = Number.isFinite(u.spd) ? u.spd : 0;
+      const priorSpd = st.spd;
       // 161：**涨得慢、收得快**。原来上下共用 0.3 秒：停步之后队形还要绷 0.3 秒才收回，
       //   换图/搬兵/剧本落位之后更明显——那一瞬 `u.spd` 已经是 0，队形却还按上一处的
       //   速度拉着，看起来就是"站定了还在跑"。降速走 0.07 秒，约 0.2 秒收干净。
@@ -685,11 +688,19 @@
         const tau = rawSpd < st.spd ? PARAMS.SPD_TAU_DOWN : PARAMS.SPD_TAU;
         st.spd += (rawSpd - st.spd) * (1 - Math.exp(-dt / tau));
       }
+      // 停步后只让拉伸姿态短暂收稳。步态仍由实际速度决定，重新起步立即接回。
+      if (rawSpd > 0) st.poseSpd = 0;
+      else {
+        if (priorSpd > 0) st.poseSpd = priorSpd;
+        st.poseSpd *= Math.exp(-dt / .10);
+        if (st.poseSpd < .01) st.poseSpd = 0;
+        else if (st.poseSpd > 0) dirty = true;
+      }
       // 161：**搬兵不是走**。一次跨 3 格以上的位移只可能是 teleport（换图、复活、剧本），
       //   这时候把速度与让位全部清零——否则新位置的头几帧还挂着上一处的"在跑"姿态。
       const cx0 = Number.isFinite(u.cx) ? u.cx : u.x, cy0 = Number.isFinite(u.cy) ? u.cy : u.y;
       if (st._lx != null && Math.hypot(cx0 - st._lx, cy0 - st._ly) > 3) {
-        st.spd = 0; st.sq = 0; st.sqPush = 0; st.sqOn = false;
+        st.spd = 0; st.poseSpd = 0; st.sq = 0; st.sqPush = 0; st.sqOn = false;
       }
       st._lx = cx0; st._ly = cy0;
 
@@ -751,6 +762,61 @@
     const a = anchorOf(u, ax, ay);
     return menAt(u, a.x, a.y, view);
   }
+  // 桥面只影响画出的兵位。按地形连通块取得桥面边界，缓存不参与寻路。
+  let bridgeWorld = null, bridgeCache = new Map();
+  function nearbyDeck(x, y) {
+    if (typeof SIM === 'undefined' || !SIM.tileBase) return null;
+    if (bridgeWorld !== SIM) { bridgeWorld = SIM; bridgeCache = new Map(); }
+    const key = x + ',' + y;
+    if (bridgeCache.has(key)) return bridgeCache.get(key);
+    let seed = null, best = Infinity;
+    for (let dy = -5; dy <= 5; dy++) for (let dx = -5; dx <= 5; dx++) {
+      const d = dx * dx + dy * dy;
+      if (d < best && SIM.tileBase(x + dx, y + dy) === 'bridge') {
+        seed = [x + dx, y + dy]; best = d;
+      }
+    }
+    let deck = null;
+    if (seed) {
+      const queue = [seed], seen = new Set([seed.join(',')]);
+      let x0 = seed[0], x1 = x0, y0 = seed[1], y1 = y0;
+      for (let i = 0; i < queue.length && i < 1024; i++) {
+        const [cx, cy] = queue[i];
+        x0 = Math.min(x0, cx); x1 = Math.max(x1, cx);
+        y0 = Math.min(y0, cy); y1 = Math.max(y1, cy);
+        for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+          const nx = cx + dx, ny = cy + dy, k = nx + ',' + ny;
+          if (!seen.has(k) && SIM.tileBase(nx, ny) === 'bridge') { seen.add(k); queue.push([nx, ny]); }
+        }
+      }
+      if (queue.length < 1024) deck = { x0, x1, y0, y1, vertical: y1 - y0 >= x1 - x0 };
+    }
+    bridgeCache.set(key, deck);
+    return deck;
+  }
+  function bridgeDraw(u, ax, ay, view) {
+    // 滞后情报只画快照，不读敌军实时路径来决定收阵。
+    if ((view && view !== u) || !Number.isFinite(u.x) || !Number.isFinite(u.y)) return null;
+    const d = nearbyDeck(Math.round(u.x), Math.round(u.y));
+    if (!d) return null;
+    const along = d.vertical ? u.cy : u.cx;
+    if (!Number.isFinite(along)) return null;
+    const lo = d.vertical ? d.y0 : d.x0, hi = d.vertical ? d.y1 : d.x1;
+    const cross = d.vertical ? u.cx : u.cy;
+    const c0 = d.vertical ? d.x0 : d.y0, c1 = d.vertical ? d.x1 : d.y1;
+    if (!Number.isFinite(cross) || cross < c0 - 1.5 || cross > c1 + 1.5) return null;
+    const on = along >= lo - 1 && along <= hi + 1;
+    const route = (u.path || []).slice(0, 12).some(p => p && p.x >= d.x0 && p.x <= d.x1 && p.y >= d.y0 && p.y <= d.y1);
+    const next = u.path && u.path[0];
+    const leaving = next && (along < lo ? (d.vertical ? next.y : next.x) < along : (d.vertical ? next.y : next.x) > along);
+    if (!on && !route && !leaving) return null;
+    const outside = Math.max(lo - along, along - hi, 0);
+    // 前后各留出队深，再用两格完成收拢或展开。
+    const z = Math.min(1, Math.max(0, (outside - 2.2) / 2.2));
+    const strength = 1 - z * z * (3 - 2 * z);
+    return strength > 0 ? { vertical: d.vertical, center: (c0 + c1) / 2,
+      half: (c1 - c0 + 1) / 2 - .22, strength } : null;
+  }
   function menAt(u, ax, ay, view) {
     const v = view || u;
     const T = tile();
@@ -766,7 +832,7 @@
     //   原来的队形是常数，走得快走得慢一样紧，看着像一块被拖动的刚体。
     // ⚠️ 只乘在这里（绘制），**不要写回 st.men**：st.men 是往模板逼近的过渡量，
     //   把拉伸混进去，换阵时拉伸会被当成"没站好"反复修正。footprint 更不受影响（它读模板）。
-    const v01 = Math.min(1, (st.spd || 0) / PARAMS.V_NORM);
+    const v01 = Math.min(1, (st.spd || st.poseSpd || 0) / PARAMS.V_NORM);
     // 161（第五轮 "敌人抽动"）：**"在不在走"只能看速度，不能看 path 空不空**。
     //   原来的 `moving = path.length>0` 有两个后果，都是玩家眼里的一抽一抽：
     //   ① `goalStep` 推进（方向推进／扫荡／集结）根本不给 path，它一步一步挪——
@@ -777,7 +843,7 @@
     //   ② 交战/驻守时 path 被清空，同一支部队每清一次路径就抖一下。
     //   现在拉伸量与速度连续成正比（不再"有路径才乘"），只留一个极小的起步阈值决定
     //   要不要迈步——阈值远低于肉眼能分辨的位移，所以看不到开关的那一下。
-    const moving = v01 > 0.02;
+    const moving = st.spd / PARAMS.V_NORM > 0.02;
     const stY = 1 + PARAMS.STRETCH * v01;
     const stX = 1 - PARAMS.SQUEEZE * v01;
     const bobAmp = PARAMS.BOB * (.45 + .55 * v01);   // 站着也留四成：站桩时也有一点起伏
@@ -822,17 +888,29 @@
       //   是 Q28a 上司明确接受的视觉代价：footprint 不参与通行，寻路仍只认锚点。
       //   ⚠️ 必须按**相对锚点的格偏移**判，不能拿 `floor(wx/T)`：测试桩传的 ax/ay 可能是 0
       //   （不是真实格心像素），那样会把大半队兵判成"在水里"——90 那种"尺子绕过被测链路"的错。
-      if (Number.isFinite(u.x) && Number.isFinite(u.y)) {
-        const gdx = Math.round(ox / T), gdy = Math.round(oy / T);
-        if (!walkable(Math.round(u.x) + gdx, Math.round(u.y) + gdy)) continue;
-      }
       out.push({
         x: wx, y: wy,
         leader: isLeader,
         kind: isLeader && v.leader ? v.leader.kind : null
       });
     }
-    return out;
+    const deck = bridgeDraw(u, ax, ay, view);
+    if (deck && out.length) {
+      const axis = deck.vertical ? 'x' : 'y';
+      const anchor = deck.vertical ? ax : ay;
+      const center = anchor + (deck.center - (deck.vertical ? u.cx : u.cy)) * T;
+      let low = Infinity, high = -Infinity;
+      for (const m of out) { low = Math.min(low, m[axis]); high = Math.max(high, m[axis]); }
+      const scale = Math.min(1, 2 * deck.half * T / Math.max(1e-6, high - low));
+      low = center + (low - center) * scale; high = center + (high - center) * scale;
+      const shift = Math.max(center - deck.half * T - low, Math.min(0, center + deck.half * T - high));
+      for (const m of out) m[axis] += ((center + (m[axis] - center) * scale + shift) - m[axis]) * deck.strength;
+    }
+    if (!Number.isFinite(u.x) || !Number.isFinite(u.y)) return out;
+    // 裁剪使用最终绘制坐标，包围盒也读取同一份兵位。
+    const gx = view && view !== u ? Math.round(ax / T - .5) : Math.round(u.x);
+    const gy = view && view !== u ? Math.round(ay / T - .5) : Math.round(u.y);
+    return out.filter(m => walkable(gx + Math.round((m.x - ax) / T), gy + Math.round((m.y - ay) / T)));
   }
 
   // 编队包围盒（世界像素）：血条、士气条、选中角标、异常框全部按它定位，

@@ -104,9 +104,13 @@
   let noiseBuf = null;
   const samples = Object.create(null);   // 可选素材：加载成功才用，失败一律退回现场合成
   let enabled = true, volume = DEF_VOLUME;
-  let timer = 0, attached = false;
+  let timer = 0, attached = false, wasMicOn = false;
   let wall = 0;                      // 事件限流用的墙钟（performance.now 或 Date.now）
   const seen = Object.create(null);  // kind → uid → lastMs
+  const hitEdges = Object.create(null); // 攻击者 ID → 最近已消费的真实命中时刻
+  const publicFightAt = Object.create(null); // 公开命中形成的接战记录
+  const publicShotsAt = Object.create(null); // 发射当步公开的声源接战记录
+  let hitClock = -1;
   const edge = Object.create(null);  // 边沿检测：uid → {hit,eng,rout,spd}
   let engagedCount = 0;              // 当前全场交战部队数，驱动鼓点密度
   let alertQueue = [];               // 副将说话时排队的提示音
@@ -312,6 +316,47 @@
     if (alertBus) ramp(alertBus.gain, micOn ? 0 : (speaking ? 0 : 1));
     if (master) ramp(master.gain, enabled && !micOn ? volume : 0);
 
+    // 静音期间也消费音效队列，避免松开录音键后补播旧箭声。画面队列独立。
+    let shots = [];
+    try {
+      if (typeof SIM.drainShotSounds === 'function') shots = SIM.drainShotSounds() || [];
+    } catch (_) {}
+    // 松键后的首轮丢弃边界批次，覆盖上次轮询后录音期间产生的箭声。
+    const micReleased = wasMicOn && !micOn;
+    if (micReleased) shots = [];
+    wasMicOn = micOn;
+    const units = SIM.allUnits || SIM.units || [];
+    const hits = [];
+    if (Number.isFinite(SIM.simTime)) {
+      if (SIM.simTime < hitClock) {
+        for (const id of Object.keys(hitEdges)) delete hitEdges[id];
+        for (const id of Object.keys(publicFightAt)) delete publicFightAt[id];
+        for (const id of Object.keys(publicShotsAt)) delete publicShotsAt[id];
+      }
+      hitClock = SIM.simTime;
+    }
+    // 每名攻击者独立记账，避免同一步多人命中同一目标时合并成一声。
+    for (const attacker of units) {
+      if (!attacker || !attacker.hitTarget || !Number.isFinite(attacker.hitTargetAt) || attacker.hitTargetAt < 0) continue;
+      const at = attacker.hitTargetAt;
+      if (hitEdges[attacker.id] === at) continue;
+      hitEdges[attacker.id] = at;
+      const target = units.find(u => u && u.id === attacker.hitTarget);
+      const knownNow = u => !!u && u.hp > 0 && (u.team === 'blue' ||
+        (u.team === 'red' && typeof SIM.canSee === 'function' &&
+          units.some(ally => ally && ally.team === 'blue' && ally.hp > 0 && SIM.canSee(ally, u))));
+      if (attacker.type !== '弓兵' && knownNow(attacker) && knownNow(target)) {
+        publicFightAt[attacker.id] = at;
+        publicFightAt[target.id] = at;
+      }
+      if (!Number.isFinite(SIM.simTime) || (SIM.simTime >= at && SIM.simTime - at <= 0.15)) hits.push(attacker.hitTarget);
+    }
+
+    for (const shot of Array.isArray(shots) ? shots : []) {
+      const from = shot && shot.audibleAtFire === true && shot.audibleFrom;
+      if (from && Number.isFinite(from.x) && Number.isFinite(from.y) && Number.isFinite(SIM.simTime))
+        publicShotsAt[shot.team + ':' + from.x + ':' + from.y] = SIM.simTime;
+    }
     if (!ctx || !enabled || micOn) return;
 
     // 副将说完了，把排队的提示音放出来（一次一条，避免叠加）。
@@ -320,15 +365,26 @@
       try { sfxAlert(q.name, q.pan); } catch (_) {}
     }
 
-    const units = SIM.allUnits || SIM.units || [];
     const cmd = SIM.commander;
     let eng = 0;
+    for (const id of Object.keys(publicShotsAt)) {
+      let active = false;
+      try { active = !!(SIM.isEngaged && SIM.isEngaged({ hp: 1, lastFightAt: publicShotsAt[id] })); } catch (_) {}
+      if (active) eng++;
+      else delete publicShotsAt[id];
+    }
 
     for (let i = 0; i < units.length; i++) {
       const u = units[i];
       if (!u || u.hp <= 0) continue;
-      try { if (typeof SIM.isEngaged === 'function' && SIM.isEngaged(u)) eng++; } catch (_) {}
       if (!audible(SIM, u)) continue;
+      // 环境声也只统计玩家当前可知的交战，避免迷雾内的行动改变鼓点。
+      const publicAt = publicFightAt[u.id];
+      const inEng = (() => {
+        try { return Number.isFinite(publicAt) && !!(SIM.isEngaged && SIM.isEngaged({ hp: u.hp, lastFightAt: publicAt })); }
+        catch (_) { return false; }
+      })();
+      if (inEng) eng++;
       const gain = distanceGain(u, cmd);
       if (gain <= 0) continue;
       const pan = panOf(SIM, u, cmd);
@@ -336,14 +392,8 @@
 
       let e = edge[u.id];
       if (!e) e = edge[u.id] = { hit: -1, eng: false, rout: false, hoof: 0 };
-      const inEng = (() => { try { return !!(SIM.isEngaged && SIM.isEngaged(u)); } catch (_) { return false; } })();
       const inRout = !!u.isRouted;
 
-      // 近战命中：lastHitAt 变了才响一次
-      if (u.lastHitAt != null && u.lastHitAt >= 0 && u.lastHitAt !== e.hit) {
-        if (allowEvent('hit', u.id, wall, seen)) { sfxHit(u, pan, gain); markEvent('hit', u.id, wall, seen); }
-        e.hit = u.lastHitAt;
-      }
       // 接战瞬间：isEngaged 由否变是
       if (inEng && !e.eng && allowEvent('engage', u.id, wall, seen)) {
         sfxShout(pan, gain); markEvent('engage', u.id, wall, seen);
@@ -362,15 +412,25 @@
       }
     }
 
+    // 命中声只定位到玩家可知的受击位置，隐藏射手的位置不参与混音。
+    if (!micReleased) for (const id of hits) {
+      const target = units.find(u => u && u.id === id);
+      if (!target || (target.team !== 'blue' && !audible(SIM, target))) continue;
+      const gain = distanceGain(target, cmd);
+      if (gain > 0) sfxHit(target, panOf(SIM, target, cmd), gain);
+    }
+
     // 放箭音：只读 d 线开的第二队列，绝不碰 ui 在取的 drainShots()。
-    try {
-      if (typeof SIM.drainShotSounds === 'function') {
-        const shots = SIM.drainShotSounds();
-        if (Array.isArray(shots)) {
-          for (let i = 0; i < shots.length; i++) sfxArrow(shots[i]);
-        }
+    if (Array.isArray(shots)) {
+      for (const shot of shots) {
+        if (!shot) continue;
+        // 敌方只使用发射当步固定的安全坐标，绝不读取射手实时位置。
+        const from = (shot.team === 'blue' || shot.team === 'red') && shot.audibleAtFire === true
+          ? shot.audibleFrom : null;
+        if (!from || !Number.isFinite(from.x) || !Number.isFinite(from.y)) continue;
+        sfxArrow({ ...shot, from });
       }
-    } catch (_) {}
+    }
 
     // 环境鼓点：交战部队越多越密；无人交战只剩风声。
     engagedCount = eng;

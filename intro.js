@@ -107,7 +107,6 @@ globalThis.INTROWIRE = (function () {
       el.classList.add('gone');
       try { document.body.classList.remove('intro-open'); } catch (_) {}
       setTimeout(() => { el.style.display = 'none'; }, 260);
-      try { sessionStorage.setItem('hbq.intro.seen', '1'); } catch (_) {}
       // 130：关屏时模型通常已经在开屏里下完了；没下完（比如人是按 Esc 跳过的）就接着下，
       //   这样进局后第一次按 🎤 不用再等。prep() 自带去重，重复调用不会再开一趟。
       setTimeout(() => { prep().catch(() => {}); }, 300);

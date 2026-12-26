@@ -148,6 +148,8 @@
   //   "多次命中并成一个数字"，两者共用一张表会被互相卡住（157 §A-4）。
   const blows = [];           // {x,y,ang,dmg,t0,bb}；bb＝被砍那簇的包围盒（白边用）
   const blowSeen = new Map(); // u.id → 已消费的 lastHitAt
+  const rushSeen = new Set();
+  let withdrawalMarks = [];
   // 157：id 是字符串，抖动的正弦需要一个稳定的数字种子（只做展示，不进任何判定）
   const idSeed = new Map();
   function seedOf(u){
@@ -167,6 +169,7 @@
     return ((h>>>0)/4294967296);
   }
   const HIT_LIFE = 140;       // 毫秒：163 ② 命中动作收得更快（原来是 210）
+  const RUSH_HIT_LIFE = 210;
   const foeOf = u => (u.lastHitBy ? S.targetById(u.lastHitBy) : null);
   // 163 ②：接触线＝"我这侧最靠前的兵"与"对面最靠前的兵"之间的中点，
   //   不再用两簇中心的连线中点（探针对比过，中心中点与接触点差 0.21 格，
@@ -288,6 +291,7 @@
   const ARROWS_MAX = 64;      // 界面侧队列上限（防"一帧没画"时攒爆）
   const STUCK_TTL = 2000;     // 163 ④：没射中的箭插地 2 秒
   const arrows = [];          // 世界像素 + 帧时钟；一条 pushShot 展开成一支齐射
+  let arrowDraws = [];
   const stuckArrows = [];     // 163 ④：没射中的箭插在地上
   const rmQuery = (typeof matchMedia === 'function') ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   let reducedMotion = false;  // 每帧重读一次：系统设置随时会改，缓存住就会一直错
@@ -325,15 +329,29 @@
     if(!S.drainShots) return;
     const bat=S.drainShots();
     if(!bat||!bat.length) return;
-    const T=S.TILE;
+    const T=S.TILE, visibility=S.enemyFogState();
     for(const s of bat){
       if(!s||!s.from||!s.to) continue;
-      const fromX=(s.from.x+.5)*T, fromY=(s.from.y+.5)*T;
+      // 当前可见性不能证明发射当步可见。旧出口没有该快照时，
+      // 敌方箭矢暂不绘制，避免隐藏弓兵在 draw 前现身而泄露发射。
+      if(s.team!=='blue'&&(s.visibleAtFire!==true||!s.visibleFrom))continue;
+      const origin=s.team==='blue'?s.from:s.visibleFrom;
+      if(!Number.isFinite(origin.x)||!Number.isFinite(origin.y)||
+         !Number.isFinite(s.to.x)||!Number.isFinite(s.to.y))continue;
+      const fromX=(origin.x+.5)*T, fromY=(origin.y+.5)*T;
       const toX=(s.to.x+.5)*T, toY=(s.to.y+.5)*T;
       const dist=Math.hypot(toX-fromX,toY-fromY);
       const key=`${s.from.x},${s.from.y}>${s.to.x},${s.to.y},${s.team}`;
       const n=5+Math.floor(hash01(key+'#n')*4);   // 5~8 支，一支也不掷骰子
-      const shooter=unitNear(s.from,s.team), target=unitNear(s.to);
+      const shooter=unitNear(origin,s.team), target=unitNear(s.to,s.team==='blue'?'red':'blue');
+      // 旧版伤害出口也会送来近战记录。只有可见弓兵的射击展开为飞箭。
+      // 双方任一位置不可见时不画连接隐藏位置的轨迹。
+      if(!shooter||shooter.type!=='弓兵')continue;
+      if(shooter.team!=='blue'&&visibility.get(shooter.id)?.mode!=='live')continue;
+      if(target&&target.team!=='blue'&&visibility.get(target.id)?.mode!=='live')continue;
+      if(shooter.team==='blue'&&S.isStale(shooter))continue;
+      if(target&&target.team==='blue'&&S.isStale(target))continue;
+      if(!target)continue;
       let starts=[];
       if(shooter){
         // 弓兵队的后排兵位：按世界 y 倒序取后一半（阵型朝哪个方向都通用）
@@ -1683,6 +1701,8 @@
     ctx.restore();
   }
   function draw(){
+    withdrawalMarks = [];
+    arrowDraws = [];
     const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
     fxT0 = fxT;
     drawSeq++;             // U1a：帧序号（连续可见基线用）
@@ -1692,12 +1712,13 @@
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
-      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); corpses.length = 0; arrows.length = 0; }
+      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
     }
     // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
-    for(let i=blows.length-1;i>=0;i--) if(fxT-blows[i].t0>HIT_LIFE) blows.splice(i,1);
+    for(let i=blows.length-1;i>=0;i--) if(fxT-blows[i].t0>(blows[i].rush?RUSH_HIT_LIFE:HIT_LIFE)) blows.splice(i,1);
     const sparks = blows;  // 本帧还活着的命中动作（0–210ms）
+    for(const s of sparks)if(s.rush)s.painted=false;
     // 160 U3：射击照旧每帧取走（不取的话 d 那边攒到 32 条就只留最新的一批），
     //   再按帧时钟淘汰飞完的箭。收不收得到与"这一帧画了什么"无关，所以放在相机之前。
     reducedMotion = !!(rmQuery && rmQuery.matches);
@@ -1886,6 +1907,22 @@
       }
       // 溃退单位整体减淡，一眼就能看出哪支已经不受控；滞后单位也减淡
       ctx.globalAlpha=(d.isRouted?.62:1)*(stale?.75:1);
+      // 主动撤退只在逻辑步进入 WITHDRAWING 且仍有路线时画地面步迹。
+      // 命令刚下达、溃退和旧情报均不画，步迹放在兵簇下方。
+      if(!stale&&!d.isRouted&&d.motion==='WITHDRAWING'&&d.order==='RETREAT'&&d.path&&d.path.length){
+        const next=d.path[0], dx=next.x-drawX, dy=next.y-drawY, len=Math.hypot(dx,dy);
+        if(len>.01){
+          withdrawalMarks.push(u.id);
+          const ux=dx/len, uy=dy/len, x=ax-ux*S.TILE*.55, y=ay-uy*S.TILE*.55;
+          ctx.save();ctx.globalAlpha=.8;ctx.strokeStyle='#8fc8bd';ctx.lineWidth=1.7/cam.zoom;
+          for(let j=0;j<2;j++){
+            const cx=x-ux*j*6/cam.zoom, cy=y-uy*j*6/cam.zoom, r=3.4/cam.zoom;
+            ctx.beginPath();ctx.moveTo(cx-ux*r-uy*r,cy-uy*r+ux*r);
+            ctx.lineTo(cx,cy);ctx.lineTo(cx-ux*r+uy*r,cy-uy*r-ux*r);ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
       drawCluster(u,ax,ay,d,!stale);
       // 状态三条全部让到簇**外面**（实机截图后改的）：原来生命/士气条压在兵身上，
       //   主将框又占满中央，整簇糊成一团色块，多单位白做。
@@ -1919,9 +1956,15 @@
       //   画法在后面统一画（见 "命中动作最后画"），这里只登记。
       if(!stale&&u.lastHitAt>=0&&blowSeen.get(u.id)!==u.lastHitAt){
         blowSeen.set(u.id,u.lastHitAt);
+        // 首次看到旧受击记录时不补画。远程命中由已有齐射表现。
+        const recent=S.simTime-u.lastHitAt>=-1e-6&&S.simTime-u.lastHitAt<=.15;
+        if(!recent||u.lastHitKind==='ranged') {
+          // 保留命中时间去重，伤害数字仍按原逻辑处理。
+        } else {
         const foe=foeOf(u);
         let hx=ax, hy=ay, ang=u.team==='blue'?0:Math.PI;
-        if(foe&&foe.hp>0&&!S.isStale(foe)){
+        const foeVisible=foe&&foe.hp>0&&(foe.team==='blue'?!S.isStale(foe):fogState.get(foe.id)?.mode==='live');
+        if(foeVisible){
           const fp=S.renderPos(foe);
           const px=(fp.x+.5)*S.TILE, py=(fp.y+.5)*S.TILE;
           const ct=contactPoint(u,ax,ay,foe,px,py);
@@ -1936,13 +1979,18 @@
         const jit=Math.sin(seedOf(u)*0.0173+u.lastHitAt*0.3117)*S.TILE*0.4;
         hx+=Math.cos(ang+Math.PI/2)*jit; hy+=Math.sin(ang+Math.PI/2)*jit;
         // 一刀 1~2 处小火星，第二处的位置也由同一把哈希决定，不掷骰子
-        const two=hash01(u.id+'@'+u.lastHitAt)>0.5?2:1;
+        // 冲击方向只从当前可见双方位置取得，缺字段或失视时保留普通局部命中。
+        const rush=typeof S.drainRushImpacts!=='function'&&u.lastHitKind==='melee'&&u.lastHitRushImpact===true&&!!foeVisible;
+        const two=rush?1:(hash01(u.id+'@'+u.lastHitAt)>0.5?2:1);
+        if(rush) ang+=Math.PI;
         for(let k=0;k<two;k++){
           const off=k?jit*.55:0;
           sparks.push({x:hx+Math.cos(ang)*off,y:hy+Math.sin(ang)*off,ang,dmg:(u.lastHitDmg||0),t0:fxT,
+                       rush:rush&&k===0,foeId:rush?foe.id:null,id:u.id,hitAt:u.lastHitAt,
                        bb:{x0:bb.x0,y0:bb.y0,x1:bb.x1,y1:bb.y1}});
         }
         if(sparks.length>24) sparks.splice(0,sparks.length-24);
+        }
       }
       // 122：这一刀掉了多少——红色数字上浮淡出。同一刀只飘一次（按 lastHitAt 去重）。
       if(!stale&&u.lastHitAt>=0&&hitSeen.get(u.id)!==u.lastHitAt){
@@ -2053,6 +2101,21 @@
         ctx.fillStyle='#c7caba';ctx.font=`${9/cam.zoom}px sans-serif`;ctx.fillText('?',px+15,py+8);
       }
     }
+    // 独立事件保留同一步的多次冲锋，普通受击字段可能已被后续命中覆盖。
+    if(typeof S.drainRushImpacts==='function') for(const e of S.drainRushImpacts()){
+      if(rushSeen.has(e.eventId))continue;
+      rushSeen.add(e.eventId);
+      const age=S.simTime-e.time;
+      if(!Number.isFinite(age)||age< -1e-6||age>.5)continue;
+      const a=S.targetById(e.attackerId), b=S.targetById(e.targetId);
+      const live=u=>u&&u.hp>0&&(u.team==='blue'?!S.isStale(u):fogState.get(u.id)?.mode==='live');
+      if(!live(a)||!live(b))continue;
+      const ap=drawnAt.get(a.id),bp=drawnAt.get(b.id);
+      if(!ap||!bp)continue;
+      const ct=contactPoint(b,bp.x,bp.y,a,ap.x,ap.y);
+      sparks.push({x:ct.x,y:ct.y,ang:Math.atan2(bp.y-ap.y,bp.x-ap.x),dmg:e.damage,
+        t0:fxT,rush:true,foeId:a.id,id:b.id,hitAt:e.time,eventId:e.eventId});
+    }
     // 160 U3：箭。一行细线＋头部小三角，深色垫底一遍再画亮色（压在林地/迷雾上也看得见）。
     //   箭在飞的时候不阻塞任何东西：它只是"这一刻发生过一箭"的回放，飞完就没了。
     //   prefers-reduced-motion 下不飞——只在目标处闪一圈，把位移整个去掉。
@@ -2089,6 +2152,7 @@
           if(stuckArrows.length>ARROWS_MAX)stuckArrows.splice(0,stuckArrows.length-ARROWS_MAX);
         }
         if(age<a.dur){
+          arrowDraws.push({team:a.team,x0:a.x0,y0:a.y0,x1:a.x1,y1:a.y1});
           for(const pass of [0,1]){
             ctx.strokeStyle=pass?col:'rgba(24,18,12,.55)';
             ctx.lineWidth=(pass?1.8:3.6)/cam.zoom;
@@ -2134,6 +2198,26 @@
     if(sparks.length){
       for(const s of sparks){
         const age=fxT-s.t0;
+        if(s.rush){
+          if(age>RUSH_HIT_LIFE)continue;
+          const source=S.targetById(s.foeId),target=S.targetById(s.id);
+          if(!source||!target||[source,target].some(u=>u.hp<=0||(u.team==='blue'?S.isStale(u):fogState.get(u.id)?.mode!=='live')))continue;
+          // 短促的接触压痕沿撞击方向展开，范围限制在前排附近。
+          const p=reducedMotion?.55:Math.min(1,age/RUSH_HIT_LIFE), ux=Math.cos(s.ang), uy=Math.sin(s.ang);
+          const r=(4+7*p)/cam.zoom, x=s.x+ux*r*.35, y=s.y+uy*r*.35;
+          s.painted=true;
+          ctx.globalAlpha=1-p;
+          for(const pass of [0,1]){
+            ctx.strokeStyle=pass?'#ffe1a0':'#39251a';ctx.lineWidth=(pass?2.1:4)/cam.zoom;
+            ctx.beginPath();
+            for(const side of [-1,1]){
+              ctx.moveTo(x-ux*r-uy*r*.55*side,y-uy*r+ux*r*.55*side);
+              ctx.lineTo(x-uy*r*.8*side,y+ux*r*.8*side);
+            }
+            ctx.stroke();
+          }
+          ctx.globalAlpha=1;ctx.lineWidth=1;continue;
+        }
         if(age>HIT_LIFE) continue;
         // 163 ②：半径跟兵身走（1~1.5 倍），不再按伤害放大到 16px 的簇级符号
         const body=TROOP.bodyOf?TROOP.bodyOf(S.commander||{}):TROOP.BODY;
@@ -2854,7 +2938,8 @@
     for (const u of S.units) {
       if (u.hp <= 0 || u.team !== 'blue') continue;
       const v = lagView(u) || u;
-      const ax = (v.x + .5) * S.TILE, ay = (v.y + .5) * S.TILE;
+      const drawn = v === u ? drawnAt.get(u.id) : null;
+      const ax = drawn ? drawn.x : (v.x + .5) * S.TILE, ay = drawn ? drawn.y : (v.y + .5) * S.TILE;
       const d = nearestMan(u, ax, ay, v, wx, wy);
       if (d <= S.TILE * PICK_R && d < bestD) { best = u; bestD = d; }
     }
@@ -2866,7 +2951,8 @@
       if (st.mode === 'ghost') continue;
       const e = S.enemies.find(x => x.id === id && x.hp > 0);
       if (!e) continue;
-      const ax = (st.x + .5) * S.TILE, ay = (st.y + .5) * S.TILE;
+      const drawn = st.mode === 'live' ? drawnAt.get(id) : null;
+      const ax = drawn ? drawn.x : (st.x + .5) * S.TILE, ay = drawn ? drawn.y : (st.y + .5) * S.TILE;
       // 106：与蓝方同一把尺子（兵位距离）。薄雾里画的是滞后位置，所以 view 用情报的 hp，
       //   兵位跟着滞后锚点走——看得见的那一簇才点得中。
       const view = { hp: st.hp, maxHp: st.maxHp, leader: null };
@@ -3324,7 +3410,9 @@
     // 122：还有没有在飘的数字 / 交战中该呼吸的框。主循环只在这几样或 sim 变了时才重画，
     //   不返回它，飘字会卡在半空、呼吸框会冻住（重绘是按 dirty 标志来的）。
     // 160 U3：箭在飞也算"还有东西在动"，否则两帧之间箭会冻在半空（同一个坑，见 README ⑤）。
-    fxBusy:()=>floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    fxBusy:()=>blows.length>0||floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    withdrawalMarks:()=>withdrawalMarks.slice(),
+    arrowDraws:()=>arrowDraws.map(a=>({...a})),
     // 163 ①：只给验收读的展示账（世界坐标、生成时刻），不参与任何判定
     corpses:()=>corpses.map(c=>({x:Math.round(c.x),y:Math.round(c.y),t:Math.round(c.t0),unitId:c.unitId,menIndex:c.menIndex,leader:!!c.leader})),
     floaterCount:()=>floaters.length,
@@ -3337,8 +3425,8 @@
     // 122：上一帧画了哪几处刀光（世界像素）。测试用它钉住"交战中真的画了"，而不是只看状态位。
     // 157：命中的时刻与伤害一起给出来——判据要数"1 秒内几次各自独立的命中"，
     //   只看位置会把同一处连打的几刀并成一刀。字段名不变，只加两个只读字段。
-    combatMarks:()=>lastMarks.map(m=>({x:Math.round(m.x),y:Math.round(m.y),
-                                       t:Math.round(m.t0),dmg:m.dmg|0})),
+    combatMarks:()=>lastMarks.filter(m=>!m.rush||m.painted).map(m=>({x:Math.round(m.x),y:Math.round(m.y),
+                                       t:Math.round(m.t0),dmg:m.dmg|0,rush:!!m.rush,id:m.id,hitAt:m.hitAt,eventId:m.eventId})),
     // 160 U3：这一刻还在飞的箭（世界像素 + 进度 k）。只给验收与探针读——
     //   "画没画出来"必须问渲染层自己，问 sim 只能知道"有没有射击"，问不出"看不看得见"。
     liveShots:()=>arrows.map(a=>({x0:Math.round(a.x0),y0:Math.round(a.y0),

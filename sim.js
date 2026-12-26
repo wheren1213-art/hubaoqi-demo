@@ -1234,28 +1234,23 @@
   }
   function isStale(u) { const v = reported(u); return !!v && v.stale > 0; }
   // 实体层：敌军 live（主将亲见）/ lagged（只有友军看见，位置与状态滞后）/ ghost（残影：最后目击点）
+  function seenEnemyIntel(e) {
+    if(!e||e.hp<=0)return null;
+    const live=()=>({mode:'live',x:e.x,y:e.y,age:0,hp:e.hp,maxHp:e.maxHp,state:e.state});
+    if(commander&&commander.hp>0&&S_canSee(commander,e))return live();
+    if(!units.some(u=>u.hp>0&&S_canSee(u,e)))return null;
+    if(FOG.lag>0){
+      const s=sampleOf(e,simTime-FOG.lag);
+      if(s)return {mode:'lagged',x:s.x,y:s.y,age:FOG.lag,hp:s.hp,maxHp:s.maxHp,state:s.state};
+    }
+    return live();
+  }
   function enemyFogState() {
     const out = new Map();
     for (const e of enemies) {
       if (e.hp <= 0) continue;
-      if (commander && commander.hp > 0 && S_canSee(commander, e)) {
-        // 83：live 条目补血量和状态——**这不是开图**：血条本来就画在屏幕上，
-        //   副将念一遍只是把已经看得见的东西说出来（问敌情报不出血量，等于白问）。
-        out.set(e.id, { mode: 'live', x: e.x, y: e.y, age: 0, hp: e.hp, maxHp: e.maxHp, state: e.state });
-        continue;
-      }
-      const seen = units.some(u => u.hp > 0 && S_canSee(u, e));
-      if (seen) {
-        if (!(FOG.lag > 0)) { out.set(e.id, { mode: 'live', x: e.x, y: e.y, age: 0, hp: e.hp, maxHp: e.maxHp, state: e.state }); continue; }
-        const s = sampleOf(e, simTime - FOG.lag);
-        if (s) {
-          out.set(e.id, { mode: 'lagged', x: s.x, y: s.y, age: FOG.lag,
-            hp: s.hp, maxHp: s.maxHp, state: s.state });
-          continue;
-        }
-        out.set(e.id, { mode: 'live', x: e.x, y: e.y, age: 0, hp: e.hp, maxHp: e.maxHp, state: e.state });
-        continue;
-      }
+      const seen=seenEnemyIntel(e);
+      if(seen){out.set(e.id,seen);continue;}
       let best = null;
       for (const u of units) {
         if (u.hp <= 0 || !u.contact || u.contact.id !== e.id) continue;
@@ -1327,7 +1322,7 @@
       lastFightAt:-1,
       // 122：这一刀掉了多少（只给界面飘字用，不参与任何规则）。
       //   兵力上限 3200、一刀十几点，血条比例上一次只掉 0.3%——不写数字，玩家看不出在掉血。
-      lastHitDmg:0, lastHitAt:-1,
+      lastHitDmg:0, lastHitAt:-1, lastHitKind:null, lastHitRushImpact:false,
       // 122：突围标记。玩家在交战中再下一道"去某处"，置真；走出来（射程内无敌）才清。
       //   为真时不执行"接敌停步"——见 orderMove 与两处停步判据。
       //   为什么不设定时窗口：定时到了敌人还贴着，照样定住，玩家看到的还是"动不了"。
@@ -1662,17 +1657,35 @@
   //   上限 32：同屏 30 支以上不掉帧是 ui 的判据，攒太多只会让队列无界增长。
   const SHOTS_MAX = 32;
   let shots = [];
+  let rushImpacts=[], rushImpactSeq=0;
+  // 取走即清空，跨逻辑步保留到消费。重开通过重新加载脚本清空。
+  function drainRushImpacts(){const out=rushImpacts;rushImpacts=[];return out;}
   // 164 d：给 sfx 的第二份只读队列。ui 取 drainShots、sfx 取 drainShotSounds，
   // 两边各取各的、条数同源；同步 push/裁剪，不碰 shots 本身的存取与结算。
   let shotSounds = [];
-  function pushShot(attacker, target, hit) {
+  function shotSoundAtFire(attacker) {
+    if(attacker.team==='blue')return {x:attacker.x,y:attacker.y};
+    // 冷启动回退和最后目击残影都不能替代当前友军的真实目视。
+    const intel=seenEnemyIntel(attacker);
+    return intel?{x:intel.x,y:intel.y}:null;
+  }
+  function pushShot(attacker, target, hit, audibleFrom) {
+    const visibleFrom = attacker.team==='blue' ? {x:attacker.x,y:attacker.y}
+      : commander && commander.hp>0 && S_canSee(commander,attacker) ? {x:attacker.x,y:attacker.y} : null;
     const s = {
-      from: { x: attacker.cx == null ? attacker.x : attacker.cx, y: attacker.cy == null ? attacker.y : attacker.cy },
+      from: visibleFrom ? {...visibleFrom} : null,
+      visibleAtFire:!!visibleFrom, visibleFrom:visibleFrom?{...visibleFrom}:null,
       to:   { x: target.x, y: target.y },
       team: attacker.team, hit: !!hit
     };
     shots.push(s);
-    shotSounds.push(s);
+    // 音效只拿发射当步公开的位置。两条队列不共享对象。
+    shotSounds.push({
+      team:attacker.team,hit:!!hit,audibleAtFire:!!audibleFrom,
+      audibleFrom:audibleFrom?{...audibleFrom}:null,
+      from:audibleFrom?{...audibleFrom}:null,
+      to:audibleFrom?{...s.to}:null
+    });
     if (shots.length > SHOTS_MAX) shots.splice(0, shots.length - SHOTS_MAX);  // 丢最旧的
     if (shotSounds.length > SHOTS_MAX) shotSounds.splice(0, shotSounds.length - SHOTS_MAX);
   }
@@ -2167,7 +2180,7 @@
   }
   function moraleWord(m){return m>=75?'高昂':m>=50?'稳定':m>=30?'动摇':'濒溃';}
   function startRout(unit){
-    if(unit.hp<=0||unit.isRouted)return;unit.isRouted=true;unit.targetId=null;unit.attackTimer=0;unit.order=null;unit.goal=null;unit.state='溃退';   // 103：不写坐标，位置留在原处
+    if(unit.hp<=0||unit.isRouted)return;unit.isRouted=true;unit._attackOrderTargetId=null;unit.targetId=null;unit.attackTimer=0;unit.order=null;unit.goal=null;unit.state='溃退';   // 103：不写坐标，位置留在原处
     unit.stance='LOOSE';   // 109：溃退强制未列阵（优先级最高），精力开始回复
     const path=findSafePath(unit);unit.path=path||[];
     // 一支部队溃退会带崩身边友军；这里直接扣减，避免连锁递归无限展开
@@ -2252,7 +2265,11 @@
     let n=0;
     if(on){
       // 下达约束即停止当前行动：旧路径是约束生效前算好的，不取消就会继续走进禁区
-      for(const u of live){u.avoid=forbidFarSide(u.team);u.path=[];u.targetId=null;u.goal=null;u.state='待命';n++;}
+      for(const u of live){
+        acceptUnitAction(u,'禁渡已停止当前行动');followDetach(u);
+        u.avoid=forbidFarSide(u.team);u.order=null;u.path=[];u.targetId=null;u.goal=null;
+        u.hold=null;u.charge=null;u.breakout=false;u.spd=0;u.state='待命';n++;
+      }
       toast(`${live.map(u=>u.name).join('、')}受命不得过河：已停止当前行动，只在西岸活动；说"可以过河"解除。`);
     } else {
       for(const u of live)if(u.avoid){u.avoid=null;n++;}
@@ -2293,6 +2310,7 @@
     for(const u of live){
       u.rush=!!on;
       u.rushTarget=on?(target||null):null;
+      u._rushImpactAt=-1;u._rushImpactTarget=null;
       if(on){
         // 109：**不再破阵**。全力冲锋是"战斗档里的一种特殊形态"（RUSH），不是未列阵——
         //   上司的口径是"进入战斗后、向敌军移动/进攻时也保持战斗队形"，而 98 那条
@@ -2327,7 +2345,12 @@
     }
     const t=u.targetId?targetById(u.targetId):null;
     const engaged=!!t&&t.hp>0&&distance(u,t)<=u.range+RANGE_EPS+REACH2;
-    if(engaged||gone||u.hp<=0||u.isRouted)setRush([u],false,true);
+    if(engaged||gone||u.hp<=0||u.isRouted){
+      // 接触收束会清 rush，先记下这一逻辑步的真实目视接触。
+      const impact=engaged&&!gone&&u.hp>0&&!u.isRouted&&canSee(u,t);
+      setRush([u],false,true);
+      if(impact){u._rushImpactAt=simTime;u._rushImpactTarget=t.id;}
+    }
   }
   // ── 加速行军（101）────────────────────────────────────────────────
   // 2026-11-17 上司定的三个档位：常行 ×1.0（不耗）、加速 ×1.2（2.0/秒）、冲锋 ×1.5（4.0/秒）。
@@ -2474,7 +2497,8 @@
   //   判据三条取或：有交战目标（unitThink 刚给它挂的）、状态正在接敌停步、
   //   最近 3 秒内真的挨过打（isEngaged，与伤害结算同源）。
   function willStand(u){
-    return !!u.targetId||u.state==='接敌停步'||isEngaged(u);
+    const t=u.targetId?targetById(u.targetId):null;
+    return !!(t&&canSee(u,t))||u.state==='接敌停步'||isEngaged(u);
   }
   function orderMove(unit,x,y){
     // 124：玩家点名要去某处＝脱离跟随（语音/打字都算）。
@@ -2500,7 +2524,7 @@
       }
     }
     if(path===null){toast(`无法到达（${inside(x,y)?names[tileOf({x,y})]:'地图外'}）：路径受地形限制，或目标格有敌军、友军已站满。`);return false;}
-    detachTaskCoverUnit(unit,'掩护部队收到新令');
+    acceptUnitAction(unit,'掩护部队收到新令');
     unit.rallyId=null;unit.syncId=null;
     if(path.length===0){unit.path=[];unit.targetId=null;unit.order='MOVE';unit.hold=null;unit.state='待命';toast(`${unit.name}已在目标位置。`);return true;}
     unit.goal=null;unit.path=path;unit.targetId=null;unit.order='MOVE';unit.hold=null;unit.state='移动';
@@ -2543,7 +2567,7 @@
     if(unit.charge)chargeStop(unit,null);
     const path=here?[]:findPath(unit,sxOf(unit),syOf(unit),x,y);
     if(path===null){toast(`无法到达（${inside(x,y)?names[tileOf({x,y})]:'地图外'}）：路径受地形限制或目标格被占用。`);return false;}
-    detachTaskCoverUnit(unit,'掩护部队收到新令');
+    acceptUnitAction(unit,'掩护部队收到新令');
     unit.rallyId=null;unit.syncId=null;unit.goal=null;
     unit.path=path;unit.targetId=null;unit.order='DEFEND';unit.hold={x,y,r:HOLD.R};
     unit.holdWalk=null;unit.holdTick=0;
@@ -2555,7 +2579,7 @@
     if(unit.isRouted){if(!silent)toast(`${unit.name}正在溃退，士气恢复前无法接收新命令。`);return false;}
     const path=findSafePath(unit);
     if(path===null||!path.length){if(!silent)toast(`${unit.name}找不到可用的撤退路线。`);return false;}
-    detachTaskCoverUnit(unit,'掩护部队收到新令');
+    acceptUnitAction(unit,'掩护部队收到新令');
     // 2026-11-13：撤退不再当场扣士气。命令本身不该改变士气——它只是"让你去做什么"，
     //   士气该由打得好不好决定。原来"撤退令 -6"和"撤退稳态 -6"是同一件事的两处表达，都删。
     unit.rallyId=null;unit.syncId=null;unit.goal=null;unit.order='RETREAT';unit.hold=null;unit.targetId=null;unit.path=path;unit.state='撤退';
@@ -2570,14 +2594,19 @@
       toast(`${unit.name}抗命：士气仅 ${Math.round(unit.morale)}（${moraleWord(unit.morale)}），士兵拒绝进攻。先让它驻守或撤到后方休整。`);
       return false;
     }
-    const path=findAttackPath(unit,target);
+    if(!target||target.hp<=0||target.team===unit.team){if(!silent)toast('指定目标无法攻击。');return false;}
+    const known=canSee(unit,target)?target:
+      (unit.team==='blue'?enemyFogState().get(target.id):null);
+    // 点名保留身份。没有合法位置时等待目击，绝不按隐藏坐标寻路。
+    const path=known?findAttackPath(unit,known):[];
     if(path===null){if(!silent)toast(`${unit.name}无法抵达${target.name}的攻击范围。`);return false;}
-    detachTaskCoverUnit(unit,'掩护部队收到新令');
-    unit.rallyId=null;unit.syncId=null;unit.goal=null;unit.targetId=target.id;unit.order='ATTACK';unit.hold=null;unit.path=path;unit.attackTimer=0;
-    unit.state=path.length?'接近目标':'交战';
+    acceptUnitAction(unit,'掩护部队收到新令');
+    unit.rallyId=null;unit.syncId=null;unit.goal=null;unit._attackOrderTargetId=target.id;unit.targetId=target.id;unit.order='ATTACK';unit.hold=null;unit.path=path;unit.attackTimer=0;
+    unit.state=!known?'等待目击':(path.length?'接近目标':'交战');
     // 2026-11-13：下令进攻不再给 +8。原来它和"进攻命令稳态 -4"一升一降互相抵消，
     //   玩家看到的是"下了令士气先涨一下又慢慢掉回去"，读不懂；现在命令不碰士气。
-    if(!silent)toast(path.length?`${unit.name}正接近${target.name}。`:`${unit.name}已进入${target.name}的攻击范围。`);
+    if(!silent)toast(!known?`${unit.name}等待目击${target.name}。`:
+      (path.length?`${unit.name}正接近${target.name}。`:`${unit.name}已进入${target.name}的攻击范围。`));
     return true;
   }
   // ── 167：侦察姿态（RECON）────────────────────────────────────────────
@@ -2658,7 +2687,7 @@
       if (!alt) return { ok:false, why:'无法到达：路径受地形限制，或目标格有敌军、友军已站满' };
       path = alt.path;
     }
-    detachTaskCoverUnit(unit,'掩护部队收到新令');
+    acceptUnitAction(unit,'掩护部队收到新令');
     unit.rallyId = null; unit.syncId = null; unit.goal = null; unit.breakout = false;
     unit.targetId = null; unit.hold = null; unit.holdWalk = null;
     unit.order = 'RECON';
@@ -2773,7 +2802,7 @@
   function attackMove(list,dir,dist){
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     if(!live.length){toast('选中的部队已阵亡或正在溃退，无法受命。');return {n:0,failed:0};}
-    for(const u of live)detachTaskCoverUnit(u,'掩护部队收到新令');
+    for(const u of live)acceptUnitAction(u,'掩护部队收到新令');
     for(const u of live){
       u.goal={dir,dist:dist||Infinity,walked:0,attack:true};
       u.rallyId=null;u.syncId=null;u.targetId=null;u.hold=null;u.order='ADVANCE';
@@ -2788,7 +2817,7 @@
     detachFollow(list);                                  // 124：点名跟随＝换成它自己的目标
     const live=list.filter(u=>u.hp>0&&!u.isRouted&&u!==target);
     if(!live.length){toast('没有可执行领军的部队。');return {n:0,failed:0};}
-    for(const u of live)detachTaskCoverUnit(u,'掩护部队收到新令');
+    for(const u of live)acceptUnitAction(u,'掩护部队收到新令');
     // 停距不再按序分层（2026-12-03 上司第 2 条更正）：分层会让主将停下时摆成一列纵队。
     //   现在所有人同一个 2.5 格，挤开靠 followPathTo 的"占位认领 + 侧后方扇区"——
     //   同一格不会被两支抢到（㊷ 那次并肩叠格的根因在原地的站位分配，不在这条距离上）。
@@ -2819,7 +2848,7 @@
     let pressing=false;    // 161：这一帧是"边走边打"（目标已锁，脚不能停）
     // 护卫：优先打接近被护卫者 3 格内的敌人（敌贴近到 2.2 就脱离判定会漏；3 格≈贴身威胁圈）
     if(u.goal.escort){
-      const threat=enemies.find(x=>x.hp>0&&distance(x,t)<=3);
+      const threat=enemies.find(x=>x.hp>0&&distance(x,t)<=3&&canSee(u,x));
       if(threat&&distance(u,threat)<=u.range+1+REACH2){u.targetId=threat.id;u.state='交战';return;}
       if(threat&&distance(u,threat)>u.range+1+REACH2){u.targetId=threat.id;u.path=findAttackPath(u,threat)||[];u.state=u.path.length?'接近目标':'交战';return;}
     } else {
@@ -3140,7 +3169,7 @@
     if(!assigned.length){toast(`无法撤到${placeName}附近：路径受地形限制或目标区域已被占满。`);return {n:0,failed:live.length};}
     for(const a of assigned){
       const u=a.unit;
-      detachTaskCoverUnit(u,'掩护部队收到新令');
+      acceptUnitAction(u,'掩护部队收到新令');
       u.rallyId=null;u.syncId=null;u.goal=null;u.targetId=null;
       u.order='RETREAT';u.hold={x:a.x,y:a.y};
       u.path=a.path.slice();   // 103：只换路径，位置原地不动
@@ -3364,7 +3393,7 @@
     let best=null,bestD=Infinity;
     const list=[];
     for(const e of foesOf(u)){
-      if(e.hp<=0||e.isRouted)continue;
+      if(e.hp<=0||e.isRouted||!canSee(u,e))continue;
       if(pred&&!pred(e))continue;
       const d=distance(u,e);
       list.push([e,d]);
@@ -3633,6 +3662,7 @@
       //   群体移动（groupAssign）与单支移动（orderMove）是两条执行路径，只改一处等于没改——
       //   122 第一版就是只改了 orderMove，结果"主将队去北桥"走的是这一条，压根没置上。
       const brk=kind==='MOVE'?willStand(u):false;
+      acceptUnitAction(u,'掩护部队收到新令');
       u.rallyId=kind==='RALLY'?gid:null;u.syncId=gid;u.targetId=null;u.goal=null;
       u.order=kind;u.hold=kind==='DEFEND'?{x:a.x,y:a.y,r:HOLD.R}:null;
       u.holdWalk=null;u.holdTick=0;
@@ -3760,7 +3790,7 @@
   function stopUnits(list){
     detachFollow(list);                                  // 124：喊停也算命令
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
-    for(const u of live)detachTaskCoverUnit(u,'掩护部队收到新令');
+    for(const u of live)acceptUnitAction(u,'掩护部队收到新令');
     for(const u of live){u.charge=null;u.breakout=false;u.path=[];u.targetId=null;u.order=null;u.hold=null;u.rallyId=null;u.goal=null;u.state='待命';u.spd=0;}  // D3：停步即速度为 0，别把上一段行军的 spd 留给 e1/sfx
     toast(live.length>1?`${live.length} 支部队停止行动。`:(live.length?`${live[0].name}停止行动，保持当前位置。`:'没有可停止的部队。'));
     return live.length;
@@ -3787,7 +3817,7 @@
       if(!Number.isFinite(tileCost(unit,tx,ty)))continue;
       const path=findPath(unit,cx,cy,tx,ty);
       if(path===null||!path.length)continue;
-      detachTaskCoverUnit(unit,'掩护部队收到新令');followDetach(unit);
+      acceptUnitAction(unit,'掩护部队收到新令');followDetach(unit);
       // 被咬住时也照走：玩家手指还按着，就不是"站住打"该生效的场合（与 122 的突围同一条理由）
       unit.breakout=willStand(unit);
       unit.rallyId=null;unit.syncId=null;unit.goal=null;unit.hold=null;
@@ -3863,7 +3893,7 @@
       if (e.hp <= 0) continue;
       const d = distance(u, e);
       if (d >= bd) continue;
-      if (d > 5 && !canSee(u, e)) continue;
+      if (!canSee(u, e)) continue;
       best = e; bd = d;
     }
     return best;
@@ -4038,6 +4068,7 @@
       toast(`精力不足（${Math.round(c.stamina)}/${CHARGE.MIN_START}），现在冲不起来。歇一会儿再冲。`);
       return false;
     }
+    acceptUnitAction(c,'主将收到冲锋令');
     // 列阵与冲锋互斥（124 拍板）：开冲就收列阵，冲的时候不能再吃戒备的 ×0.8。
     //   109 起「冲锋自动转列阵」的老规矩在这里被显式盖掉——上司这一轮把它改成了互斥。
     if(c.stance==='FORMED'){c.stance='LOOSE';syncFormation(c);}
@@ -4211,12 +4242,20 @@
       damage=Math.round(damage*(1-Tdef.驻守减伤));
     // 单次伤害封顶：背面 × 克制 × 迂回能到 3 倍以上，不封顶就会一击秒杀，士气系统直接架空
     damage=Math.max(1,Math.min(damage,Math.round(target.maxHp*AWARE.MAX_HIT)));
+    const kind=attacker.type==='弓兵'?'ranged':'melee';
+    const audibleFrom=kind==='ranged'?shotSoundAtFire(attacker):null;
     扣减兵力(target,damage);attacker.attackTimer=attacker.cooldown;target.lastHitBy=attacker.id;
-    // 160 D3：给 ui 的只读箭矢出口。放在伤害结算这一处——这里是唯一同时握着
-    //   attacker（连续坐标）、target（格）、damage 的地方，错一处画出来的箭就对不上掉血。
-    pushShot(attacker,target,damage>0);
+    // 160 D3：仅远程发射进入画面和声音箭矢队列，近战只记录实际命中。
+    if(kind==='ranged')pushShot(attacker,target,damage>0,audibleFrom);
     // 78：挨了这一下＝知道有人要杀你，伏击的"不动"到此为止（不还手会被打死，那不是军令是事故）。
     target.lastHitAt=simTime;
+    target.lastHitKind=kind;
+    target.lastHitRushImpact=kind==='melee'&&attacker._rushImpactAt===simTime&&attacker._rushImpactTarget===target.id;
+    if(target.lastHitRushImpact){
+      rushImpacts.push({eventId:++rushImpactSeq,step:Math.round(simTime/STEP),time:simTime,
+        attackerId:attacker.id,targetId:target.id,damage});
+      attacker._rushImpactAt=-1;attacker._rushImpactTarget=null;
+    }
     // 122：给界面留一笔"这一刀掉了多少"。纯展示字段，规则一概不读它——
     //   兵力上限一千六、一刀十几点，血条比例一次只掉 1%，不写数字就看不出在掉（上司原话）。
     target.lastHitDmg=damage;
@@ -4684,7 +4723,7 @@
       if(!u.path.length&&u.hold){u.order='DEFEND';u.state='驻守';u.targetId=null;return;}   // 带目的地的撤退：到点转驻守
       if(!u.path.length){u.order=null;u.state='待命';u.targetId=null;return;}
       const attacker=u.lastHitBy?targetById(u.lastHitBy):null;
-      if(attacker&&distance(u,attacker)<=u.range+RANGE_EPS+REACH2)u.targetId=attacker.id;else u.targetId=null;
+      if(attacker&&canSee(u,attacker)&&distance(u,attacker)<=u.range+RANGE_EPS+REACH2)u.targetId=attacker.id;else u.targetId=null;
       return;
     }
     if(u.order==='MOVE'){
@@ -4699,14 +4738,19 @@
       settleIntoHold(u);
       return;
     }
-    if(u.order==='ATTACK'&&u.targetId){
-      const t=targetById(u.targetId);
-      if(!t){u.targetId=null;u.order='MOVE';u.state='待命';u.path=[];return;}
+    if(u.order==='ATTACK'){
+      const id=u._attackOrderTargetId;
+      const t=id?targetById(id):null;
+      if(!t||t.hp<=0){u._attackOrderTargetId=null;u.targetId=null;u.order='MOVE';u.state='待命';u.path=[];return;}
+      u._attackOrderTargetId=id;
+      // 点名令失视后只走原有路径，不读取敌人的实时位置。
+      if(!canSee(u,t)){u.targetId=id;u.state=u.path.length?'接近目标':'等待目击';return;}
+      u.targetId=id;
       if(distance(u,t)<=u.range+RANGE_EPS+REACH2){u.path=[];u.state='交战';return;}
       if(!u.path.length){
         const p=findAttackPath(u,t);
         if(p&&p.length){u.path=p;u.state='接近目标';}
-        else {u.targetId=null;u.order='MOVE';u.state='待命';u.path=[];}
+        else {u.targetId=id;u.state='等待接近';u.path=[];}
       }
     }
   }
@@ -5174,7 +5218,7 @@
         // 122：突围中不停步——玩家刚下过"去某处"，就不许被咬住定在原地。
         //   期间照常挨打与还击（还击走交火结算，只看 targetId，不看这一条）。
         const through=u.order==='MOVE'&&!!u.breakout;
-        if(!through&&ENGAGE_STOP.includes(u.order)&&stopFoe&&stopFoe.hp>0&&distance(u,stopFoe)<=u.range+RANGE_EPS+REACH2){u.state='接敌停步';continue;}
+        if(!through&&ENGAGE_STOP.includes(u.order)&&stopFoe&&canSee(u,stopFoe)&&distance(u,stopFoe)<=u.range+RANGE_EPS+REACH2){u.state='接敌停步';continue;}
         ensureCont(u);
         let timeLeft=dt;
         while(u.path.length&&timeLeft>0){
@@ -5306,7 +5350,11 @@
       for(const u of allUnits){
         if(u.hp<=0||!u.targetId)continue;
         const t=targetById(u.targetId);
-        if(!t){u.targetId=null;continue;}
+        if(!t||!canSee(u,t)){
+          // 每个仿真步重新核验，覆盖两次 AI 决策之间的失视窗口。
+          if(!(u.order==='ATTACK'&&u._attackOrderTargetId===u.targetId))u.targetId=null;
+          continue;
+        }
           if(distance(u,t)<=u.range+RANGE_EPS+REACH2){
             u.attackTimer-=dt;
             if(u.attackTimer<=0){attack(u,t);changed=true;}
@@ -5808,7 +5856,7 @@
     const coverId='task-cover-'+(nextTaskCoverId++);
     const rel={coverId,acceptedIds:accepted.map(u=>u.id),protectedIds:protectedUnits.map(u=>u.id),task:checked.task,activeTaskId:checked.task&&checked.task.taskId||null,state:null,reason:null,ended:false,states:new Map(),lastPlanAt:-Infinity};
     for(const u of accepted){
-      detachTaskCoverUnit(u,'已改派其他掩护关系');followDetach(u);if(u.charge)chargeStop(u,null);
+      acceptUnitAction(u,'已改派其他掩护关系');followDetach(u);if(u.charge)chargeStop(u,null);
       u._taskCoverId=coverId;u._taskCoverState=null;u._taskCoverTarget=null;u._taskCoverPlanAt=-Infinity;
       u.order='TASK_COVER';u.goal=null;u.hold=null;u.path=[];u.targetId=null;u.state='待命';
     }
@@ -5871,6 +5919,11 @@
       return near&&!u.path.length?'guarding':null;
     }
     return null;
+  }
+  // 仅在新令已通过校验、即将接管行动时调用。
+  function acceptUnitAction(u,reason){
+    u._attackOrderTargetId=null;
+    detachTaskCoverUnit(u,reason);
   }
   function detachTaskCoverUnit(u,reason){
     if(!u||!u._taskCoverId)return false;
@@ -6104,7 +6157,7 @@
     get alpha(){return _alpha},
     drainToasts,drainEvents,logEvent,toast,peekLastToast,
     // 160 D2/D3 + 164 d：画面外军情、箭矢出口、放箭音只读出口（都不参与任何判定）
-    drainShots,drainReports,drainShotSounds,
+    drainShots,drainReports,drainShotSounds,drainRushImpacts,
     // 167：侦察姿态。orderRecon 是执行入口（c 层调，d 层不说话）；另外三个只读——
     //   drainReconEvents() 取走即清空（学 drainShots），reconStateOf(unit) 读当前阶段与剩余停留，
     //   RECON 是常量块（DWELL 与四种结束由头 why）。三者都不改任何字段。

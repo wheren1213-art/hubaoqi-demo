@@ -200,7 +200,7 @@
         input.setAttribute('aria-label',`${u.type}${u.role==='commander'?'（主将）':''}的名字`);
         if(input.addEventListener){
           input.addEventListener('input',validate);
-          input.addEventListener('keydown',ev=>{ if(ev.key==='Enter')commit(); });
+          input.addEventListener('keydown',ev=>{ if(ev.key==='Enter' && !ev.isComposing && !ev.repeat)commit(); });
         }
         const alias=document.createElement('span');alias.className='unit-alias';
         alias.textContent=(u.aliases&&u.aliases.length)?`旧名 ${u.aliases.join('、')} 仍可用`:'';
@@ -242,6 +242,7 @@
     function hide(){
       open=false;
       setupFinished=true;   // G1：首次起名结束（确认/跳过）信号；局中改名重复置真无副作用
+      try { sessionStorage.setItem('hbq.intro.seen', '1'); } catch (_) {}
       el.style.display='none';
       if(el.hidden!==undefined)el.hidden=true;
       try{document.body.classList.remove('sheet-open');}catch(_){}
@@ -307,6 +308,7 @@
   //   这里不猜 240ms：起名结束只认起名屏真正关闭（wireUnitSetup 的 hide）或 V1 给出的异常兜底。
   const needsFirstSetup = !!(INTRO && typeof INTRO.requiresInitialSetup === 'function' && INTRO.requiresInitialSetup());
   function firstSetupPending(){
+    if (globalThis.MAP_PICKER && globalThis.MAP_PICKER.isOpen()) return true;
     if (!needsFirstSetup || setupFinished) return false;
     try { if (INTRO.isOpen()) return true; } catch (_) {}
     // 开屏/起名挂载异常（缺 #intro、unitSetup 打开抛错等）：V1 的 initialSetupError() 给出原因，立刻放行。
@@ -323,7 +325,7 @@
       const rawSubmit = CMD.submit;
       CMD.submit = function (text, opts) {
         if (firstSetupPending()) {
-          try { UI.echo('还没开战：先完成开屏和部队起名，再下令。'); } catch (_) {}
+          try { UI.echo('还没开战：请先完成选图、开屏和部队起名。'); } catch (_) {}
           return;
         }
         return rawSubmit.call(this, text, opts);
@@ -360,6 +362,7 @@
     b.addEventListener('click', ev => {
       const u = new URL(location.href);
       const keep = !!(ev && ev.shiftKey);
+      if (globalThis.MAP_PICKER) u.searchParams.set('map', globalThis.MAP_PICKER.loadedId());
       if (keep) u.searchParams.set('seed', SIM.SEED);
       else u.searchParams.delete('seed');
       location.replace(u.toString());
@@ -369,6 +372,11 @@
 
   let lastTime=performance.now();
   let battleOn=false;        // G1：是否已开战（一次性；开战后永不为假）
+  document.addEventListener('keydown', ev => {
+    if (!battleOn && ev.repeat && (ev.key === 'Escape' || ev.key === 'Enter')) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+    }
+  }, true);
   let pendingDiscard=false;  // 战前挂起过 → 开战第一帧丢弃此前累计时长（不补步）
   let frozenDrew=false;      // 战前静态画面画一次即可，其余交给界面自己的事件重绘
   function tick(now){
