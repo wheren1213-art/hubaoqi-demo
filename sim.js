@@ -3866,7 +3866,7 @@
     SORTIE_GAP: 10,
   };
   let followOn = false, followClock = 0;
-  let followSince = -1e9;   // 161：领军打开的时刻，见 followFree
+  let followGeneration = 0;  // 每次手动开启领军开启新批次，同一步内按调用顺序区分。
   // ── 133：主将姿态 坚守 / 出击（2026-12-03 上司拍板）────────────────────
   // 只管**领军部队**：没挂 FOLLOW 的按自己的命令走（驻守、去某处、撤退），不受姿态影响。
   //   · 坚守：不主动向**视野内**敌人移动，只在射程内还击（＝132 及以前的行为）。
@@ -3910,7 +3910,7 @@
     // 161：不管在不在跟随，**这是玩家亲自下的一道令**——记下时刻。
     //   `followFree` 只认"领军打开之后还有没有新令"：打开之前的老令（营地里几十分钟前
     //   那一道驻守）让位给领军；打开之后再点名的，跟随圈不许把它抓回来。
-    if(u)u._orderAt=simTime;
+    if(u){u._orderAt=simTime;if(followOn)u._followDetachGen=followGeneration;}
     if(!u || !u.following)return;
     u.following=false;
     if(u.order==='FOLLOW' && !u.charge){u.order=null;u.goal=null;u.path=[];u.targetId=null;u.state='待命';}
@@ -3939,7 +3939,7 @@
     //     · 领军**打开之后**玩家再点名的 → 不许抓回来（"点名叫到谁谁就脱离领军"，124 定的）。
     //   这条时间线也顺带回答了"命令种类"回答不了的问题：同样是 DEFEND，
     //   十分钟前下的与刚下的，语义不一样。
-    return !(u._orderAt != null && u._orderAt > followSince + 1e-9);
+    return u._followDetachGen!==followGeneration;
   }
   // force ＝ 玩家**亲手按下**领军开关的那一下（见 followToggle）。默认 false＝每 0.3 秒的自动扫圈。
   //   两者判据不同，这是有意的：自动扫圈要保守（刚被点名的部队不许被跟随偷偷顶掉），
@@ -3989,7 +3989,7 @@
     if(on && (!commander || commander.hp<=0)){toast('主将已阵亡，无法下达领军。');return false;}
     followOn = !!on;
     followClock = 0;
-    if(followOn)followSince = simTime;   // 分界点：此后**自动**扫圈仍按这条时间线判（124）
+    if(followOn)followGeneration++;
     if(!followOn){
       let n = 0;
       for(const u of units)if(u.following){followDetach(u);n++;}

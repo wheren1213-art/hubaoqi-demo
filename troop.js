@@ -460,6 +460,7 @@
       pushSpan: 0,     // 这一次起步的错峰跨度（秒，按剩余路程缩放，见 update）
       stopAt: -1e9,    // 上一次开始站立的那一帧（判"停够 REST 没"）
       wasMove: false,  // 上一帧在不在走（检"静止→移动"这个沿）
+      startLag: 0, angularRate: 0,
       rate: null,      // 每兵的缓动速率倍率（懒算，见 rateOf）
       jit: null,       // 每兵的微摆参数 {f, p}（懒算，见 jitterOf）
       scat: null,      // 关掉戒备时的兵位（110，懒算，见 scatterSlots／buildScatter）
@@ -631,11 +632,13 @@
         a = cur + diff * Math.min(1, dt * (engaged ? 12 : 6));
       }
       const prevA = Math.atan2(st.head.y, st.head.x);
+      const turnDelta = Math.atan2(Math.sin(a-prevA), Math.cos(a-prevA));
+      st.angularRate += (Math.max(-5,Math.min(5,turnDelta/dt))-st.angularRate)*(1-Math.exp(-dt/.08));
       st.head.x = Math.cos(a); st.head.y = Math.sin(a);
       if (Math.abs(Math.atan2(Math.sin(a - prevA), Math.cos(a - prevA))) > .01) dirty = true;   // 队形还在转，画面上整簇在晃
 
       const key = pickFormation(u);
-      if (key !== st.formKey) { st.formKey = key; dirty = true; }
+      if (key !== st.formKey) { st.formKey = key; st.startLag=0; st.angularRate=0; st.goAt=-1e9; dirty = true; }
       const cells = cellsOf(u, key);
 
       // ── 157/158：让位的目标值 ───────────────────────────────────
@@ -700,7 +703,7 @@
       //   这时候把速度与让位全部清零——否则新位置的头几帧还挂着上一处的"在跑"姿态。
       const cx0 = Number.isFinite(u.cx) ? u.cx : u.x, cy0 = Number.isFinite(u.cy) ? u.cy : u.y;
       if (st._lx != null && Math.hypot(cx0 - st._lx, cy0 - st._ly) > 3) {
-        st.spd = 0; st.poseSpd = 0; st.sq = 0; st.sqPush = 0; st.sqOn = false;
+        st.spd = 0; st.poseSpd = 0; st.startLag=0; st.angularRate=0; st.goAt=-1e9; st.sq = 0; st.sqPush = 0; st.sqOn = false;
       }
       st._lx = cx0; st._ly = cy0;
 
@@ -710,7 +713,7 @@
       //   每兵延迟 = PUSH × (它离最后一排有多远)/(队深)。ly 正＝前 ⇒ 靠前的延迟趋 0。
       //   ⚠️ 必须先"停够 REST"才算真站住：追击时 path 会被清空再重建，
       //   每次重设基准的话尾部兵被门永久挡住（画面有人一直不迈步）。
-      const walking = !!(u.path && u.path.length);
+      const walking = rawSpd > .02 || !!(u.path && u.path.length);
       if (!walking) {
         if (st.wasMove) st.stopAt = clock;
         if (clock - st.stopAt > PARAMS.REST) st.goAt = -1e9;
@@ -719,9 +722,11 @@
         // 错峰的跨度按剩余路程缩放：走 4 格以上才给满 PUSH，走一格只给 1/4。
         //   不缩放的话，短距离挪一下就整队慢半拍——玩家会觉得"点了不动"。
         //   长距离行军才是"队伍开拔"，那才需要看得出层次。
-        st.pushSpan = PARAMS.PUSH * Math.min(1, (u.path ? u.path.length : 0) / 4);
+        st.pushSpan = PARAMS.PUSH * Math.min(1, u.path && u.path.length ? u.path.length / 4 : 1);
       }
       st.wasMove = walking;
+      const age = clock - st.goAt;
+      st.startLag = rawSpd > .02 && age < .8 ? Math.min(.16,st.pushSpan || .16, Math.max(0,age+dt)) * Math.min(1,(.8-age)/.4) : 0;
 
       let lyMin = Infinity, lyMax = -Infinity;
       for (let i = 0; i < PARAMS.SLOTS; i++) {
@@ -734,8 +739,8 @@
       for (let i = 0; i < PARAMS.SLOTS; i++) {
         const m = st.men[i] || (st.men[i] = { x: 0, y: 0, k: 1 });
         const c = cells[i] || [0, 0];
-        const gate = st.goAt + (st.pushSpan || PARAMS.PUSH) * (lyMax - c[1]) / lySpan;
-        if (clock < gate) { dirty = true; continue; }   // 还没轮到它迈步：原地不动，但画面要继续出帧
+        const gate = st.goAt + (st.pushSpan || PARAMS.PUSH) * (lyMax-c[1])/lySpan;
+        if(clock<gate){dirty=true;continue;}
         const k = 1 - Math.exp(-dt * PARAMS.RATE * rateOf(u, i, st));
         m.x += (c[0] * T - m.x) * k;
         m.y += (c[1] * T - m.y) * k;
@@ -849,6 +854,7 @@
     const bobAmp = PARAMS.BOB * (.45 + .55 * v01);   // 站着也留四成：站桩时也有一点起伏
     const out = [];
     let kept = 0;
+    const ys=st.men.map(p=>p.y), lo=Math.min(...ys), hi=Math.max(...ys);
     for (let i = 0; i < PARAMS.SLOTS; i++) {
       const isLeader = i === PARAMS.CORE && led;
       if (!isLeader) { if (kept >= n) continue; kept++; }
@@ -867,6 +873,14 @@
       }
       // right = (-hy, hx) 与 forward = (hx, hy) 垂直（y 向下，北是 -y）
       let ox = (-hy) * lx + hx * ly, oy = hx * lx + hy * ly;
+      if (!view || view===u) {
+        const depth=(hi-m.y)/Math.max(T*.1,hi-lo);
+        const lag=Math.min(T*.65,(u.spd||0)*T*st.startLag)*depth;
+        const angle=Math.max(-.18,Math.min(.18,-st.angularRate*.10))*depth;
+        const rx=ox*Math.cos(angle)-oy*Math.sin(angle), ry=ox*Math.sin(angle)+oy*Math.cos(angle);
+        const nx=rx-hx*lag, ny=ry-hy*lag;
+        if(!Number.isFinite(u.x)||walkable(Math.round(u.x)+Math.round(nx/T),Math.round(u.y)+Math.round(ny/T))){ox=nx;oy=ny;}
+      }
       // ── 157／158 D2：整簇往远离对方那一侧让开 ──────────────────────
       //   轴向由 update() 定（158：最近的其他部队，敌我都算，朝远离那一侧）。
       //   ⚠️ 158 D3：**不再压兵位间距**（157 那条 cut 已删）——压兵心距会把

@@ -254,13 +254,46 @@
       dur: 0.14, gain: 0.16 * gain, pan, freqEnd: 1200 });
     activeEvents++;
   }
+  const hoofPending = new Map();
+  function cancelHoof(id) {
+    const pending = hoofPending.get(id);
+    if (!pending) return;
+    for (const timer of pending.timers) clearTimeout(timer);
+    hoofPending.delete(id);
+  }
+  function hoofAllowed(u, rush) {
+    if (!enabled || !u || u.hp <= 0 || !(u.spd > 0) || !!u.rush !== rush) return false;
+    const units = SIM && (SIM.allUnits || SIM.units || []);
+    if (!units || !units.includes(u) || !audible(SIM, u)) return false;
+    if (u.team === 'red' && typeof SIM.canSee === 'function' &&
+        !units.some(a => a && a.team === 'blue' && a.hp > 0 && SIM.canSee(a, u))) return false;
+    try { if (SPEECH && (typeof SPEECH.isMicOn === 'function' ? SPEECH.isMicOn() : SPEECH.__micOn && SPEECH.__micOn())) return false; }
+    catch (_) { return false; }
+    return true;
+  }
   function sfxHoof(u, pan, gain, rush) {
-    const n = rush ? 3 : 1;
-    if (sample('event', 'hoof', pan, 0.6 * gain)) { if (rush) setTimeout(() => sample('event', 'hoof', pan, 0.6 * gain), 170); }
-    else for (let i = 0; i < n; i++) {
-      tone('event', { wave: 'sine', freq: 92 - i * 6, freqEnd: 46, dur: 0.07,
-        gain: (rush ? 0.22 : 0.12) * gain, pan, delay: i * 0.085, filter: 'lowpass', cut: 220 });
+    if (!hoofAllowed(u, rush)) return;
+    cancelHoof(u.id);
+    const pending = { unit: u, rush, time: SIM.simTime, timers: [] };
+    hoofPending.set(u.id, pending);
+    const sampled = sample('event', 'hoof', pan, 0.6 * gain);
+    if (!sampled) {
+      tone('event', { wave: 'sine', freq: 92, freqEnd: 46, dur: 0.07,
+        gain: (rush ? 0.22 : 0.12) * gain, pan, filter: 'lowpass', cut: 220 });
     }
+    if (rush) for (const [i, delay] of (sampled ? [[1,170]] : [[1,85],[2,170]])) {
+      pending.timers.push(setTimeout(() => {
+        if (hoofPending.get(u.id) !== pending || !hoofAllowed(u, rush) ||
+            (Number.isFinite(pending.time) && SIM.simTime < pending.time)) { cancelHoof(u.id); return; }
+        const cmd = SIM.commander, g = distanceGain(u, cmd);
+        if (g <= 0) { cancelHoof(u.id); return; }
+        const p = panOf(SIM, u, cmd);
+        if (sampled) sample('event', 'hoof', p, 0.6 * g);
+        else tone('event', { wave: 'sine', freq: 92 - i * 6, freqEnd: 46, dur: 0.07,
+          gain: 0.22 * g, pan: p, filter: 'lowpass', cut: 220 });
+      }, delay));
+    }
+    /* 已起音自然衰减，后续拍在起音前重新检查。 */
     activeEvents++;
   }
   function sfxShout(pan, gain) {
@@ -309,6 +342,10 @@
         : (typeof SPEECH.__micOn === 'function' && SPEECH.__micOn())));
       speaking = !!(SPEECH && typeof SPEECH.speaking === 'function' && SPEECH.speaking());
     } catch (_) {}
+    for (const [id, pending] of hoofPending) {
+      if (micOn || !hoofAllowed(pending.unit, pending.rush) ||
+          (Number.isFinite(pending.time) && SIM.simTime < pending.time)) cancelHoof(id);
+    }
     duckAmb = duckGain('ambient', micOn, speaking);
     duckEvt = duckGain('event', micOn, speaking);
     if (ambBus) ramp(ambBus.gain, micOn ? 0 : duckAmb);
@@ -551,6 +588,7 @@
   }
   function setEnabled(on) {
     enabled = !!on;
+    if (!enabled) for (const id of hoofPending.keys()) cancelHoof(id);
     if (!enabled) alertQueue.length = 0;
     if (master) ramp(master.gain, enabled ? volume : 0);
     try { if (enabledBtn) enabledBtn.textContent = enabled ? '🔊 音效 开' : '🔇 音效 关'; } catch (_) {}

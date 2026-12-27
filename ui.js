@@ -149,6 +149,8 @@
   const blows = [];           // {x,y,ang,dmg,t0,bb}；bb＝被砍那簇的包围盒（白边用）
   const blowSeen = new Map(); // u.id → 已消费的 lastHitAt
   const rushSeen = new Set();
+  const contactMotions = new Map();
+  const motionHits = new Map();
   let withdrawalMarks = [];
   // 157：id 是字符串，抖动的正弦需要一个稳定的数字种子（只做展示，不进任何判定）
   const idSeed = new Map();
@@ -202,6 +204,7 @@
   const corpses = [];         // {x,y,t0,unitId,menIndex,leader?} 世界像素，位置冻结
   const menPrev = new Map();  // u.id → {seq,n,led,men:[{x,y,leader}]} 上一帧可见的基线
   const routSeen = new Map(); // u.id → 第一次看到溃退的模拟时刻（散开幅度随时间涨）
+  const pickPainted = new Map();
   const lastDrawn = new Map(); // u.id → 这一帧实际画出的兵位（只给验收读，不进 sim）
   // 兵尸摆放：取上一次可见兵位（不含将）的末尾 loss 个（原设计的"尾部消失"）。
   function pushBodies(u, was, loss){
@@ -742,6 +745,17 @@
     return '';
   }
 
+  function siteSummary(){
+    return (S.sites||[]).map(s=>{const v=siteView(s);return {id:s.id,name:s.name,state:v.state,pct:v.known?v.pct:null};});
+  }
+  function replayHint(){
+    const map=new URLSearchParams(location.search).get('map');
+    if(map==='runan'||map==='sishuiguan')return '系统 → 再来一局，重开本图';
+    return document.body.classList.contains('is-mobile')
+      ? '系统 → 再来一局，换一个随机种子'
+      : '系统 → 再来一局，换种子；按住 Shift 重开可保留种子';
+  }
+
   function updateWar(){
     const blueAlive=S.units.filter(u=>u.hp>0).length, redAlive=S.enemies.filter(e=>e.hp>0).length;
     const blueRouted=S.units.filter(u=>u.hp>0&&u.isRouted).length, redRouted=S.enemies.filter(e=>e.hp>0&&e.isRouted).length;
@@ -793,25 +807,47 @@
     // 163 ⑤：溃退散跑与行军步伐只叠在**画出来的兵位**上，不写回 troopMen 的结果。
     //   sim 里仍是一点一条记录。相位用 id+兵位号的哈希，不用 Math.random。
     const routed=!!(d&&d.isRouted)&&!reducedMotion;
+    if(!d?.isRouted)routSeen.delete(u.id);
     if(routed&&!routSeen.has(u.id))routSeen.set(u.id,S.simTime);
     const march=!reducedMotion&&!routed&&!!(u&&u.path&&u.path.length);
     const gait=(u&&u.type==='骑兵')?1.6:1;
     const hd=(TROOP.headOf&&TROOP.headOf(u))||{x:1,y:0};
     const ha=Math.atan2(hd.y,hd.x);
+    const impact=contactMotions.get(u.id);
+    const withdrawing=!d.isRouted&&d.motion==='WITHDRAWING'&&d.order==='RETREAT'&&d.path?.length&&d.spd>0;
+    let front=null, pulse=0;
+    if(impact&&!reducedMotion){
+      const age=(fxNow()-impact.t0)/1000;
+      if(age>=0&&age<.20){
+        pulse=Math.sin(Math.PI*Math.min(1,age/.20));
+        front=new Set(men.map((m,i)=>({i,p:(m.x-ax)*impact.dx+(m.y-ay)*impact.dy}))
+          .sort((a,b)=>a.p-b.p||a.i-b.i).slice(0,impact.rush?4:3).map(m=>m.i));
+      }
+    }
+    const bounds=impact?{x0:Math.min(...men.map(m=>m.x)),x1:Math.max(...men.map(m=>m.x)),
+      y0:Math.min(...men.map(m=>m.y)),y1:Math.max(...men.map(m=>m.y))}:null;
     const drawn=men.map((m,i)=>{
       let x=m.x,y=m.y;
       if(routed){
-        const h=hash01(u.id+'#r'+i), t=Math.max(0,S.simTime-(routSeen.get(u.id)||S.simTime));
+        const h=hash01(u.id+'#r'+i), t=Math.max(0,S.simTime-(routSeen.get(u.id)??S.simTime));
         const amp=Math.min(1,t/3)*S.TILE*2;
         const ang=ha+Math.PI+(h-.5)*2.4;   // 背向正面，各兵方向略不同
         const rad=amp*(.5+h*.5);
         x+=Math.cos(ang)*rad; y+=Math.sin(ang)*rad;
       }else if(march){
-        y+=Math.sin(S.simTime*8+hash01(u.id+'#g'+i)*Math.PI*2)*.5*gait;
+        const step=Math.sin(S.simTime*8+hash01(u.id+'#g'+i)*Math.PI*2)*.5*gait;
+        if(withdrawing){x-=hd.y*step;y+=hd.x*step;}else y+=step;
+      }
+      if(front?.has(i)){
+        const shift=B*(impact.rush?.8:.38)*pulse;
+        x=Math.max(bounds.x0,Math.min(bounds.x1,x+impact.dx*shift));
+        y=Math.max(bounds.y0,Math.min(bounds.y1,y+impact.dy*shift));
       }
       return {x,y,leader:m.leader,kind:m.kind};
     });
-    if(record)lastDrawn.set(u.id,drawn.map(m=>({x:m.x,y:m.y})));
+    const positions=drawn.map(m=>({x:m.x,y:m.y}));
+    pickPainted.set(u.id,{mode:record?'live':'lagged',positions});
+    if(record)lastDrawn.set(u.id,positions);
     // 不画底衬：试过一层半透明暗底，结果整个簇立刻又变成一个"棋子方块"，
     //   多单位的意义就没了。现在只靠兵自己的深描边把队形和地面分开。
     // 105：兵从正方形改成**竖条 + 头**。铺开之后每个兵 8px、间距 11.8px，
@@ -1640,9 +1676,13 @@
     g.closePath();
   }
   // 牌子挂在生命/士气条**上面**（条在簇顶内 6.6 像素处），所以 y 从条顶再往上让一格。
-  function drawUnitTag(u,bb,ax,by,eng){
-    const nm=String(u.name||'');
-    if(!nm)return;
+  const tagQueue=[], tagPositions=new Map();
+  function queueUnitTag(u,bb,ax,by,eng){
+    if(u.name)tagQueue.push({u,bb,ax,by,eng});
+  }
+  function drawUnitTag(u,bb,ax,by,eng,compact=false){
+    const nm=compact?'':String(u.name||'');
+    if(!nm&&!compact)return;
     // 123：labelScale 只在手机上 >1（每格约 19.5px，9.5px 的牌会糊）。桌面端它恒为 1，
     //   所以这里的表达式与 123 之前逐字等价。
     const s=labelScale;
@@ -1650,7 +1690,7 @@
     ctx.font=`600 ${fs}px "Microsoft YaHei UI",sans-serif`;
     const nameW=textWidth(ctx,nm);
     const chip=h-2.6*s/cam.zoom;
-    const w=pad+chip+gap+nameW+pad;
+    const w=compact?pad+chip+pad:pad+chip+gap+nameW+pad;
     const x=ax-w/2, y=by-h-1.6/cam.zoom;
     // 122：交战中名牌换成暗红底 + 橙边。混战里"哪几支在打"最先读到的是这块牌，
     //   比在兵堆里找火花快得多（真机截图：两队同格叠在一起，火花被后画的队列盖掉）。
@@ -1669,8 +1709,44 @@
     ctx.font=`700 ${chip*0.9}px "Microsoft YaHei UI",sans-serif`;
     ctx.fillText(unitGlyph(u.type),x+pad+chip/2,y+1.3/cam.zoom+chip/2+0.2/cam.zoom);
     ctx.fillStyle='#efe9d7';ctx.font=`600 ${fs}px "Microsoft YaHei UI",sans-serif`;
-    ctx.textAlign='left';ctx.fillText(nm,x+pad+chip+gap,y+h/2+0.3/cam.zoom);
+    ctx.textAlign='left';if(!compact)ctx.fillText(nm,x+pad+chip+gap,y+h/2+0.3/cam.zoom);
     ctx.textBaseline='alphabetic';
+  }
+
+  function layoutUnitTags(){
+    const z=cam.zoom, scale=labelScale, h=12.5*scale/z, pad=2.2*scale/z;
+    const chip=h-2.6*scale/z, gap=1.8*scale/z;
+    const chosen=new Set(selection.map(u=>u.id));if(selected)chosen.add(selected.id);
+    const targets=new Set(selection.map(u=>u.targetId).filter(Boolean));
+    const priority=u=>chosen.has(u.id)?0:u===S.commander?1:targets.has(u.id)&&S.isEngaged(u)?2:3;
+    tagQueue.sort((a,b)=>priority(a.u)-priority(b.u)||String(a.u.id).localeCompare(String(b.u.id)));
+    const boxes=[], next=new Map();
+    ctx.font=`600 ${9.5*scale/z}px "Microsoft YaHei UI",sans-serif`;
+    const offsets=[[0,0],[0,-1],[1,-1],[-1,-1],[0,-2],[1,-2],[-1,-2],[0,-3]];
+    const overlaps=(a,b)=>a.x<b.x+b.w+1/z&&a.x+a.w+1/z>b.x&&a.y<b.y+b.h+1/z&&a.y+a.h+1/z>b.y;
+    for(const t of tagQueue){
+      const {u,bb,ax,by,eng}=t, full=pad+chip+gap+textWidth(ctx,String(u.name))+pad;
+      const old=tagPositions.get(u.id);let found=null;
+      for(const compact of [false,true]){
+        const w=compact?pad*2+chip:full;
+        const choices=offsets.map(([dx,dy])=>({dx:dx*(full*.55),dy:dy*(h+2/z)}));
+        if(old&&old.compact===compact)choices.unshift({dx:old.dx,dy:old.dy});
+        for(const o of choices){
+          const b={x:ax+o.dx-w/2,y:by-h-1.6/z+o.dy,w,h};
+          if(b.x<cam.x||b.y<cam.y||b.x+w>cam.x+canvas.width/z||b.y+h>cam.y+canvas.height/z||boxes.some(q=>overlaps(b,q)))continue;
+          found={...o,compact,b};break;
+        }
+        if(found)break;
+      }
+      if(!found)continue;
+      boxes.push(found.b);next.set(u.id,found);
+      if(found.dx||found.dy){
+        ctx.strokeStyle='rgba(210,200,165,.65)';ctx.lineWidth=1/z;ctx.beginPath();
+        ctx.moveTo(ax,by-1/z);ctx.lineTo(ax+found.dx,found.b.y+h);ctx.stroke();
+      }
+      drawUnitTag(u,bb,ax+found.dx,by+found.dy,eng,found.compact);
+    }
+    tagPositions.clear();for(const [id,p] of next)tagPositions.set(id,p);
   }
 
   // 124：冲锋瞄准箭头。画在世界坐标里（与兵同一个 transform），所以随镜头/缩放一起动。
@@ -1701,6 +1777,8 @@
     ctx.restore();
   }
   function draw(){
+    pickPainted.clear();
+    tagQueue.length=0;
     withdrawalMarks = [];
     arrowDraws = [];
     const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
@@ -1712,7 +1790,7 @@
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
-      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
+      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
     }
     // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
@@ -1782,6 +1860,33 @@
     }
     drawCorpses();   // 163 ①：倒地兵画在地面之上、部队之下，世界坐标冻结
     const fogState=S.enemyFogState();   // 提前算：悬停高亮要判断"这一格上是不是敌军"
+    const visibleUnit=u=>u&&u.hp>0&&(u.team==='blue'?!S.isStale(u):fogState.get(u.id)?.mode==='live');
+    for(const [id,m] of contactMotions){
+      if(!visibleUnit(S.targetById(id))||!visibleUnit(S.targetById(m.source))||fxT-m.t0>=200)contactMotions.delete(id);
+    }
+    // 先读取一次，兵位动作与接触压痕共用同一批真实冲锋事件。
+    const rushBatch=typeof S.drainRushImpacts==='function'?S.drainRushImpacts():[];
+    function motionFor(target,source,time,rush){
+      if(!visibleUnit(target)||!visibleUnit(source))return;
+      const age=S.simTime-time;
+      if(!Number.isFinite(age)||age< -1e-6||age>.15)return;
+      const a=S.renderPos(source),b=S.renderPos(target),dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+      if(len<.01)return;
+      const old=contactMotions.get(target.id);
+      if(old&&old.hitAt===time&&old.rush&&!rush)return;
+      contactMotions.set(target.id,{source:source.id,dx:dx/len,dy:dy/len,rush,hitAt:time,t0:fxT-Math.max(0,age)*1000});
+    }
+    for(const u of S.allUnits){
+      if(!visibleUnit(u))continue;
+      if(motionHits.get(u.id)===u.lastHitAt)continue;
+      motionHits.set(u.id,u.lastHitAt);
+      if(u.lastHitAt>=0&&u.lastHitKind==='melee')motionFor(u,S.targetById(u.lastHitBy),u.lastHitAt,false);
+    }
+    for(const e of rushBatch)if(!rushSeen.has(e.eventId))motionFor(S.targetById(e.targetId),S.targetById(e.attackerId),e.time,true);
+    for(let i=sparks.length-1;i>=0;i--){
+      const s=sparks[i];
+      if(s.foeId&&(!visibleUnit(S.targetById(s.foeId))||!visibleUnit(S.targetById(s.id))))sparks.splice(i,1);
+    }
     // 悬停格高亮：格线拿掉之后，玩家得靠这个知道自己指在哪一格（否则点哪打哪全靠猜）。
     // 颜色就是"点下去会发生什么"：金框＝过去，红框＝打它。不需要先切模式才敢点。
     if(hoverTile&&!S.result&&S.inside(hoverTile.x,hoverTile.y)){
@@ -1909,7 +2014,7 @@
       ctx.globalAlpha=(d.isRouted?.62:1)*(stale?.75:1);
       // 主动撤退只在逻辑步进入 WITHDRAWING 且仍有路线时画地面步迹。
       // 命令刚下达、溃退和旧情报均不画，步迹放在兵簇下方。
-      if(!stale&&!d.isRouted&&d.motion==='WITHDRAWING'&&d.order==='RETREAT'&&d.path&&d.path.length){
+      if(!stale&&!d.isRouted&&d.motion==='WITHDRAWING'&&d.order==='RETREAT'&&d.spd>0&&d.path&&d.path.length){
         const next=d.path[0], dx=next.x-drawX, dy=next.y-drawY, len=Math.hypot(dx,dy);
         if(len>.01){
           withdrawalMarks.push(u.id);
@@ -1986,7 +2091,7 @@
         for(let k=0;k<two;k++){
           const off=k?jit*.55:0;
           sparks.push({x:hx+Math.cos(ang)*off,y:hy+Math.sin(ang)*off,ang,dmg:(u.lastHitDmg||0),t0:fxT,
-                       rush:rush&&k===0,foeId:rush?foe.id:null,id:u.id,hitAt:u.lastHitAt,
+                       rush:rush&&k===0,foeId:foeVisible?foe.id:null,id:u.id,hitAt:u.lastHitAt,
                        bb:{x0:bb.x0,y0:bb.y0,x1:bb.x1,y1:bb.y1}});
         }
         if(sparks.length>24) sparks.splice(0,sparks.length-24);
@@ -2002,7 +2107,7 @@
       }
       // 121：头顶标识。画在状态条之上、且**不吃减淡 alpha**——溃退/滞后的部队可以画淡，
       //   但"这是哪一支"必须一直读得清。
-      drawUnitTag(u,bb,ax,by,engNow);
+      queueUnitTag(u,bb,ax,by,engNow);
       // 认知角标（2026-11-23 改读遇敌档）：红杠＝已发现，黄点＝有预期，灰点＝未预期/未接敌。
       //   白框闪烁的"措手不及"随反应延迟一起删了——那个状态已经不存在。
       if(d.meet==='已发现'){
@@ -2082,7 +2187,7 @@
         if(st.maxHp){ctx.fillStyle='#211d1b';ctx.fillRect(bx-.5,bb.y0-6.6,bw+.9,2.6);ctx.fillStyle='#d77861';ctx.fillRect(bx,bb.y0-6.1,bw*(st.hp/st.maxHp),1.6);}
         ctx.globalAlpha=1;
         // 121：滞后的敌军也挂名牌——玩家要判断"这是不是刚才那支"，名字比颜色有用。
-        drawUnitTag(e,bb,ax,bb.y0-6.6,false);
+        // 滞后情报不参与当前名牌排布。
         ctx.strokeStyle='#9fb2c8';ctx.setLineDash([2,2]);ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);ctx.setLineDash([]);
         ctx.fillStyle='#9fb2c8';ctx.font=`${7/cam.zoom}px sans-serif`;ctx.fillText('⧗',bb.x1-8,bb.y0-9);
       }
@@ -2102,7 +2207,7 @@
       }
     }
     // 独立事件保留同一步的多次冲锋，普通受击字段可能已被后续命中覆盖。
-    if(typeof S.drainRushImpacts==='function') for(const e of S.drainRushImpacts()){
+    for(const e of rushBatch){
       if(rushSeen.has(e.eventId))continue;
       rushSeen.add(e.eventId);
       const age=S.simTime-e.time;
@@ -2279,6 +2384,7 @@
     // 124：冲锋瞄准指示（从主将脚下拉出的箭头）。画在世界坐标里，
     //   所以放在 setTransform 归屏幕之前——它必须跟着主将/镜头走，不能是屏幕上的一个固定贴图。
     if(aim&&S.commander&&S.commander.hp>0)drawChargeAim();
+    layoutUnitTags();
     // 覆盖层回到屏幕坐标画：胜负横幅、小地图都跟相机无关，缩放里画会跑偏
     ctx.setTransform(1,0,0,1,0,0);
     if(S.result){
@@ -2287,7 +2393,10 @@
       ctx.fillText(`${S.resultWhy||''} · ${S.result==='WIN'?'我方胜利':'战斗失败'}`,canvas.width/2,canvas.height/2-2);
       // 119：结算后要能继续玩。提示与右侧按钮同步，别让玩家只能去刷地址栏。
       ctx.fillStyle='rgba(230,236,228,.82)';ctx.font='13px "Microsoft YaHei UI",sans-serif';
-      ctx.fillText('点右侧「再来一局」换一张新图；按住 Shift 点＝同一张图重开',canvas.width/2,canvas.height/2+26);
+      ctx.fillText(replayHint(),canvas.width/2,canvas.height/2+26);
+      const damaged=S.units.filter(u=>u.name&&u.maxHp>0&&u.hp<u.maxHp)
+        .sort((a,b)=>(b.maxHp-b.hp)-(a.maxHp-a.hp)||String(a.id).localeCompare(String(b.id)))[0];
+      if(damaged)ctx.fillText(`本方受损：${damaged.name}`,canvas.width/2,canvas.height/2+43);
       ctx.textAlign='left';
     }
     drawMinimap();
@@ -2925,39 +3034,30 @@
   const PICK_R = .6;
   // 点到某支部队**最近一个兵**的距离（世界像素）。兵位是动画坐标，也就是玩家眼里的位置。
   //   兵全被 walkable 裁掉（整队卡在水里）时返回 Infinity —— 没人可点，不命中。
-  function nearestMan(u, ax, ay, view, wx, wy){
-    let d = Infinity;
-    for (const m of TROOP.troopMen(u, ax, ay, view)) {
-      const dd = Math.hypot(wx - m.x, wy - m.y);
-      if (dd < d) d = dd;
-    }
+  function nearestMan(u, mode, wx, wy){
+    const frame=pickPainted.get(u.id);
+    if(!frame||frame.mode!==mode)return Infinity;
+    let d=Infinity;
+    for(const m of frame.positions)d=Math.min(d,Math.hypot(wx-m.x,wy-m.y));
     return d;
   }
-  function pickBlueAt(wx, wy){
-    let best = null, bestD = Infinity;
-    for (const u of S.units) {
-      if (u.hp <= 0 || u.team !== 'blue') continue;
-      const v = lagView(u) || u;
-      const drawn = v === u ? drawnAt.get(u.id) : null;
-      const ax = drawn ? drawn.x : (v.x + .5) * S.TILE, ay = drawn ? drawn.y : (v.y + .5) * S.TILE;
-      const d = nearestMan(u, ax, ay, v, wx, wy);
-      if (d <= S.TILE * PICK_R && d < bestD) { best = u; bestD = d; }
+  function pickBlueAt(wx,wy){
+    let best=null,bestD=Infinity;
+    for(const u of S.units){
+      if(u.hp<=0||u.team!=='blue')continue;
+      const v=lagView(u)||u, d=nearestMan(u,v===u?'live':'lagged',wx,wy);
+      if(d<=S.TILE*PICK_R&&d<bestD){best=u;bestD=d;}
     }
     return best;
   }
-  function pickEnemyAt(wx, wy, fogNow){
-    let best = null, bestD = Infinity;
-    for (const [id, st] of fogNow) {
-      if (st.mode === 'ghost') continue;
-      const e = S.enemies.find(x => x.id === id && x.hp > 0);
-      if (!e) continue;
-      const drawn = st.mode === 'live' ? drawnAt.get(id) : null;
-      const ax = drawn ? drawn.x : (st.x + .5) * S.TILE, ay = drawn ? drawn.y : (st.y + .5) * S.TILE;
-      // 106：与蓝方同一把尺子（兵位距离）。薄雾里画的是滞后位置，所以 view 用情报的 hp，
-      //   兵位跟着滞后锚点走——看得见的那一簇才点得中。
-      const view = { hp: st.hp, maxHp: st.maxHp, leader: null };
-      const d = nearestMan(e, ax, ay, view, wx, wy);
-      if (d <= S.TILE * PICK_R && d < bestD) { best = e; bestD = d; }
+  function pickEnemyAt(wx,wy,fogNow){
+    let best=null,bestD=Infinity;
+    for(const [id,st] of fogNow){
+      if(st.mode==='ghost')continue;
+      const e=S.enemies.find(x=>x.id===id&&x.hp>0);
+      if(!e)continue;
+      const d=nearestMan(e,st.mode,wx,wy);
+      if(d<=S.TILE*PICK_R&&d<bestD){best=e;bestD=d;}
     }
     return best;
   }
@@ -2969,7 +3069,7 @@
     if(document.body&&document.body.classList.contains('is-mobile'))return;
     const p=canvasPoint(event),t=screenToTile(p.sx,p.sy),x=t.x,y=t.y;
     const wp=screenToWorld(p.sx,p.sy);
-    if(S.result){show('战斗已结束，刷新页面可再来一局。');return;}
+    if(S.result){show('战斗已结束，'+replayHint()+'。');return;}
     // 点选按"你看到的位置"判定，不按真位置：薄雾区的单位画的是 FOG.lag 秒前的位置，
     // 若按真位置判定，就会出现"明明看得见却点不着"。看到什么点什么。
     const clicked=pickBlueAt(wp.x,wp.y);
@@ -3370,6 +3470,8 @@
   }
 
   globalThis.UI={
+    siteSummary,
+    tagLayout:()=>Array.from(tagPositions,([id,p])=>({id,compact:p.compact,...p.b})),
     // 渲染
     draw,renderList,updateInfo,updateWar,refresh,
     // 播报与回显（供命令层回调）

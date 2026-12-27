@@ -1072,7 +1072,7 @@
     //   域外   = 这不是命令       → **不进追问态**，否则下一句会被当成答案吞掉。
     // 两处**必须让路**给追问的应答语法（否则"2"和"算了"会被当成无关内容）：
     //   正在等追问时，编号（"2"/"第二个"）和取消（"算了"）不是新命令，是回答。
-    const answering=!!cmdPending&&(/^(取消|算了|不用了|放弃)/.test(src)||!!U.numberAnswer(U.cmdNorm(src)));
+    const answering=!!cmdPending&&(/^(取消|算了|不用了|放弃)/.test(src)||/^\d+$/.test(U.cmdNorm(src))||!!U.numberAnswer(U.cmdNorm(src)));
     // 171：b 已经认出主语/动作，或原话里有 b 注册表的完整将名，就不再按原话判域外。
     //   "in""一二三四五""张"这类 b 也认不出的，照旧走下面的域外话术。
     if(!answering&&!bKnowsBattle(src)&&U.isOffTopic(src)){
@@ -1261,11 +1261,17 @@
       if(!missing){cmdClearPending();dispatchOrClarify(src,false);return;}
 
       // 编号应答："2"/"第二个" → 直接取本轮追问的选项
-      const num=U.numberAnswer(t);
+      const num=U.numberAnswer(t)||(/^\d+$/.test(t)?Number(t):null);
       if(num&&cmdPending.options&&cmdPending.options[num-1]){
         const id=cmdPending.options[num-1].id;
         fillAndRun(missing,missing==='unit'?[id]:id,src,`选择 ${num}. ${cmdPending.options[num-1].label}`);
         return;
+      }
+      if(num&&cmdPending.options){
+        const q=cmdPending.question;
+        tell(`没有这个编号。 ${q}`);
+        cmdLogCommit({at:sim.simTime,text:src,status:'CLARIFY',interp:'',feedback:q});
+        ui.flush();return;
       }
       const got=U.extractAnswer(src,missing,knownFoes().map(f=>f.id));
       // 追问应答也要记：这是最容易错的一段（它不经过 U.parse，走的是 extractAnswer）。
@@ -1290,6 +1296,7 @@
   function fillAndRun(missing,value,src,how){
     const ui=api.ui;
     const c=cmdPending.cmd,orig=cmdPending.src,tail=cmdPending.chain||null;
+    const rest=cmdPending.restSegs||[];
     if(missing==='unit')c.unitIds=Array.isArray(value)?value:[value];
     else if(missing==='location')c.locId=value;else c.foeId=value;
     cmdClearPending();
@@ -1297,7 +1304,9 @@
     //   一张由玩家明说几件事组成的计划，所以 explicit（每段都要真发生一次）。
     const out=execPlan(planOfSteps([c].concat(tail||[])),`${orig}（补充：${src}）`,
       {explicit:true,followUp:true});
-    cmdLogCommit({at:api.sim.simTime,text:src,status:out.status,interp:out.interp,feedback:out.feedback,
+    let next='';
+    if(rest.length)next=askSegQuestion(rest[0],orig,rest.slice(1));
+    cmdLogCommit({at:api.sim.simTime,text:src,status:next?(okStatus(out.status)?'PARTIAL':'CLARIFY'):out.status,interp:out.interp,feedback:(out.feedback||'')+next,
       followUp:true,mergedFrom:orig,queued:out.staged||0,how});
     ui.flush();
   }
@@ -1901,8 +1910,9 @@
     const c=seg.cmd||{action:null,unitIds:[],unsupported:[]};
     if(!c.unsupported)c.unsupported=[];
     c.__missing=seg.missing||(!c.action?'action':null);
-    const q=seg.question||fallbackSegQuestion(seg);
-    cmdClarify(c,q,src,null);
+    const subject=segSubjectWord(seg);
+    const q=(subject?subject+'：':'')+(seg.question||fallbackSegQuestion(seg));
+    cmdClarify(c,q,src,seg.options||U.parse(seg.text).options||null);
     cmdPending.subjectText=segSubjectWord(seg);
     cmdPending.multiSeg=seg;
     cmdPending.restSegs=rest||[];
@@ -1928,6 +1938,7 @@
   function execMultiChain(chain,src,followUp){
     const sim=api.sim;
     const segs=chain.segments||[];
+    for(const s of segs)if(!s.complete)s.options=U.parse(s.text).options||null;
     const resBySeg={};
     const executedCmds=[];
     const allIntents=[];
@@ -1948,7 +1959,7 @@
     }
     const incomplete=segs.filter(s=>!s.complete||!s.cmd||!s.cmd.action);
     let status;
-    if(executed===0)status='FAILED';
+    if(executed===0)status=incomplete.length?'CLARIFY':'FAILED';
     else if(incomplete.length===0&&segs.length&&segs.every(s=>resBySeg[s.i]&&resBySeg[s.i].status==='EXECUTED'))status='EXECUTED';
     else status='PARTIAL';
     // 逐段短语（成功段带主语）：优先用执行器实际产出的回执字段，缺了再用 cmd 兜底。
@@ -3459,7 +3470,7 @@
       //   从这条唯一注入路径过去（原来只有 id/name，b 层根本不知道有主将这回事）。
       // 85：`type`（兵种）同理——「所有枪兵」要展开成哪几支，是**编成事实**，
       //   不能让 b 层按名字里有没有"枪"字去猜（主将队叫「主将队」，它也是枪兵）。
-      units:handles.sim.units.map(u=>({id:u.id,name:u.name,aliases:(u.aliases||[]).slice(),
+      units:handles.sim.units.map(u=>({id:u.id,name:u.name,baseName:u.baseName,aliases:(u.aliases||[]).slice(),
         role:u.role||null,person:u.person||null,type:u.type||null})),
       enemies:handles.sim.enemies.map(e=>({id:e.id,name:e.name,role:e.role||null,person:e.person||null})),
       // 166：武将表——b 层「只认这是哪位将」的唯一来源。**这里现取、不另建别名表**：

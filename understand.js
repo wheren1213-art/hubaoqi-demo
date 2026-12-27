@@ -610,12 +610,14 @@
     }
     return '';
   }
+  // 仅本支可信 baseName 全等时免长度限制，其余检查照常执行。
   function checkUnitRename(id,name){
     const raw=String(name==null?'':name).trim();
     const self=REG.units.find(u=>u.id===id);
     if(!self)return{ok:false,reason:'没有这支部队'};
     if(!raw)return{ok:false,reason:'名字不能为空'};
-    if(raw.length>NAME_MAX_LEN)return{ok:false,reason:`最多 ${NAME_MAX_LEN} 个字`};
+    const trustedOriginal=typeof self.baseName==='string'&&self.baseName.length>0&&raw===self.baseName;
+    if(raw.length>NAME_MAX_LEN&&!trustedOriginal)return{ok:false,reason:`最多 ${NAME_MAX_LEN} 个字`};
     if(!NAME_CHARS.test(raw)&&raw!==originUnitName(self))return{ok:false,reason:'只用汉字、字母或数字'};
     // "敌"开头是敌军的构词法（敌骑兵队）；允许它等于把两边的叫法搅在一起
     if(/^敌/.test(raw))return{ok:false,reason:'「敌」开头是敌军的叫法'};
@@ -828,6 +830,18 @@
     //   但被更长名字盖住的短名字要丢掉：地图上同时有"西北树林"和"北树林"时，
     //   说"西北树林"只算点了**一处**，否则每次都会莫名其妙地追问。
     const hitsN = [];
+    // 仅从本局公开营名派生明确的单方位简称。复合方位不截短。
+    const places = placeList().filter(p => !p.hidden);
+    const exactNames = new Set(places.map(p => p.name));
+    const shortNames = new Map();
+    for (const p of places) {
+      const m = p.kind === 'camp' && /^([东西南北])哨营$/.exec(p.name || '');
+      if (m) {
+        const w = m[1] + '营';
+        if (!shortNames.has(w)) shortNames.set(w, []);
+        shortNames.get(w).push(p);
+      }
+    }
     for (const p of placeList()) {
       // 142：别名一起扫。固定图的桥叫「西北桥/东北桥/…」，玩家说的是「北桥/南桥/西桥/东桥」，
       //   只认 name 时这些说法一律落不了地（地点槽空、c 层追问或丢令）。
@@ -835,13 +849,25 @@
       for (const w of words) {
         const at = text.indexOf(w);
         if (at < 0) continue;
-        hitsN.push({ p, at, end: at + w.length, len: w.length });
+        hitsN.push({ p, at, end: at + w.length, len: w.length, official: w === p.name });
       }
     }
-    hitsN.sort((a, b) => (b.len - a.len) || (a.at - b.at));
+    for (const [w, ps] of shortNames) {
+      if (exactNames.has(w)) continue;
+      let at = text.indexOf(w);
+      while (at >= 0) {
+        // 「东北营」里的「北营」不能作为独立简称。
+        if (at === 0 || !/[东西南北中]/.test(text[at - 1])) {
+          for (const p of ps) hitsN.push({p, at, end: at + w.length, len: w.length, short: true});
+        }
+        at = text.indexOf(w, at + w.length);
+      }
+    }
+    hitsN.sort((a, b) => (b.len - a.len) || (a.at - b.at) || (Number(!!b.official) - Number(!!a.official)));
     const named = [];
     for (const h of hitsN) {
-      if (named.some(k => h.at >= k.at && h.end <= k.end)) continue;   // 被更长的名字覆盖
+      if (named.some(k => h.at >= k.at && h.end <= k.end &&
+        (k.at !== h.at || k.end !== h.end || k.p.id === h.p.id || (k.official && !h.official)))) continue;   // 被更长的名字覆盖
       if (named.some(k => k.p.id === h.p.id)) continue;                // 同一个名字说了两遍
       named.push(h);
     }
@@ -1165,6 +1191,10 @@
     const q = placeQuery(text);
     // 一句话点了两处地方的名字：要么是分兵，要么是没说清。两种都轮不到 b 层替玩家挑。
     if (q.nameHits && q.nameHits.length > 1) return { ids: q.nameHits.slice(), via: 'ambiguous', q };
+    if (q.nameHit && q.kind === 'camp') return { ids: [q.nameHit], via: 'resolved', q };
+    // 明说单方位营名时，不能用方位打分代替不存在的营名。
+    if (/(^|[^东西南北中])([东西南北中])营(?!地)/.test(text))
+      return { ids: [], via: 'missing', kind: 'camp', q };
     if (!q.kind) return { ids: [], via: null, q };
     // ── 138：「到河边」落到**本岸桥头**（默认不过河）──────────────────────
     // 河没有中心格，能站人的是桥头——这和 137 过河用的是同一份地图事实，
