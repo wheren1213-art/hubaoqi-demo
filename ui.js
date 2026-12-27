@@ -696,10 +696,6 @@
         }
       }
     }
-    if(selected?.team==='blue'&&typeof S.friendlyCampSupport==='function'){
-      const support=S.friendlyCampSupport(selected);
-      if(support>0)t+='\n营地士气支持 +'+support+' · 同类取最高值';
-    }
     if(info.textContent!==t)info.textContent=t;
   }
   function avgMorale(list){
@@ -732,15 +728,6 @@
   // 一处营地此刻**可以给人看**的状态：known / holder（blue|red|null）/ progress(0..1) /
   //   pct（未持有 0..99，持有固定 100）/ state（unknown|mine|foe|progress|neutral）/ col（配色）。
   function siteView(s){
-    if(typeof S.siteIntel==='function'){
-      const i=S.siteIntel(s.id);
-      const known=!!i&&i.mode!=='unknown',holder=known?i.owner:null;
-      const progress=known&&Number.isFinite(i.progress)?Math.max(0,Math.min(1,i.progress)):0;
-      const pct=known&&i.progress!==null?(progress>0?Math.min(99,Math.floor(progress*100+1e-6)):holder?100:0):null;
-      const state=!known?'unknown':holder==='blue'?'mine':holder==='red'?'foe':progress>0?'progress':'neutral';
-      return {known,holder,progress,pct,state,mode:i?.mode||'unknown',captureSide:i?.captureSide,
-        contested:i?.contested,col:!known?SITE_COL.unknown:holder==='blue'?SITE_COL.mine:holder==='red'?SITE_COL.foe:SITE_COL.neutral};
-    }
     const known=siteKnown(s);
     const holder=known&&(s.holder==='blue'||s.holder==='red')?s.holder:null;
     const progress=known?Math.max(0,Math.min(1,Number(s.progress)||0)):0;
@@ -752,12 +739,6 @@
   // 同一状态的文字口径（各界面按自己的长短取用）：未探明 / 我方控制 / 敌方控制 / 控制进度 N%
   function siteText(v){
     if(v.state==='unknown')return '未探明';
-    if(v.mode){
-      const owner=v.holder==='blue'?'我方控制':v.holder==='red'?'敌方控制':'中立';
-      if(v.mode==='lastKnown')return '上次目击 · '+owner;
-      const side=v.captureSide==='blue'?'我方':v.captureSide==='red'?'敌方':'';
-      return owner+(v.contested?' · 争夺中':side&&v.progress>0?' · '+side+'占领 '+v.pct+'%':'');
-    }
     if(v.state==='mine')return '我方控制';
     if(v.state==='foe')return '敌方控制';
     if(v.state==='progress')return `控制进度 ${v.pct}%`;
@@ -765,8 +746,7 @@
   }
 
   function siteSummary(){
-    return (S.sites||[]).map(s=>{const v=siteView(s);return {id:s.id,name:s.name,
-      state:v.mode==='lastKnown'?'unknown':v.state,pct:v.mode==='lastKnown'?null:v.known?v.pct:null};});
+    return (S.sites||[]).map(s=>{const v=siteView(s);return {id:s.id,name:s.name,state:v.state,pct:v.known?v.pct:null};});
   }
   function replayHint(){
     const map=new URLSearchParams(location.search).get('map');
@@ -785,15 +765,14 @@
     const wb=S.baseOf('blue'), eb=S.baseOf('red');
     const sites=S.sites||[];
     const sv=sites.map(s=>({s,v:siteView(s)}));
-    const known=sv.filter(o=>o.v.known&&o.v.mode!=='lastKnown');
+    const known=sv.filter(o=>o.v.known);
     const siteMine=known.filter(o=>o.v.holder==='blue').length, siteHis=known.filter(o=>o.v.holder==='red').length;
     const siteUnknown=sites.length-known.length;
     const siteHot=known.filter(o=>!o.v.holder&&o.v.progress>0.02).sort((a,b)=>b.v.progress-a.v.progress)[0];
     const siteParts=sites.length
       ? [`我 ${siteMine}`,`敌 ${siteHis}`,`中立 ${known.length-siteMine-siteHis}`].concat(siteUnknown?[`未探明 ${siteUnknown}`]:[])
       : [];
-    const siteTxt=typeof S.siteIntel==='function'&&sites.length
-      ?sv.map(({s,v})=>s.name+' '+siteText(v)).join(' / '):sites.length
+    const siteTxt=sites.length
       ? siteParts.join(' / ')+(siteHot?`（${siteHot.s.name} 控制进度 ${siteHot.v.pct}%）`:'')
       : '—';
     const baseTxt=b=>!b?'—':(b.owner===b.side?'完好':'失守');
@@ -1924,22 +1903,15 @@
       const sx=site.x1*S.TILE,sy=site.y1*S.TILE;
       const sw=(site.x2-site.x1+1)*S.TILE,sh=(site.y2-site.y1+1)*S.TILE;
       const v=siteView(site), col=v.col;
-      const intel=typeof S.siteIntel==='function'?S.siteIntel(site.id):null;
-      if(intel&&Number.isFinite(intel.supportRadius)){
-        const r=intel.supportRadius,near=selected?.team==='blue'&&
-          Math.hypot(Math.max(site.x1-selected.x,0,selected.x-site.x2),Math.max(site.y1-selected.y,0,selected.y-site.y2))<=r;
-        const over=hoverTile&&hoverTile.x>=site.x1&&hoverTile.x<=site.x2&&hoverTile.y>=site.y1&&hoverTile.y<=site.y2;
-        if(near||over){
-          const T=S.TILE, pad=r*T, x=(site.x1+.5)*T-pad,y=(site.y1+.5)*T-pad;
-          ctx.save();ctx.strokeStyle=col.line;ctx.globalAlpha=.7;ctx.lineWidth=1.5/cam.zoom;ctx.setLineDash([5,5]);
-          roundRectPath(ctx,x,y,(site.x2-site.x1)*T+pad*2,(site.y2-site.y1)*T+pad*2,pad);ctx.stroke();ctx.restore();
-        }
-      }
       ctx.fillStyle=col.fill;
       ctx.fillRect(sx,sy,sw,sh);
       ctx.strokeStyle=col.line;
       ctx.lineWidth=2;ctx.setLineDash([5,4]);ctx.strokeRect(sx+1,sy+1,sw-2,sh-2);ctx.setLineDash([]);ctx.lineWidth=1;
-      const label=site.name+' · '+siteText(v);
+      let label='';
+      if(v.state==='unknown')label=`${site.name} · 未探明`;
+      else if(v.state==='mine')label=`${site.name} · 我方控制 · 营内恢复`;
+      else if(v.state==='foe')label=`${site.name} · 敌方控制`;
+      else if(v.state==='progress')label=`${site.name} · 控制进度 ${v.pct}%`;
       if(label){
         ctx.fillStyle='#f0e5bd';ctx.font=`${10/cam.zoom}px sans-serif`;
         // 显式左对齐：画布上别处（问号/终局大字）会把 textAlign 改成 center，
@@ -1949,7 +1921,7 @@
       }
       // 进度条：已知才画；未持有最多 99%（不提前画满），满了（=1，已持有）才整条。
       if(v.known&&v.progress>0.02&&!S.result){
-        const k=Math.min(0.99,v.progress);
+        const k=v.holder?1:Math.min(0.99,v.progress);
         ctx.fillStyle='#2a3128';ctx.fillRect(sx+3,sy+sh-7,sw-6,4);
         ctx.fillStyle=col.line;
         ctx.fillRect(sx+3,sy+sh-7,(sw-6)*k,4);
@@ -2677,7 +2649,11 @@
     for(const s of (S.sites||[]))if(inBox(s,x,y)){
       // U1c：与主地图/全图/小地图/战况栏同一口径；未探明不报归属与进度。
       const v=siteView(s);
-      const note='营地 · '+(siteText(v)||'中立');
+      const note=v.state==='unknown'?'营地 · 未探明'
+        :v.state==='mine'?'营地 · 我方控制'
+        :v.state==='foe'?'营地 · 敌方控制'
+        :v.state==='progress'?`营地 · 控制进度 ${v.pct}%`
+        :'营地 · 无主';
       return {name:s.name,note};
     }
     const lm=mapIndex().get(x+','+y);

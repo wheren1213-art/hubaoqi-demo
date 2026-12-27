@@ -118,7 +118,6 @@
     if (!t || !idx || !P) return { text: t, notes };
 
     for (const [wrong, right] of KNOWN) {
-      if (wrong==='双飞' && !new RegExp('^(?:让|命令|请)?双飞(?:部|队)?(?:去|到|前往|占领|驻守|撤退|跟着|攻击)').test(t)) continue;
       if (idx.set && !idx.set.has(right)) continue;   // 169c：目标不在本图词表不纠
       if (t.indexOf(wrong) >= 0) { t = t.split(wrong).join(right); notes.push(wrong + '→' + right); }
     }

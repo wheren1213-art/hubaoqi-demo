@@ -74,13 +74,12 @@ function update(){
    put(el.querySelector('.cq-hp'),hp/v.maxHp);put(el.querySelector('.cq-morale'),mo/100);
   }
   if(selected){
-   const support=!stale&&typeof S.friendlyCampSupport==='function'?S.friendlyCampSupport(u):0;
-   const digest=sig+'|'+u.id+'|'+num(v.stamina)+'|'+support;
+   const digest=sig+'|'+u.id+'|'+num(v.stamina);
    if(digest===focused)continue;focused=digest;
    if(inspect.dataset.key!==k){inspect.dataset.key=k;inspect.querySelector('img').src=asset(k)}
    text(q('.cq-authority'),direct?'主将  ·  鼠标仅控本部':'查看  ·  点名下令');
    text(q('.cq-name'),chief?name:name+'部');text(q('.cq-role'),u.type+(chief?'本部':'分队')+'　'+(v.leader?.trait||''));
-   text(q('.cq-state'),'部队报告 · '+(stale?'旧报 '+v.stale.toFixed(1)+' 秒':status+'  /  '+(v.stance==='FORMED'?'列阵':'未列阵'))+(support>0?' · 营地士气 +'+support:''));
+   text(q('.cq-state'),'部队报告 · '+(stale?'旧报 '+v.stale.toFixed(1)+' 秒':status+'  /  '+(v.stance==='FORMED'?'列阵':'未列阵')));
    const values=[hp,mo,num(v.stamina)],cap=[v.maxHp,100,S.STAMINA?.MAX||100];
    meters.forEach((row,i)=>{text(row.children[1],values[i]+(i===0?' / '+num(cap[i]):''));put(row.lastChild,values[i]/cap[i])});
   }
