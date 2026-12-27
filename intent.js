@@ -720,7 +720,7 @@
     ui.flush();
   }
   function inCommanderCoverGroup(u){
-    return u===api.sim.commander||!!(u.group&&u.group===api.sim.commander?.group);
+    return u===api.sim.commander;
   }
   const CTX={taskings:[],focus:null};
   // 会变成"一件事"的动作。REPORT/STOP 不算：前者是问话，后者是收摊（它要清掉任务，不是新建）。
@@ -2142,7 +2142,7 @@
     const out=[];
     for(const u of commandableUnits()){
       if(u.role!=='leader')continue;
-      if(isCommanderGroup(u.group))continue;
+      if(u===api.sim.commander)continue;
       out.push({id:u.id,label:generalName(u)||String(u.name||'').replace(/部.*$/,'')});
     }
     return out.length?out:null;
@@ -2182,6 +2182,7 @@
     const out=[],skipped=[],seen=new Set();
     for(const u of list){
       const gid=groupOf(u);
+      if(u.role!=='leader'){if(!seen.has(u)){seen.add(u);out.push(u);}continue;}
       if(!gid||isCommanderGroup(gid)){ if(!seen.has(u)){seen.add(u);out.push(u);} continue; }
       for(const m of groupMembers(gid)){
         if(seen.has(m)||m.hp<=0)continue;
@@ -2259,7 +2260,7 @@
   }
   // 兵种词主语（骑兵/弓兵/枪兵，b 层展开成多支跨组同兵种）→ 追问"哪位将军的X？"
   function groupWordClarify(cmd,raw,src){
-    if(!newGroups()||!raw.length||(cmd.unitIds||[]).indexOf('ALL')>=0)return null;
+    if(cmd.scopedSubject||!newGroups()||!raw.length||(cmd.unitIds||[]).indexOf('ALL')>=0)return null;
     const gs=new Set(raw.map(u=>u.group).filter(g=>g&&!isCommanderGroup(g)));
     if(gs.size<2)return null;
     const types=[...new Set(raw.map(u=>u.type).filter(Boolean))];
@@ -2347,6 +2348,21 @@
   // 每条路径返回 {status, interp, feedback}，命令日志据此统计"多少命令被正确执行"：
   //   EXECUTED 全部受命 · PARTIAL 部分受命（其余抗命/无路） · FAILED 未能执行 · CLARIFY 需要补信息 · UNSUPPORTED 未实现
   function issueCommand(cmd,src){
+    delete cmd.__rejected;
+    const start=lastIntents.length;
+    const out=issueCommandInner(cmd,src);
+    if(!okStatus(out.status)){
+      lastIntents.splice(start);
+      return out;
+    }
+    if(cmd.__rejected?.length&&lastIntents.length>start){
+      out.status='PARTIAL';
+      out.feedback=(out.feedback||'').replace(/[。；;]+$/,'')+'；主将本部仅可手控。';
+      emit(src,out.feedback,'PARTIAL');
+    }
+    return out;
+  }
+  function issueCommandInner(cmd,src){
     const sim=api.sim,ui=api.ui;
     // 172：意图改成逐段收集（lastIntents），不再在每次下发开头清空——多段命令每段各记一条。
     //   清空动作挪到 submitText/dispatchOrClarify 的开头，见那边的说明。
@@ -2422,7 +2438,16 @@
       const dead=deadGeneralCheck(cmd,src); if(dead)return dead;
       const old=legacyNameCheck(cmd,src);  if(old)return old;
     }
-    const rawSubject=cmdResolveUnits(cmd);
+    let rawSubject=cmdResolveUnits(cmd);
+    // B 尚未传递将名后的兵种时，仅收窄明确的「某将部+本组兵种」。
+    // 只使用当前编成，无法唯一匹配时不推断。
+    const named=cmd.explicitNamed;
+    if(named?.leaderId&&named.raw&&src.startsWith(named.raw)){
+      const suffix=src.slice(named.raw.length);
+      const matches=groupMembers(groupOf(sim.units.find(u=>u.id===named.leaderId)))
+        .filter(u=>u.type&&suffix.startsWith(u.type));
+      if(matches.length===1)rawSubject=matches;
+    }
     if(newGroups()){
       const ask=groupWordClarify(cmd,rawSubject,src); if(ask)return ask;
     }
@@ -2436,7 +2461,7 @@
        &&!cmd.explicitNamed&&!cmd.explicitCollective&&!cmd.completedSubject
        &&!(cmd.unitIds||[]).length&&!cmd.leaderId
        &&!api.ui.liveSelection().some(u=>u.hp>0&&!u.isRouted&&u!==sim.commander
-          &&!(u.group&&u.group===sim.commander?.group))){
+          )){
       cmd.__missing='unit';
       const foeWord=(cmd.explicitFoe&&(cmd.explicitFoe.raw||cmd.explicitFoe.person||cmd.explicitFoe.group))||'那支敌军';
       const q=`哪位武将去打${foeWord}？当前可选：${unitChoiceText()}。`;
@@ -2579,9 +2604,9 @@
     //   早剔等于白剔——「全军去北桥」正好走的就是"画面内全部"这条回退。
     // 166：新编成下剔除**整个主将组**（本部＋他带的两支，§0 主将组不受文字/语音命令）；
     //   旧数据没有 group，仍只剔主将队那一支，158 行为不变。
-    const cg=newGroups()?groupOf(sim.commander):null;
-    const inCommandGroup=u=>u===sim.commander||(cg&&u.group===cg);
+    const inCommandGroup=u=>u===sim.commander;
     if(sim.commander && list.some(inCommandGroup)){
+      cmd.__rejected=[{id:sim.commander.id,reason:'主将本部仅可手控'}];
       list=list.filter(u=>!inCommandGroup(u));
       // 158：回执要说清实际受令的是谁——主将队没算在内，副将据此在称呼后标一句。
       list.__excludedCommander=true;
@@ -2665,7 +2690,9 @@
     //   目的地取地标的**真坐标**，不是名字——判分要看位移方向，名字没法算。
     //   只在这里记一次：执行器（SIM.order*）一概不参与，否则 d 层要为指标改形状。
     const intentNow={act:cmd.action,
-      ids:subjectResolved.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id),
+      plannedIds:subjectResolved.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id),
+      ids:list.filter(u=>u.hp>0&&!u.isRouted).map(u=>u.id),
+      rejected:cmd.__rejected||[],
       at:lm?{id:lm.id,x:lm.x,y:lm.y}:null,
       foe:cmd.foeId||null,arrow:!!cmd.arrow,dir:cmd.dir||null};
     lastIntents.push(intentNow);
@@ -3436,11 +3463,18 @@
     entry.game=GAME_ID;
     entry.build=currentBuild();
     entry.map=MAP_INFO||mapInfo();
+    entry.source=curIsVoice?'voice':'text';
+    entry.rawText=entry.text;
+    entry.normalizedText=U.cmdNorm(entry.text||'');
+    entry.entities=(api?.sim?.units||[]).map(u=>({id:u.id,name:u.name,group:u.group||null,type:u.type}));
     // 68/172：意图只贴一次。CLARIFY/FAILED 走的多半是 issueCommand 里早退的路径，那时数组是空的。
     //   entry.intent 仍等于第一段；新增 entry.intents（逐段）与 entry.segments（多段摘要）。
     const its=lastIntents.slice();lastIntents=[];
     if(its.length)entry.intent=its[0];
     entry.intents=its;
+    entry.acceptedIds=[...new Set(its.flatMap(i=>i.ids||[]))];
+    entry.rejected=its.flatMap(i=>i.rejected||[]);
+    entry.rejectedIds=entry.rejected.map(r=>r.id);
     if(lastSegments){entry.segments=lastSegments;lastSegments=null;}
     CMD_LOG.push(entry);
     // 最终结果（状态/理解/反馈）另存一栏：标注时不许看它，否则等于看着答案判分。
@@ -3508,6 +3542,9 @@
     };
   }
   function wire(handles){
+    cmdPending=null;lastSubjects=null;activeQueue=null;submitSeq++;
+    CTX.taskings=[];CTX.focus=null;coverLinks.clear();
+    lastIntents=[];lastSegments=null;
     api=handles;wired=handles;
     // 173：每次 wire()＝新开一局，换一个新局号；地图信息也在这时从 SIM 现取。
     GAME_ID=nextGameId();

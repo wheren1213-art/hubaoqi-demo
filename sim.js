@@ -546,6 +546,7 @@
                     //   回血不再与兵力上限同倍率，驻营补给变慢，实测以六局基线为准
                     //   **必须与攻击同倍率**：只降伤害不降回血，等于营地内单刀 26/秒打不动 26/秒的回血
     MORALE: 8,      // 营内士气基准加成（与驻守 +8 同量级：营地是加强版阵地）
+    SUPPORT_RADIUS: 8, // 到营地矩形的欧氏距离，试验参数
     DECAY: 2        // 无人时控制度回落倍率
   };
   // 本营：位置由生成器给（蓝在西、红在东，纵向各自随机），矩形 4×4 够 5 支部队展开。
@@ -1600,7 +1601,9 @@
   // 每处营地一份运行态（与 baseState 同构）：control −1（敌）… 0（拉锯）… +1（我）。
   //   54 之前这里是**一个** `siteControl` 变量。改多点时最容易犯的错是留着它当"总控制度"——
   //   那会让五处营地共用一个进度条：任一处被占，五处一起变色。
-  const siteState = SITES.map(s => ({ ...s, control: 0, takenAt: null }));
+  const siteState = SITES.map(s => ({ ...s, owner:null, captureSide:null, progress:0,
+    contested:false, control:0, takenAt:null }));
+  const siteIntelMemory = new Map();
   let result=null, resultWhy=null;
   // ── 关卡进度（地图自带 scenario 时才有意义）─────────────────────────────
   //   `phase` 是**唯一**的阶段号，不另存"是否已刷兵"这类派生量。
@@ -1627,7 +1630,7 @@
   function scenarioState(){
     return {
       phase,
-      camps: siteState.map(s => ({ id:s.id, control:s.control })),
+      camps: siteState.map(s => ({ id:s.id, owner:s.owner, control:s.control })),
       blueAlive: units.filter(u => u.hp > 0).length, blueTotal: units.length,
       redAlive: enemies.filter(u => u.hp > 0).length, redTotal: enemies.length,
       // 给关卡 judge 提供「主将还在不在」的事实，沿用 commanderDown 一处口径，不另写判据。
@@ -3080,7 +3083,7 @@
     // ② 最近的己方营地／本岸桥头（合格＝比当前这撮人离已知敌更远），按到当前的位置远近排序
     const second = [];
     for (const s of siteState) {
-      const own = team === 'blue' ? s.control >= 1 : s.control <= -1;
+      const own = s.owner === team;
       if (!own) continue;
       const cx = s.x != null ? s.x : (s.x1 + s.x2) / 2;
       const cy = s.y != null ? s.y : (s.y1 + s.y2) / 2;
@@ -4992,16 +4995,16 @@
         if(To&&To.士气稳态!=null&&distance(u,o)<=MORALE.RADIUS)traitAura+=To.士气稳态;
       }
       aura+=traitAura;
-      // 营地：控住那一处、人在营内 → 稳态抬一档（2026-10-28 ㊺，54 改为逐营地判定）
-      // 本营：自己家营内也给同样的加成（54 新增——本营从"命门"升级成"补给点"）
-      const inCamp = campAt(u) || ((hb=>hb && u.team===hb.side && inRect(u,hb,0))(baseOf(u.team)));
-      const camp = inCamp ? SITE.MORALE : 0;
+      // 营地周边支持与本营内加成取最高值。
+      const homeCamp=(hb=>hb && u.team===hb.side && inRect(u,hb,0))(baseOf(u.team));
+      const camp=Math.max(campSupport(u),homeCamp?SITE.MORALE:0);
       // 本营失守：**持续**压着稳态（一次性 -32 已在 2026-11-13 删除，同一件事不许两处表达）
       const home=baseOf(u.team);
       const homeLost=(home&&home.owner!==home.side)?-BASE.MORALE_HOLD:0;
       let target;
       // 脱离接触（半径内没有敌人）：稳态抬到休整上限，回来多少算多少——速率慢，回不满是常态。
-      if(theirs===0)target=Math.max(u.morale,MORALE.REST_CAP)+aura+camp+homeLost;
+      if(theirs===0)target=camp?Math.max(u.morale,Math.min(100,MORALE.REST_CAP+aura+camp+homeLost)):
+        Math.max(u.morale,MORALE.REST_CAP)+aura+homeLost;
       else target=MORALE.BASE+(mine-theirs)*MORALE.SWING+aura+camp+homeLost;
       target=Math.max(15,Math.min(100,target));
       const before=u.morale;
@@ -5047,23 +5050,70 @@
   // 一处营地的对外读数。camp/heal 是全局参数，也一并带上——
   //   渲染与副将只想"拿到一处营地的全部信息"，不该再回头去问 SITE 常量。
   function siteInfoOf(s){
-    const holder=s.control>=1?'blue':s.control<=-1?'red':null;
+    const holder=s.owner;
     return { id:s.id, name:s.name, x1:s.x1, y1:s.y1, x2:s.x2, y2:s.y2,
-      control:s.control, holder, progress:Math.abs(s.control),
+      control:s.control, owner:s.owner, holder, progress:s.progress, captureSide:s.captureSide,
+      contested:s.contested, takenAt:s.takenAt, supportRadius:SITE.SUPPORT_RADIUS, supportBonus:SITE.MORALE,
       camp:SITE.CAMP, heal:SITE.HEAL, holdTime:CAPTURE_TIME };
   }
   function allSites(){ return siteState.map(siteInfoOf); }
+  // 营旗仅在友军能目视营地中心时更新。失视后保留最后已知归属，隐藏即时进度。
+  function observeSites(){
+    for(const s of siteState){
+      const x=(s.x1+s.x2)/2,y=(s.y1+s.y2)/2;
+      const visible=units.some(u=>{
+        if(u.hp<=0)return false;
+        const ux=Math.round(u.x),uy=Math.round(u.y);
+        const d=Math.hypot(u.x-x,u.y-y);
+        return d<=visionRadius(u)&&(d<=1||d<=losCap(ux,uy,Math.round(x),Math.round(y)));
+      });
+      if(!visible)continue;
+      const redSeen=enemies.some(e=>e.hp>0&&!e.isRouted&&inRect(e,s,0)
+        &&units.some(u=>u.hp>0&&canSee(u,e)));
+      const info=siteInfoOf(s);
+      // 不公开未目视敌军的夺取进度或争夺状态。
+      const canReportCapture=s.captureSide!=='red'||redSeen;
+      siteIntelMemory.set(s.id,{...info,progress:canReportCapture?s.progress:null,
+        captureSide:canReportCapture?s.captureSide:null,contested:s.contested&&redSeen,
+        control:undefined, takenAt:undefined, seenAt:simTime});
+    }
+  }
+  function siteIntel(id){
+    const s=siteState.find(x=>x.id===id);if(!s)return null;
+    const m=siteIntelMemory.get(id);
+    if(!m)return {id:s.id,name:s.name,x1:s.x1,y1:s.y1,x2:s.x2,y2:s.y2,
+      mode:'unknown',owner:null,holder:null,progress:null,captureSide:null,contested:null,
+      supportRadius:SITE.SUPPORT_RADIUS,supportBonus:SITE.MORALE};
+    return {...m,mode:m.seenAt===simTime?'live':'lastKnown',
+      ...(m.seenAt===simTime?{}:{progress:null,captureSide:null,contested:null})};
+  }
   // 单位所在营地（只认**已归本方**的营地）。营地范围用 CAMP 外扩，所以三人队才能一起进去。
   function campAt(u){
     for(const s of siteState){
-      if(u.team==='blue'?s.control>=1:s.control<=-1){
+      if(u.team===s.owner){
         if(inRect(u,s,SITE.CAMP))return s;
       }
     }
     return null;
   }
+  // 矩形外缘的欧氏距离。只要敌方合法占点者进入该营地，支持即暂停。
+  function campSupport(u){
+    if(!u||u.hp<=0||u.isRouted)return 0;
+    let bonus=0;
+    for(const s of siteState){
+      if(s.owner!==u.team)continue;
+      const dx=Math.max(s.x1-u.x,0,u.x-s.x2),dy=Math.max(s.y1-u.y,0,u.y-s.y2);
+      if(Math.hypot(dx,dy)>SITE.SUPPORT_RADIUS)continue;
+      const opponents=u.team==='blue'?enemies:units;
+      if(countIn(opponents,s)>0)continue;
+      bonus=Math.max(bonus,SITE.MORALE);
+    }
+    return bonus;
+  }
+  // 仅公开我方单位实际得到的支持，不提供敌方单位的支持状态。
+  function friendlyCampSupport(u){return u&&u.team==='blue'?(isEngaged(u)?0:campSupport(u)):null;}
   // 兼容口：老代码（副将/战况栏/主循环重绘）只认单个 `S.site`。
-  //   返回**最该被关注**的那一处，顺序：正在争夺的（0<|control|<1）→ 已归属的 → 河岸营地。
+  //   优先返回有本次进度或争夺的营地，其次已归属的营地。
   //   这样状态栏写的永远是"眼下有戏的那处"，而不是固定的某一个坐标。
   function siteInfo(){
     // 55：营地数是**地图数据**，可以是 0（一张没有补给点的图）。这里必须返回 null，
@@ -5073,8 +5123,8 @@
     if(!siteState.length) return null;
     let best=siteState[4]||siteState[0];
     for(const s of siteState){
-      if(Math.abs(s.control)>0&&Math.abs(s.control)<1){best=s;break;}
-      if(Math.abs(s.control)>=1&&Math.abs(best.control)<1)best=s;
+      if(s.progress>0||s.contested){best=s;break;}
+      if(s.owner&&!best.owner)best=s;
     }
     return siteInfoOf(best);
   }
@@ -5100,15 +5150,23 @@
     //    54 的循环是**逐营地**的——五处互不影响，这正是"分散营地"的意义：
     //    敌军去占东北营地，不会因此把河岸营地的进度也推上去。
     for(const s of siteState){
-      const prev=s.control;
+      const before=[s.owner,s.captureSide,s.progress,s.contested];
       const bOn=countIn(units,s), rOn=countIn(enemies,s);
-      if(bOn>0&&rOn===0)      s.control=Math.min(1,s.control+dt/CAPTURE_TIME);
-      else if(rOn>0&&bOn===0) s.control=Math.max(-1,s.control-dt/CAPTURE_TIME);
-      else if(bOn===0&&rOn===0&&s.control!==0){
-        const sg=Math.sign(s.control);
-        s.control=sg*Math.max(0,Math.abs(s.control)-dt*SITE.DECAY/CAPTURE_TIME);
+      s.contested=bOn>0&&rOn>0;
+      const alone=s.contested?null:bOn>0?'blue':rOn>0?'red':null;
+      if(!s.contested){
+        if(alone&&alone!==s.owner){
+          if(s.captureSide!==alone){s.captureSide=alone;s.progress=0;}
+          s.progress=Math.min(1,s.progress+dt/CAPTURE_TIME);
+          if(s.progress>=1-1e-9){s.owner=alone;s.takenAt=simTime;s.progress=0;s.captureSide=null;}
+        } else if(s.progress>0){
+          s.progress=Math.max(0,s.progress-dt*SITE.DECAY/CAPTURE_TIME);
+          if(s.progress<=1e-9){s.progress=0;s.captureSide=null;}
+        }
       }
-      if(prev!==s.control)dirty=true;
+      // 兼容旧读口：有主时恒为归属方的 ±1；中立时为带方向的占领进度。
+      s.control=s.owner?(s.owner==='blue'?1:-1):s.captureSide?(s.captureSide==='blue'?s.progress:-s.progress):0;
+      if(before[0]!==s.owner||before[1]!==s.captureSide||before[2]!==s.progress||before[3]!==s.contested)dirty=true;
     }
     // 营地恢复：控制方、营内、活着、没溃退。回血是**慢**的（2.6/秒），
     //   想靠它翻盘就得真的把部队撤下来驻一会儿，而不是打完立刻贴一下就走。
@@ -5371,6 +5429,7 @@
 
       // 5) 目标点：中央据点（宿营恢复）＋ 双方本营（失守重挫士气）
       if(updateSites(dt))changed=true;
+      observeSites();
       // 5.9) 胜负：**地图自带的胜利条件优先**（2026-12-04 上司定）。
       //   有 scenario 就完全不看"主将阵亡"那条一般规则——本图阶段 1 没有敌军、阶段 2 的敌军
       //   没有主将队，一般规则一进关就会判我方胜。一般规则保留给没有场景的地图，行为不变。
@@ -5610,10 +5669,12 @@
       const d = ref ? Math.hypot(l.x - ref.x, l.y - ref.y) : 0;
       if (l.kind !== 'camp') { out.push(Object.assign({}, l, { d })); continue; }
       const st = siteState.find(s => s.id === l.id);
-      const c = st ? st.control : 0;
+      const intel=st?siteIntel(st.id):null;
+      const c=intel&&intel.mode==='live'?(intel.owner?(intel.owner==='blue'?1:-1):
+        intel.captureSide==='blue'?intel.progress:intel.captureSide==='red'?-intel.progress:0):undefined;
       out.push(Object.assign({}, l, {
-        owner: c >= 1 ? 'blue' : c <= -1 ? 'red' : 'neutral',
-        control: c, d,
+        owner: intel&&intel.mode!=='unknown'?(intel.owner||'neutral'):'unknown',
+        control:c, d,
       }));
     }
     return out;
@@ -5848,7 +5909,7 @@
     if(!checked.ok)return {coverId:null,acceptedIds:[],state:null,reason:checked.reason};
     if(checked.task&&checked.task.kind==='CAPTURE'&&checked.task.phase==='done'){
       const site=siteState.find(s=>s.id===checked.task.destination.siteId);
-      if(!site||site.control<1-1e-9)return {coverId:null,acceptedIds:[],state:null,reason:'占营任务尚未实际完成'};
+      if(!site||site.owner!=='blue')return {coverId:null,acceptedIds:[],state:null,reason:'占营任务尚未实际完成'};
     }
     if(!Array.isArray(coverIds))return {coverId:null,acceptedIds:[],state:null,reason:'掩护部队名单无效'};
     const accepted=[...new Set(coverIds)].map(id=>unitById(id)).filter(u=>u&&u.team==='blue'&&u.hp>0&&!u.isRouted&&(!u.group||groupLeaderAlive(u))&&!protectedUnits.includes(u)&&u!==commander&&u.role!=='commander');
@@ -5873,7 +5934,7 @@
       return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:'已忽略过期任务通知'};
     if(task&&task.kind==='CAPTURE'&&task.phase==='done'){
       const site=siteState.find(s=>s.id===task.destination.siteId);
-      if(!site||site.control<1-1e-9)return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:'占营任务尚未实际完成'};
+      if(!site||site.owner!=='blue')return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:'占营任务尚未实际完成'};
     }
     if(task&&rel.task&&task.taskId!==rel.task.taskId&&task.phase!=='active')
       return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:'任务实例不匹配'};
@@ -6027,7 +6088,7 @@
       const task=rel.task;
       if(task&&task.kind==='CAPTURE'&&task.phase==='active'){
         const site=siteState.find(s=>s.id===task.destination.siteId);
-        if(site&&site.control>=1-1e-9&&as.some(a=>inRect(a,site,0))){rel.task={...task,phase:'done'};rel.route=null;}
+        if(site&&site.owner==='blue'&&as.some(a=>inRect(a,site,0))){rel.task={...task,phase:'done'};rel.route=null;}
       }
       if(task&&task.kind==='MOVE'&&task.phase==='active'
         &&as.every(a=>!a.path.length&&Math.hypot(a.x-task.destination.x,a.y-task.destination.y)<=1.25)){
@@ -6126,7 +6187,7 @@
     },
     get site(){return siteInfo()},          // 兼容口：最该被关注的那一处营地（渲染与副官都读它）
     get sites(){return allSites()},         // 五处营地全量（54）：渲染、副将播报、c′ 抢营都读这个
-    SITES,siteState,campAt,                 // 营地常量与运行态；campAt(u) 判单位在哪处营内
+    SITES,siteState,campAt,siteIntel,friendlyCampSupport, // UI 使用过滤后的营地情报及己方支持
     bases:baseState,                        // 本营状态（可变引用，含 owner/progress）
     baseOf,commanderOf,commanderDown,inRect,
     get result(){return result},

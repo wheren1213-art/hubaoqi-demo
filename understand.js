@@ -2197,6 +2197,8 @@
         cmd.action=null;
         complete=false;why='subject-only';missing='action';
         if(k===texts.length-1)bareTail=true;
+      }else if(cmd.action==='MOVE'&&!cmd.locId&&!cmd.dir&&/(?:去|到|前往)\s*$/.test(text)){
+        complete=false;why='missing-place';missing='location';
       }else if(r.offTopic){
         complete=false;why='offtopic';missing=r.missing||null;
       }else if(r.clarification_required||!cmd.action){
@@ -3999,7 +4001,67 @@
        &&(cmd.action==='FOLLOW'||/掩护|护卫|保护|跟着|跟随|领军/.test(spoken)))
       cmd.pronounResolution.ask=`掩护谁？「${cmd.pronounResolution.pronoun}」没有可沿用的上文目标，请说个部队名或地名。`;
   }
+  // 明确的武将兵种组合只解析到本局对应分队。
+  function scopedArmSubject(raw){
+    const t=cmdNorm(raw).trim().replace(/^(?:让|命令|请)/,'');
+    for(const L of (REG.leaders||[])){
+      if(L.side==='red'||!L.name)continue;
+      for(const [type,words] of Object.entries(TYPE_WORDS)){
+        for(const word of words){
+          for(const join of ['部的','部','的']){
+            const prefix=L.name+join+word;
+            if(!t.startsWith(prefix))continue;
+            const head=REG.units.find(u=>u.id===L.id);
+            const ids=REG.units.filter(u=>u.type===type&&
+              (u.id===L.id||u.person===L.name)).map(u=>u.id);
+            return {raw:prefix,leaderId:L.id,type,unitIds:ids,rest:t.slice(prefix.length)};
+          }
+        }
+      }
+    }
+    for(const [type,words] of Object.entries(TYPE_WORDS)){
+      for(const word of words){
+        const prefix='我的'+word;
+        if(t.startsWith(prefix))return {raw:prefix,leaderId:null,type,context:true,
+          unitIds:REG.units.filter(u=>u.type===type).map(u=>u.id),rest:t.slice(prefix.length)};
+      }
+    }
+    for(const [type,words] of Object.entries(TYPE_WORDS)){
+      for(const word of words){
+        const prefix='所有'+word;
+        if(t.startsWith(prefix))return {raw:prefix,leaderId:null,type,all:true,
+          unitIds:REG.units.filter(u=>u.type===type).sort((a,b)=>Number(a.role==='commander')-Number(b.role==='commander')).map(u=>u.id),rest:t.slice(prefix.length)};
+      }
+    }
+    return null;
+  }
   function parseCommand(raw,opt){
+    const scoped=scopedArmSubject(raw);
+    if(scoped){
+      const res=parseCommandCore('全军'+scoped.rest,opt);
+      if(res&&res.cmd){
+        const c=res.cmd;
+        c.unitIds=scoped.unitIds.slice();c.leaderId=null;
+        c.armSubject=null;c.oldNameSubject=false;c.foreignLeaderSubject=null;c.allDeputies=false;
+        c.explicitCollective=scoped.all?{source:'spoken',kind:'arm',raw:scoped.raw,type:scoped.type,unitIds:scoped.unitIds.slice()}:null;c.completedSubject=null;
+        c.explicitNamed={source:'spoken',kind:'unit',raw:scoped.raw,
+          leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice(),spans:[]};
+        c.scopedSubject={source:'spoken',type:scoped.type,leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice()};
+        if(scoped.context){
+          const chosen=Array.isArray(opt&&opt.selectedUnitIds)?scoped.unitIds.filter(id=>opt.selectedUnitIds.includes(id)):[];
+          const ids=chosen.length===1?chosen:scoped.unitIds;
+          c.unitIds=ids.slice();c.scopedSubject.unitIds=ids.slice();
+          c.explicitNamed=null;c.completedSubject={source:'ctx',kind:'selection',unitIds:chosen.slice()};
+          if(chosen.length!==1&&ids.length>1){res.clarification_required=true;res.missing='leader';
+            res.options=ids.map(id=>({id,label:unitName(id)}));
+            res.assistantQuestion='您指的是哪支分队？';c.action=null;c.op=null;c.unitIds=[];}
+          else c.unitIds=ids.slice();
+        }
+        if(!scoped.unitIds.length){res.clarification_required=true;res.missing='leader';
+          res.assistantQuestion='本局没有该武将的这类分队。';c.action=null;c.op=null;}
+      }
+      return res;
+    }
     curProvenance=null;
     const res=parseCommandCore(raw,opt);
     if(res&&res.cmd&&curProvenance)attachProvenance(res.cmd,curProvenance);
@@ -4205,7 +4267,22 @@
     // parse 走 guardOut：绑定了 c 层能力表之后，b 层不会交出 c 层不认识的 action。
     // 155：补全放在 guardOut 之前——补出的 action 同样要过能力表闸。
     parse:(raw,opt)=>{
-      const r=parseCommand(raw,opt);
+      const spoken=cmdNorm(raw);
+      const dirs=[...spoken.matchAll(/(?:往|向)([东西南北])/g)];
+      const conflict=dirs.length>1&&new Set(dirs.map(m=>m[1])).size>1;
+      const correction=conflict&&/(?:不对|说错了|改成|改往)/.test(spoken.slice(dirs[0].index,dirs.at(-1).index));
+      let input=raw;
+      if(correction)input=spoken.slice(0,dirs[0].index)+spoken.slice(dirs.at(-1).index);
+      // 点名加单独方向的省略动作沿用移动。
+      if(/(?:向|往)[东西南北]$/.test(input))input=String(input)+'走';
+      const r=parseCommand(input,opt);
+      if(conflict&&!correction){
+        r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];
+        r.clarification_required=true;r.missing='direction';
+        r.assistantQuestion='您要往哪个方向走？';
+        r.options=[...new Set(dirs.map(m=>m[1]))].map(d=>({id:d,label:d}));
+        return r;
+      }
       inferVerbFromSound(raw,r);
       // 168：主语像人名却不在本方武将表里 → 追问"没有这位将军"，不许静默开走全军。
       //   放在导出层、166 追问之前：陌生名 unitIds 为空，不会被 166 的兵种/旧名分支接走。
@@ -4230,6 +4307,14 @@
       // 166：主语不合法时产出追问，不落命令。放在导出层而不是 parseCommand 里，
       //   因为那里 action 还没识别完（在主语收集之后才赋值），提前清会被重新填上。
       // 追问文案归 c 层口径，这里只给问题和标记；missing:'leader' 让 c 层知道缺的是主语。
+      if(r.cmd.explicitNamed?.kind==='ordinal'){
+        const m=/^#(\d+)$/.exec(r.cmd.explicitNamed.unitIds[0]||'');
+        const unit=m&&REG.units[Number(m[1])-1];
+        if(unit&&r.cmd.explicitNamed.unitIds.length===1){
+          r.cmd.oldNameSubject=false;r.cmd.unitIds=[unit.id];
+          r.cmd.explicitNamed.unitIds=[unit.id];
+        }
+      }
       if(r.cmd.armSubject||r.cmd.oldNameSubject){
         r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];
         r.clarification_required=true;r.missing='leader';
