@@ -340,7 +340,7 @@
     if (hpFill) hpFill.style.width = (hp * 100).toFixed(1) + '%';
     if (moFill) moFill.style.width = (mo * 100).toFixed(1) + '%';
     if (hpTxt) hpTxt.textContent = Math.round(u.hp) + ' / ' + Math.round(u.maxHp || 0);
-    if (nameEl) nameEl.textContent = u.name || '主将';
+    if (nameEl) nameEl.textContent = (u.hp>0?'直控 · ':'本部 · ')+(u.name || '主将');
     if (body) body.classList.toggle('m-routed', u.hp <= 0 || !!u.isRouted);
   }
   setInterval(hud, 250);

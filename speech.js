@@ -47,6 +47,45 @@
   let lastSaid = new Map();      // 去重键 → 上次开口时刻
   const log = { spoken: [], dropped: [], suppressed: [], cut: [] };
   let seq = 0;
+  let mode = 'focus';
+  const recent = new Map();
+  function setMode(next) {
+    const v = ['focus','all','silent'].includes(next) ? next : 'focus';
+    if (v === mode && off === (v === 'silent')) return mode;
+    mode = v; off = mode === 'silent';
+    recent.clear();
+    if (off) abort('off');
+    else if (mode === 'focus') {
+      // 已入队的闲报也不应在切换后补念。
+      queue = queue.filter(e => !quietReason(e.u));
+    }
+    return mode;
+  }
+  function quietReason(u) {
+    if (mode !== 'focus') return '';
+    if (u.status === 'OFFTOPIC') return 'chat-screen';
+    if (u.kind === 'ORDER_OK' && u.status !== 'PARTIAL') return 'ack-screen';
+    if (!u.field) return '';
+    const k = u.key || '';
+    if (u.kind === 'SYSTEM') return '';
+    if ((u.ageMs || 0) > 6500 && u.kind === 'INTEL') return 'stale';
+    if (u.kind === 'INTEL') {
+      if (k.startsWith('intel:site:') || /^recon:(seen|none):/.test(k)) return '';
+      if (u.firstSight && /^foe:.*:live$/.test(k)) return '';
+      return 'routine-screen';
+    }
+    // 主将首次受击立即说，轻伤档位留在文字里，濒危档不被冷却压掉。
+    if (/^alert:cmdr:hp:[12]$/.test(k)) return 'minor-hit';
+    return '';
+  }
+  function focusKey(u) {
+    if (mode !== 'focus') return null;
+    if (u.field && u.firstSight) return ['sighting',12000];
+    if (u.key === 'alert:cmdr:hit') return [u.key,12000];
+    if (u.key === 'group:rout') return [u.key + ':' + (u.units || []).join(','),7500];
+    if (u.kind === 'ORDER_FAIL' || u.status === 'PARTIAL') return [u.kind + ':' + u.text,2500];
+    return null;
+  }
 
   // ── 驱动 ─────────────────────────────────────────────────────────────
   // 唯一的替换点。换后端（sherpa-onnx vits）时只实现这五个方法，逻辑层一行不动。
@@ -218,6 +257,12 @@
     }
     if (idx < 0) return;                   // 剩下的全是被压着的情报
     const entry = queue.splice(idx, 1)[0];
+    if (mode === 'focus' && entry.u.field && entry.u.kind === 'INTEL' &&
+        (entry.u.ageMs || 0) + now - entry.at > 6500) {
+      recordDrop(entry.u, 'stale');
+      pump();
+      return;
+    }
     const u = entry.u;
     const parts = cutAt(String(u.text), Math.min(HARD_MAX_MS, u.maxMs || DEFAULT_MAX_MS));
     // 切出来的后半句按 prio-1 重排进队（不是丢掉）
@@ -232,9 +277,10 @@
     lastSaid.set(u.key || ('#' + u.id), now);
     log.spoken.push({ id: u.id, kind: u.kind, text: say, at: now });
     if (observe) { try { observe({ type: 'speak-start', id: u.id, kind: u.kind, text: say }); } catch (_) { } }
+    const playing = current;
     let settled = false;
     const settle = () => {
-      if (settled) return;
+      if (settled || current !== playing) return;
       settled = true;
       current = null;
       if (observe) { try { observe({ type: 'speak-end', id: u.id, kind: u.kind, text: say }); } catch (_) { } }
@@ -255,7 +301,7 @@
     try {
       driver.speak(say, {
         rate: u.kind === 'ALERT' ? 1.12 : 1.05,
-        onEnd: () => { if (watchdog) { clearTimeout(watchdog); watchdog = 0; } settle(); },
+        onEnd: () => { if (current !== playing) return; if (watchdog) { clearTimeout(watchdog); watchdog = 0; } settle(); },
       });
     } catch (_) {
       if (watchdog) { clearTimeout(watchdog); watchdog = 0; }
@@ -273,6 +319,14 @@
       log.suppressed.push({ id: u.id, kind: u.kind, why: 'waiting' });
       return { accepted: false, why: 'waiting' };
     }
+    const why = quietReason(u);
+    const cool = focusKey(u);
+    if (why || (cool && now - (recent.get(cool[0]) ?? -Infinity) < cool[1])) {
+      const reason = why || 'same-event';
+      log.suppressed.push({ id: u.id, kind: u.kind, why: reason, at: now });
+      if (log.suppressed.length > 512) log.suppressed.splice(0,128);
+      return { accepted: false, why: reason };
+    }
     if (isDupe(u)) {
       log.suppressed.push({ id: u.id, kind: u.kind, why: 'dupe' });
       return { accepted: false, why: 'dupe' };
@@ -286,7 +340,9 @@
         if (queue[i].u.key === u.key) { queue[i] = { u: u, at: now }; pump(); return { accepted: true, why: 'coalesced' }; }
       }
     }
+    if (u.kind === 'SYSTEM') queue = queue.filter(e => !e.u.field);
     const r = admit({ u: u, at: now });
+    if (cool && r !== 'dropped') recent.set(cool[0],now);
     pump();
     return { accepted: r !== 'dropped', why: r };
   }
@@ -301,7 +357,6 @@
       const u = current.u;
       cut = { id: u.id, kind: u.kind, text: current.text, why: why, screen: (u.screen || u.text) + '\n（被打断，未念完）' };
       log.cut.push(cut);
-      if (driver && driver.cancel) { try { driver.cancel(); } catch (_) {} }
       current = null;
       // 被掐断的那一句同样要有"结束"事件，否则取证时看到的是一段永远不收口的播报窗口
       if (observe) { try { observe({ type: 'speak-cut', id: cut.id, text: cut.text, why: why }); } catch (_) { } }
@@ -332,6 +387,7 @@
 
   const api = {
     wire: wire,
+    setMode, mode: () => off ? 'silent' : mode,
     tick: tick,
     say: say,
     abort: abort,
@@ -342,7 +398,7 @@
       if (micOn && !was) abort('ptt');
       if (!micOn && was) { resumeAt = now + RESUME_MS; pump(); }
     },
-    setEnabled: function (on) { off = !on; if (off) abort('off'); else { resumeAt = now + RESUME_MS; pump(); } },
+    setEnabled: function (on) { if (on && mode === 'silent') mode = 'focus'; off = !on; if (off) abort('off'); else { resumeAt = now + RESUME_MS; pump(); } },
     isEnabled: function () { return !off; },
     busy: function () { return !!current || queue.length > 0; },
     speaking: function () { return current ? { id: current.u.id, text: current.text } : null; },
@@ -356,7 +412,7 @@
     driverReady: function () { try { return !!(driver && (driver.ready === undefined || (typeof driver.ready === 'function' ? driver.ready() : true))); } catch (_) { return false; } },
     reset: function () {
       queue = []; current = null; now = 0; micOn = false; off = false;
-      waitUntil = 0; resumeAt = 0; lastSaid.clear();
+      waitUntil = 0; resumeAt = 0; lastSaid.clear(); recent.clear(); mode = 'focus';
       log.spoken.length = 0; log.dropped.length = 0; log.suppressed.length = 0; log.cut.length = 0;
       if (watchdog) { try { clearTimeout(watchdog); } catch (_) {} watchdog = 0; }
     },

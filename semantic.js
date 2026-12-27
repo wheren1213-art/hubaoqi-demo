@@ -118,6 +118,9 @@ async function match(text){
 }
 
 (async function boot(){
+  // 公开镜像按白名单发布，不带可选的语义模型和运行时。这里不向每位玩家请求缺失的文件。
+  if (typeof location!=='undefined' && location.hostname==='wheren1213-art.github.io' &&
+      location.pathname.startsWith('/hubaoqi-demo/')) return;
   try{
     embedder = await pipeline('feature-extraction', 'bge-small-zh-v1.5', {dtype:'q8'});
     corpus = buildCorpus();
@@ -137,8 +140,11 @@ async function match(text){
     //   "天然排除 models/ 与 wasm"），所以线上**必然**走这条路：那条红字是常态，不是异常。
     //   现在只把"模型在、推理真出错"往界面说；文件/运行时缺失只留控制台一行。
     const msg = String(e && e.message || e);
-    const missing = /Failed to fetch|dynamically imported|no available backend|Cannot find|ENOENT|404/i.test(msg);
+    const missing = /Failed to fetch|dynamically imported|no available backend|Cannot find|ENOENT|404|file was not found locally|local_files_only/i.test(msg);
     if (missing) { try { console.info('[semantic] 本地语义层缺席（模型或 wasm 未随页面部署），按纯规则解析：', msg.slice(0, 200)); } catch (_) {} }
-    else note(`语义匹配不可用（${msg.slice(0, 200)}），继续按规则解析。`);
+    else {
+      console.warn('[semantic]',msg.slice(0,200));
+      note('语义匹配暂不可用，仍可使用常规口令。');
+    }
   }
 })();

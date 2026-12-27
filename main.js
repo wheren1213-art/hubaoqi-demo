@@ -97,7 +97,19 @@
   //   必须回到屏幕并标「被打断，未念完」——半句话不许只活在扬声器里。
   try {
     if (typeof SPEECH !== 'undefined' && SPEECH) {
-      SPEECH.wire({ onCut: cut => { try { UI.echo('副将（被打断）：' + cut.screen); } catch (_) {} } });
+      SPEECH.wire({ onCut: cut => {
+        if (cut.why !== 'off') try { UI.echo('副将（被打断）：' + cut.screen); } catch (_) {}
+      } });
+      const level = document.getElementById('speechLevel');
+      if (level && SPEECH.setMode) {
+        let saved = 'focus';
+        try { saved = localStorage.getItem('hbq.speech.level') || saved; } catch (_) {}
+        level.value = SPEECH.setMode(saved);
+        level.addEventListener('change', () => {
+          const v = SPEECH.setMode(level.value);
+          try { localStorage.setItem('hbq.speech.level', v); } catch (_) {}
+        });
+      }
     }
   } catch (_) {}
   // ── 部队改名（121）──────────────────────────────────────────────

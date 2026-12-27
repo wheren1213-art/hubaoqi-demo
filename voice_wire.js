@@ -259,12 +259,24 @@
       return true;
     };
 
-    VOICE.onText(({ text, empty }) => {
+    // 同次录音的最终结果只提交一次，两次真正的同一句军令仍可执行两次。
+    const delivered = new Set();
+    VOICE.onText(({ text, empty, session, resultIndex, isFinal }) => {
+      if (isFinal === false) return;
+      if (session != null && resultIndex != null) {
+        const token = String(session) + '/' + resultIndex;
+        if (delivered.has(token)) {
+          trace('duplicate-final', { session, resultIndex, isFinal: true });
+          return;
+        }
+        delivered.add(token);
+        if (delivered.size > 128) delivered.delete(delivered.values().next().value);
+      }
       // 162 V1：手还按着就**先不恢复播报**。
       //   原来这里无条件 setMic(false)：识别因 15 秒上限、或因误触提前返回时，
       //   播报会灌进还开着的麦克风，副将的话被录进去当成一条新军令（死循环的入口）。
       //   手已松开才恢复；手还按着的，交给 release 的 3 秒兜底（那里也判 pressed）。
-      trace('onText', { text: text || '', empty: !!empty, pressed, micOn: micOnPublic() });
+      trace('onText', { session, resultIndex, isFinal: true, text: text || '', empty: !!empty, pressed, micOn: micOnPublic() });
       resumeSpeech();
       // 153b：纠错提到**所有分支之前**，包括下面的开屏自检。
       //   原来这一句在开屏 return 之后 —— 玩家在开屏按住 🎤 试「二队去北营」，看到的是原始串
@@ -286,7 +298,11 @@
       CMD.submit(text, { source: 'voice' });   // 与手动输入同一入口，但来源带下去：134 起主将队不听语音
     });
     // 134：边说边显示。这一路**只给界面看**，不进命令层——半句话拿去下令等于替玩家改口。
-    VOICE.onPartial(({ text }) => {
+    VOICE.onPartial(({ text, session, resultIndex }) => {
+      if (session != null && resultIndex != null) {
+        if (delivered.has(String(session) + '/' + resultIndex)) return;
+        trace('partial', { session, resultIndex, isFinal: false });
+      }
       if (INTRO && INTRO.isOpen()) { INTRO.hearing(text); return; }
       UI.voiceHearing(text);
     });
@@ -396,12 +412,28 @@
     //   松手 3 秒放开麦克风，全在这两个函数里，抄一份出去就是两套行为。
     //   装配层负责把这一对露出去，mobile.js 只管把手指映射成 press/release。
 
-    btn.addEventListener('pointerdown', press);
-    btn.addEventListener('pointerup', release);
-    btn.addEventListener('pointerleave', release);
-    btn.addEventListener('pointercancel', release);
+    // 开麦时模型提示收起、按钮会移动。捕获这根手指，直到真的松开。
+    let activePointer = null, captured = false;
+    const endPointer = ev => {
+      if (activePointer === null || (ev && ev.pointerId != null && ev.pointerId !== activePointer)) return;
+      const id = activePointer;
+      activePointer = null;
+      if (captured) { try { btn.releasePointerCapture(id); } catch (_) {} }
+      captured = false;
+      if (pressed) release();
+    };
+    btn.addEventListener('pointerdown', ev => {
+      if (activePointer !== null || ev.isPrimary === false || ev.button > 0) return;
+      activePointer = ev.pointerId == null ? -1 : ev.pointerId;
+      try { btn.setPointerCapture(activePointer); captured = true; } catch (_) { captured = false; }
+      press(ev);
+    });
+    btn.addEventListener('pointerup', endPointer);
+    btn.addEventListener('pointerleave', ev => { if (!captured) endPointer(ev); });
+    btn.addEventListener('pointercancel', endPointer);
+    btn.addEventListener('lostpointercapture', endPointer);
     // 键盘/读屏可达：空格按下即开始、松开即结束
-    btn.addEventListener('keydown', ev => { if (ev.key === ' ' || ev.key === 'Enter') press(ev); });
+    btn.addEventListener('keydown', ev => { if (!ev.repeat && (ev.key === ' ' || ev.key === 'Enter')) press(ev); });
     btn.addEventListener('keyup', ev => { if (ev.key === ' ' || ev.key === 'Enter') release(); });
 
     // 120b：**Ctrl 键也是按住说话**（开屏上就是这么教玩家的，所以必须真的能按）。
@@ -431,7 +463,11 @@
       release();
     });
     // 切走窗口时手还按着 Ctrl 的话，keyup 收不到，会一直录到 15 秒上限
-    window.addEventListener('blur', () => { if (ctrlHeld) { ctrlHeld = false; release(); } });
+    window.addEventListener('blur', () => {
+      ctrlHeld = false;
+      endPointer(null);
+      if (pressed) release();
+    });
 
     // 120b：启动时不再探本机 HTTP 服务。页内引擎优先，探 127.0.0.1 在线上必然失败，
     //   只会把 🎤 说成"服务未连接：另开终端跑 python voice_backend.py"——对访客是纯误导。

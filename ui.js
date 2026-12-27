@@ -6,6 +6,11 @@
   const S=SIM;
   const canvas=document.getElementById('map');
   const ctx=canvas.getContext('2d');
+  const land=globalThis.HBQ_TERRAIN?.create(S,{
+    mobile:typeof matchMedia==='function'&&matchMedia('(pointer: coarse)').matches
+  })||null;
+  const ink=globalThis.HBQ_INK;
+  let sceneryDirty=true, lastInk=false, lastWater=-1;
   ctx.imageSmoothingEnabled=false;
   const statusText=document.getElementById('statusText');
   const info=document.getElementById('selectedInfo');
@@ -295,6 +300,7 @@
   const STUCK_TTL = 2000;     // 163 ④：没射中的箭插地 2 秒
   const arrows = [];          // 世界像素 + 帧时钟；一条 pushShot 展开成一支齐射
   let arrowDraws = [];
+  const bowRelease=new Map();  // 只记已通过视野过滤的这一轮齐射
   const stuckArrows = [];     // 163 ④：没射中的箭插在地上
   const rmQuery = (typeof matchMedia === 'function') ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   let reducedMotion = false;  // 每帧重读一次：系统设置随时会改，缓存住就会一直错
@@ -355,6 +361,7 @@
       if(shooter.team==='blue'&&S.isStale(shooter))continue;
       if(target&&target.team==='blue'&&S.isStale(target))continue;
       if(!target)continue;
+      bowRelease.set(shooter.id,{t:fxT0,yaw:Math.atan2(toY-fromY,toX-fromX)});
       let starts=[];
       if(shooter){
         // 弓兵队的后排兵位：按世界 y 倒序取后一半（阵型朝哪个方向都通用）
@@ -607,7 +614,7 @@
       const sig=`${u.name}|${u.type}|${txt}`;
       if(b.dataset.txt!==sig){
         b.dataset.txt=sig;
-        const flag=u===S.commander?' · 主将（鼠标指挥）':(v.stale>0?' · 待传令':'');
+        const flag=u===S.commander?' · 主将本部（鼠标直控）':' · 仅查阅，请点名下令'+(v.stale>0?' · 待传令':'');
         b.innerHTML=`<span>${u.name}<small>${txt}${flag}</small></span><i class="unit-mark" style="background:${u.color}"></i>`;
       }
       const cls='unit'+(selection.includes(u)?' active':'')+(v.stale>0?' stale':'');
@@ -696,6 +703,10 @@
         }
       }
     }
+    if(selected?.team==='blue'&&typeof S.friendlyCampSupport==='function'){
+      const support=S.friendlyCampSupport(selected);
+      if(support>0)t+='\n营地士气支持 +'+support+' · 同类取最高值';
+    }
     if(info.textContent!==t)info.textContent=t;
   }
   function avgMorale(list){
@@ -728,6 +739,15 @@
   // 一处营地此刻**可以给人看**的状态：known / holder（blue|red|null）/ progress(0..1) /
   //   pct（未持有 0..99，持有固定 100）/ state（unknown|mine|foe|progress|neutral）/ col（配色）。
   function siteView(s){
+    if(typeof S.siteIntel==='function'){
+      const i=S.siteIntel(s.id);
+      const known=!!i&&i.mode!=='unknown',holder=known?i.owner:null;
+      const progress=known&&Number.isFinite(i.progress)?Math.max(0,Math.min(1,i.progress)):0;
+      const pct=known&&i.progress!==null?(progress>0?Math.min(99,Math.floor(progress*100+1e-6)):holder?100:0):null;
+      const state=!known?'unknown':holder==='blue'?'mine':holder==='red'?'foe':progress>0?'progress':'neutral';
+      return {known,holder,progress,pct,state,mode:i?.mode||'unknown',captureSide:i?.captureSide,
+        contested:i?.contested,col:!known?SITE_COL.unknown:holder==='blue'?SITE_COL.mine:holder==='red'?SITE_COL.foe:SITE_COL.neutral};
+    }
     const known=siteKnown(s);
     const holder=known&&(s.holder==='blue'||s.holder==='red')?s.holder:null;
     const progress=known?Math.max(0,Math.min(1,Number(s.progress)||0)):0;
@@ -739,6 +759,12 @@
   // 同一状态的文字口径（各界面按自己的长短取用）：未探明 / 我方控制 / 敌方控制 / 控制进度 N%
   function siteText(v){
     if(v.state==='unknown')return '未探明';
+    if(v.mode){
+      const owner=v.holder==='blue'?'我方控制':v.holder==='red'?'敌方控制':'中立';
+      if(v.mode==='lastKnown')return '上次目击 · '+owner;
+      const side=v.captureSide==='blue'?'我方':v.captureSide==='red'?'敌方':'';
+      return owner+(v.contested?' · 争夺中':side&&v.progress>0?' · '+side+'占领 '+v.pct+'%':'');
+    }
     if(v.state==='mine')return '我方控制';
     if(v.state==='foe')return '敌方控制';
     if(v.state==='progress')return `控制进度 ${v.pct}%`;
@@ -746,7 +772,8 @@
   }
 
   function siteSummary(){
-    return (S.sites||[]).map(s=>{const v=siteView(s);return {id:s.id,name:s.name,state:v.state,pct:v.known?v.pct:null};});
+    return (S.sites||[]).map(s=>{const v=siteView(s);return {id:s.id,name:s.name,
+      state:v.mode==='lastKnown'?'unknown':v.state,pct:v.mode==='lastKnown'?null:v.known?v.pct:null};});
   }
   function replayHint(){
     const map=new URLSearchParams(location.search).get('map');
@@ -765,14 +792,15 @@
     const wb=S.baseOf('blue'), eb=S.baseOf('red');
     const sites=S.sites||[];
     const sv=sites.map(s=>({s,v:siteView(s)}));
-    const known=sv.filter(o=>o.v.known);
+    const known=sv.filter(o=>o.v.known&&o.v.mode!=='lastKnown');
     const siteMine=known.filter(o=>o.v.holder==='blue').length, siteHis=known.filter(o=>o.v.holder==='red').length;
     const siteUnknown=sites.length-known.length;
     const siteHot=known.filter(o=>!o.v.holder&&o.v.progress>0.02).sort((a,b)=>b.v.progress-a.v.progress)[0];
     const siteParts=sites.length
       ? [`我 ${siteMine}`,`敌 ${siteHis}`,`中立 ${known.length-siteMine-siteHis}`].concat(siteUnknown?[`未探明 ${siteUnknown}`]:[])
       : [];
-    const siteTxt=sites.length
+    const siteTxt=typeof S.siteIntel==='function'&&sites.length
+      ?sv.map(({s,v})=>s.name+' '+siteText(v)).join(' / '):sites.length
       ? siteParts.join(' / ')+(siteHot?`（${siteHot.s.name} 控制进度 ${siteHot.v.pct}%）`:'')
       : '—';
     const baseTxt=b=>!b?'—':(b.owner===b.side?'完好':'失守');
@@ -854,6 +882,9 @@
     //   纯方块在一堆里读不出"人"（实机截图：像撒了一地的色块）。竖矩形 + 顶部一块亮头，
     //   第一眼就是"站着的人"；宽度收 22% 也让缝看起来比实际宽一点，不必再缩间距。
     //   宽度/头高都是 BODY 的比例，不写死像素 —— 改兵身时比例不变。
+    if(ink?.group(ctx,{u,d,drawn,B,ha,march,hit:pulse,clock:S.simTime,
+        combat:record&&!routed&&S.isEngaged(u),routed,still:reducedMotion,
+        shot:record&&!routed&&bowRelease.get(u.id),now:fxT0,front}))return;
     const W = B * .78, H = B;
     for (const m of drawn) {
       if (m.leader) continue;
@@ -1677,8 +1708,8 @@
   }
   // 牌子挂在生命/士气条**上面**（条在簇顶内 6.6 像素处），所以 y 从条顶再往上让一格。
   const tagQueue=[], tagPositions=new Map();
-  function queueUnitTag(u,bb,ax,by,eng){
-    if(u.name)tagQueue.push({u,bb,ax,by,eng});
+  function queueUnitTag(u,bb,ax,by,eng,report){
+    if(u.name)tagQueue.push({u,bb,ax,by,eng,report});
   }
   function drawUnitTag(u,bb,ax,by,eng,compact=false){
     const nm=compact?'':String(u.name||'');
@@ -1720,6 +1751,7 @@
     const targets=new Set(selection.map(u=>u.targetId).filter(Boolean));
     const priority=u=>chosen.has(u.id)?0:u===S.commander?1:targets.has(u.id)&&S.isEngaged(u)?2:3;
     tagQueue.sort((a,b)=>priority(a.u)-priority(b.u)||String(a.u.id).localeCompare(String(b.u.id)));
+    if(ink?.ready){ink.tags(ctx,tagQueue,tagPositions,{scale,cam,chosen,flag:S.commander,stamina:S.STAMINA,unitGlyph});return;}
     const boxes=[], next=new Map();
     ctx.font=`600 ${9.5*scale/z}px "Microsoft YaHei UI",sans-serif`;
     const offsets=[[0,0],[0,-1],[1,-1],[-1,-1],[0,-2],[1,-2],[-1,-2],[0,-3]];
@@ -1790,7 +1822,7 @@
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
-      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
+      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); bowRelease.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
     }
     // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
@@ -1820,8 +1852,12 @@
     const ty0=Math.max(0,Math.floor(vr.y/S.TILE)), ty1=Math.min(S.ROWS-1,Math.ceil((vr.y+vr.h)/S.TILE));
     // 63：地形只在换图时变，烘一次就能一直贴（见 paintBase / paintDetails / terrainCanvas）。
     //   tx0..ty1 只在"烘不出来、退回逐格平涂"时用得到——所以这条兜底路径必须一直留着。
-    const tc = terrainCanvas();
-    if (tc) blitTerrain(tc); else paintTerrainFlat(ctx, tx0, ty0, tx1, ty1);
+    const layer=land?.paint(ctx,vr,cam.zoom,reducedMotion?0:S.simTime);
+    if(!layer){
+      const tc = terrainCanvas();
+      if (tc) blitTerrain(tc); else paintTerrainFlat(ctx, tx0, ty0, tx1, ty1);
+    }
+    sceneryDirty=!land?.stats.ready&&!layer;lastInk=!!ink?.ready;lastWater=S.simTime;
     // "别过河"约束的可见反馈：受限制的部队存在时，禁区（东岸）盖一层淡红
     if(S.units.some(u=>u.hp>0&&u.avoid)){
       const Z=S.AVOID_RIVER_EAST;
@@ -1903,15 +1939,22 @@
       const sx=site.x1*S.TILE,sy=site.y1*S.TILE;
       const sw=(site.x2-site.x1+1)*S.TILE,sh=(site.y2-site.y1+1)*S.TILE;
       const v=siteView(site), col=v.col;
+      const intel=typeof S.siteIntel==='function'?S.siteIntel(site.id):null;
+      if(intel&&Number.isFinite(intel.supportRadius)){
+        const r=intel.supportRadius,near=selected?.team==='blue'&&
+          Math.hypot(Math.max(site.x1-selected.x,0,selected.x-site.x2),Math.max(site.y1-selected.y,0,selected.y-site.y2))<=r;
+        const over=hoverTile&&hoverTile.x>=site.x1&&hoverTile.x<=site.x2&&hoverTile.y>=site.y1&&hoverTile.y<=site.y2;
+        if(near||over){
+          const T=S.TILE, pad=r*T, x=(site.x1+.5)*T-pad,y=(site.y1+.5)*T-pad;
+          ctx.save();ctx.strokeStyle=col.line;ctx.globalAlpha=.7;ctx.lineWidth=1.5/cam.zoom;ctx.setLineDash([5,5]);
+          roundRectPath(ctx,x,y,(site.x2-site.x1)*T+pad*2,(site.y2-site.y1)*T+pad*2,pad);ctx.stroke();ctx.restore();
+        }
+      }
       ctx.fillStyle=col.fill;
       ctx.fillRect(sx,sy,sw,sh);
       ctx.strokeStyle=col.line;
       ctx.lineWidth=2;ctx.setLineDash([5,4]);ctx.strokeRect(sx+1,sy+1,sw-2,sh-2);ctx.setLineDash([]);ctx.lineWidth=1;
-      let label='';
-      if(v.state==='unknown')label=`${site.name} · 未探明`;
-      else if(v.state==='mine')label=`${site.name} · 我方控制 · 营内恢复`;
-      else if(v.state==='foe')label=`${site.name} · 敌方控制`;
-      else if(v.state==='progress')label=`${site.name} · 控制进度 ${v.pct}%`;
+      const label=site.name+' · '+siteText(v);
       if(label){
         ctx.fillStyle='#f0e5bd';ctx.font=`${10/cam.zoom}px sans-serif`;
         // 显式左对齐：画布上别处（问号/终局大字）会把 textAlign 改成 center，
@@ -1921,7 +1964,7 @@
       }
       // 进度条：已知才画；未持有最多 99%（不提前画满），满了（=1，已持有）才整条。
       if(v.known&&v.progress>0.02&&!S.result){
-        const k=v.holder?1:Math.min(0.99,v.progress);
+        const k=Math.min(0.99,v.progress);
         ctx.fillStyle='#2a3128';ctx.fillRect(sx+3,sy+sh-7,sw-6,4);
         ctx.fillStyle=col.line;
         ctx.fillRect(sx+3,sy+sh-7,(sw-6)*k,4);
@@ -2037,6 +2080,7 @@
       const bh=Math.max(16,bb.y1-bb.y0);
       // 122：条子加粗（2.6→3.2 高，填充 1.6→2.2）。原来那一版在 1440 宽画面里只有一两像素，
       //   掉血掉到 90% 都看不出来——上司原话「看不出兵力值体力值在下降」。
+      if(!ink?.ready){
       ctx.fillStyle='#211d1b';ctx.fillRect(bx-.6,by,bw+1.1,3.2);
       ctx.fillStyle=u.team==='blue'?'#9ac77e':'#d77861';ctx.fillRect(bx,by+.5,bw*Math.max(0,d.hp/d.maxHp),2.2);
       ctx.fillStyle='#191d19';ctx.fillRect(bx-.6,by+3.6,bw+1.1,3.2);
@@ -2049,6 +2093,7 @@
       ctx.fillStyle='#191d19';ctx.fillRect(bb.x1+2.2,bb.y0+.6,2.4,sh);
       ctx.fillStyle=d.stance==='FORMED'?'#e3c96a':d.stamina<S.STAMINA.TIRED?'#cf6152':'#7fae7a';
       const staminaH=sh*(d.stamina/S.STAMINA.MAX);ctx.fillRect(bb.x1+2.2,bb.y0+.6+sh-staminaH,2.4,staminaH);
+      }
       ctx.globalAlpha=1;
       // 122：交战表现。判据用 S.isEngaged（与伤害结算同源：最近 3 秒内真的挨过打），
       //   **不用 targetId**——刚下令"去追"那一刻就赋 targetId，拿它判会把行军画成交战。
@@ -2107,14 +2152,17 @@
       }
       // 121：头顶标识。画在状态条之上、且**不吃减淡 alpha**——溃退/滞后的部队可以画淡，
       //   但"这是哪一支"必须一直读得清。
-      queueUnitTag(u,bb,ax,by,engNow);
+      // 立绘版把三条读数一同移入避让后的番号牌，不能让兵条随整个阵宽穿过别队。
+      queueUnitTag(u,bb,ax,ink?.ready?bb.y0-6/cam.zoom:by,engNow,d);
       // 认知角标（2026-11-23 改读遇敌档）：红杠＝已发现，黄点＝有预期，灰点＝未预期/未接敌。
       //   白框闪烁的"措手不及"随反应延迟一起删了——那个状态已经不存在。
+      if(!ink?.ready){
       if(d.meet==='已发现'){
         ctx.fillStyle='#e2726a';ctx.fillRect(bx+bw+1.6,by+.2,2,4.8);
       } else {
         ctx.fillStyle=d.meet==='有预期'?'#e0c25f':'#7d8a80';
         ctx.fillRect(bx+bw+1.6,by+1.4,2.4,2.4);
+      }
       }
       if(d.isRouted){ctx.strokeStyle='#e7d98f';ctx.setLineDash([3,2]);ctx.strokeRect(bb.x0-.5,bb.y0-.5,bb.x1-bb.x0+1,bb.y1-bb.y0+1);ctx.setLineDash([]);}
       else if(d.morale<=35){ctx.strokeStyle='#d9534f';ctx.strokeRect(bb.x0-1.5,bb.y0-1.5,bb.x1-bb.x0+3,bb.y1-bb.y0+3);}
@@ -2123,7 +2171,7 @@
         ctx.strokeStyle='#9fb2c8';ctx.setLineDash([2,2]);ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);ctx.setLineDash([]);
         ctx.fillStyle='#9fb2c8';ctx.font=`${7/cam.zoom}px sans-serif`;ctx.fillText('⧗',bb.x1-8,bb.y0-9);
       }
-      if(u===S.commander&&u.hp>0){
+      if(!ink?.ready&&u===S.commander&&u.hp>0){
         // 将旗：小旗杆 + 旗面，画在簇右上（认知角标在左上，两者不撞）
         // 163 ⑤：溃退时旗歪倒、颜色发灰——整队不受控这件事在旗上也能读出来
         const fx=bb.x1+2.1,fy=by-2;
@@ -2138,7 +2186,7 @@
       if(selection.includes(u)){
         // 角标压在编队外一点点，不压兵：压在兵上会让人以为那几个兵才是入选的
         const x0=bb.x0-2.5,y0=bb.y0-2.5,x1=bb.x1+2.5,y1=bb.y1+2.5,k=5;
-        ctx.strokeStyle='#f0dc83';ctx.lineWidth=2;ctx.beginPath();
+        ctx.strokeStyle='#f0dc83';ctx.lineWidth=ink?.ready?2.3/cam.zoom:2;ctx.beginPath();
         ctx.moveTo(x0,y0+k);ctx.lineTo(x0,y0);ctx.lineTo(x0+k,y0);
         ctx.moveTo(x1-k,y0);ctx.lineTo(x1,y0);ctx.lineTo(x1,y0+k);
         ctx.moveTo(x0,y1-k);ctx.lineTo(x0,y1);ctx.lineTo(x0+k,y1);
@@ -2157,7 +2205,7 @@
         // 122：选中时把兵力/精力写成数字贴在脚下。条子看趋势、数字看"掉了多少"——
         //   上司原话「看不出兵力值体力值在下降」，光加粗条子还是只能看出"短了一点"。
         //   只给选中的画：八支全画就把战场糊成一片字。
-        if(!stale){
+        if(!stale&&!(ink?.ready&&document.body.classList.contains('has-court')&&!document.body.classList.contains('cq-fold'))){
           const ls=labelScale;
           ctx.font=`600 ${9.5*ls/cam.zoom}px "Microsoft YaHei UI",sans-serif`;
           ctx.textAlign='center';ctx.textBaseline='middle';
@@ -2649,11 +2697,7 @@
     for(const s of (S.sites||[]))if(inBox(s,x,y)){
       // U1c：与主地图/全图/小地图/战况栏同一口径；未探明不报归属与进度。
       const v=siteView(s);
-      const note=v.state==='unknown'?'营地 · 未探明'
-        :v.state==='mine'?'营地 · 我方控制'
-        :v.state==='foe'?'营地 · 敌方控制'
-        :v.state==='progress'?`营地 · 控制进度 ${v.pct}%`
-        :'营地 · 无主';
+      const note='营地 · '+(siteText(v)||'中立');
       return {name:s.name,note};
     }
     const lm=mapIndex().get(x+','+y);
@@ -3512,7 +3556,9 @@
     // 122：还有没有在飘的数字 / 交战中该呼吸的框。主循环只在这几样或 sim 变了时才重画，
     //   不返回它，飘字会卡在半空、呼吸框会冻住（重绘是按 dirty 标志来的）。
     // 160 U3：箭在飞也算"还有东西在动"，否则两帧之间箭会冻在半空（同一个坑，见 README ⑤）。
-    fxBusy:()=>blows.length>0||floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
+    terrain3D:()=>land?{...land.stats,ink:!!ink?.ready}:null,
+    fxBusy:()=>!!(land?.stats.ready&&(sceneryDirty||(!reducedMotion&&land.stats.water&&S.simTime-lastWater>.074)))||
+      (!!ink?.ready!==lastInk)||blows.length>0||floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
     withdrawalMarks:()=>withdrawalMarks.slice(),
     arrowDraws:()=>arrowDraws.map(a=>({...a})),
     // 163 ①：只给验收读的展示账（世界坐标、生成时刻），不参与任何判定

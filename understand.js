@@ -298,6 +298,7 @@
   //   "中军压上"这类说法从阵型注记变成"向我靠拢"。
   const ANCHOR_ALIASES={COMMANDER:['主将','将旗','主帅','主公','大将']};
   // 问敌情的两个判据（83）：必须**同时**成立才把这句话接成"报告敌情"，理由见 parseCommand 里的注释。
+  const FOE_SHORT=/^(?:敌人|敌军|敌将|敌方主将|敌主将|对方|对面)呢$/;
   const FOE_REF=/(敌|对面|对方|他们)/;
   const FOE_ASK=/(在哪|到哪|几支|几路|几股|多少|剩几|还剩|伤亡|损失|动向|动静|情况|怎么样|如何|报一下|报告|汇报)/;  const ANCHOR_ACTIONS=['FOLLOW','MOVE','RALLY'];
   // "我" 但排除"我方/我军/我部/我们"——那些指全体，不是主将个人
@@ -1927,10 +1928,14 @@
     // "什么叫阵型""什么是士气"是在问概念，不是在给部队下令——也不该拿战况去回答
     if(/(什么|怎么|啥)(叫|是)/.test(t))return [];
     const ev=[];
-    if(cmdFindSpans(t,unitWords()).length||cmdFindSpans(t,foeWords()).length)ev.push('实体');
+    // 泛称本身不是军情证据。「大家对研究感兴趣呢」不能触发九队汇报；
+    // 「大家戒备」「各位跟我来」仍由下方动作、战场词和短令作证。
+    const voices=cmdFindSpans(t,unitWords());
+    if(voices.some(h=>!['大家','各位','所有人','弟兄们','兄弟们'].includes(h.w)||t===h.w)
+       ||cmdFindSpans(t,foeWords()).length)ev.push('实体');
     if(cmdFindSpans(t,ANCHOR_ALIASES).length)ev.push('主将');
     if(kindOf(t))ev.push('地形');
-    if(DOMAIN_NOUN.test(t))ev.push('战场名词');
+    if(DOMAIN_NOUN.test(t)||FOE_SHORT.test(t))ev.push('战场名词');
     if(DOMAIN_PHRASE.test(t))ev.push('状态说法');
     if(DOMAIN_STATUS.test(t))ev.push('战况词');
     if(DOMAIN_CONT.test(t))ev.push('续令词');
@@ -1938,7 +1943,7 @@
     if(CMD_PHRASE.test(t))ev.push('军令短语');
     if(GROUP_ACT.test(t))ev.push('集体口令');
     if(SHORT_CMD.test(t))ev.push('单字令');
-    if(hasActionWord(t))ev.push('军令动作');
+    if(hasActionWord(t.replace(/听到(?:我说话|我的声音|声音)/g,'')))ev.push('军令动作');
     // 「筑垒」「扎营」这类**还没做**的军令也是军令：它们已经从动作表里移出去了，
     //   不加这一条，玩家单说一句"筑垒"会被判成"这和战场无关"——比"还没做"更不讲理。
     if(notYetOf(t))ev.push('未实现的军令');
@@ -2197,6 +2202,8 @@
         cmd.action=null;
         complete=false;why='subject-only';missing='action';
         if(k===texts.length-1)bareTail=true;
+      }else if(cmd.action==='MOVE'&&!cmd.locId&&!cmd.dir&&/(?:去|到|前往)\s*$/.test(text)){
+        complete=false;why='missing-place';missing='location';
       }else if(r.offTopic){
         complete=false;why='offtopic';missing=r.missing||null;
       }else if(r.clarification_required||!cmd.action){
@@ -3220,6 +3227,7 @@
     // 83：角色称呼归一（敌主将／对方主将／敌军主将／敌帅 → 实体名）必须在一切取实体之前，
     //   否则「敌主将」进不了 foeWords，「攻击敌主将」就只能追问"打哪一支"。
     //   放在 cmdNorm 之前：归一结果是汉字实体名，后面的同音字纠正对它无害。
+    const foeShort=FOE_SHORT.test(cmdNorm(raw||''));
     raw=normalizeRoles(raw||'');
     // 94：**玩家原话**（已归一／已纠同音错字，但**还没做省略还原**）。
     //   ops 是"玩家说出的动作词隐含两件事"，只能由原话判——省略句里玩家根本没说动词，
@@ -3237,8 +3245,13 @@
     //   ① 在域外判定之前：省略句没有实体、没有动作词，domainEvidence 一定返回空，
     //     放后面等于永不执行；② 在动作识别之前：还原产物要重新走一遍同一个识别，不能绕过；
     //   ③ 在 normalizeRoles 之后：「追上他」的"他"要指向归一后的实体名，顺序反了就对不上。
+    // 原话明确出现本局没有的武将时，不能先补上上一轮的主语。
+    // 使用已纠正的裸转写，既不依赖标点，也不引入任何战场状态。
+    const unknownSubject=(REG.leaders||[]).length&&foreignLeaderInSubject(spokenText);
     let ellInfo=null;
-    if(ctxReader){
+    // 军情查询不继承上一道令的执行者。「全军戒备」之后问「报告」也只读。
+    const standaloneReport=TXT_ACTIONS.some(([act,ws])=>act==='REPORT'&&ws.includes(cmdNorm(raw)));
+    if(ctxReader&&!unknownSubject&&!standaloneReport&&!foeShort){
       const ell=resolveEllipsis(raw,ctxSnapshot());
       if(ell&&ell.refuse)
         return {cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[],
@@ -3578,7 +3591,10 @@
     //   让给下面的 flank 问答（按 ghost 点算方位、报年龄），否则 83 的问敌情会把它接走。
     //   **只让开方位问法**：「敌人侧翼有几支」「报一下敌人侧翼的情况」仍走 83 的敌情回报，
     //   「敌人在哪边」「敌人还剩几支」照旧走 83。判据与 mapAskOf 共用 flankAsk，不许两把尺子。
-    if((!cmd.action||cmd.action==='REPORT')&&FOE_REF.test(text)&&FOE_ASK.test(text)&&!flankAsk(text)){
+    // 敌将会先被换成姓名，不能再要求规范化后的句子里有“敌”字。
+    const foeQuery=foeShort||((FOE_REF.test(text)||foeSpans.length>0)
+      &&(FOE_ASK.test(text)||(foeSpans.length>0&&/呢$/.test(text))));
+    if((!cmd.action||cmd.action==='REPORT')&&foeQuery&&!flankAsk(text)){
       cmd.action='REPORT';cmd.reportFoe=true;
     }
     // 战地问答（87）：地形 / 过河点 / 岸别 / 可达。**排在敌情之后**——问的是敌人就不该被
@@ -3659,7 +3675,18 @@
     }
     if(cmd.action==='FOLLOW'){
       // FOLLOW 语义："骑兵队跟着枪兵队"——动词**后**的友军是被跟随者，**前**的是执行者
+      // 动词两侧分别查将名。兵种限定会重解析谓语，目标仍要留给原分队。
+      const actors=cmdFindSpans(text,leaderWords()).filter(sp=>!foeSpans.some(f=>sp.start<f.end&&f.start<sp.end));
+      const follower=actors.find(sp=>sp.end<=verbPos);
+      // 两侧可能是同一位将领名下的不同部队。分侧搜索，保留宾语明确的兵种。
+      const offset=Math.max(0,verbPos+1);
+      const followed=cmdFindSpans(text.slice(offset),leaderWords()).map(sp=>({...sp,start:sp.start+offset,end:sp.end+offset}))
+        .find(sp=>!foeSpans.some(f=>sp.start<f.end&&f.start<sp.end)&&text[sp.start-1]!=='敌');
+      const targetPart=followed&&scopedArmSubject(text.slice(followed.start));
+      if(followed)cmd.leaderId=follower?.id||null;
       if(anchorHit)cmd.followAnchor=anchorHit;
+      else if(targetPart)cmd.followId=targetPart.unitIds.length===1?targetPart.unitIds[0]:null;
+      else if(followed&&followed.id!==follower?.id)cmd.followId=followed.id;
       else if(after.length)cmd.followId=after[0].id;
       // 85：「后队跟上」「跟着」「都快跟上」——"跟上"本身就指明"跟着我"，
       //   不该再被当成"谁护谁"的护卫令去追问。**只认整句式**（FOLLOW_SELF_RE），
@@ -3999,7 +4026,68 @@
        &&(cmd.action==='FOLLOW'||/掩护|护卫|保护|跟着|跟随|领军/.test(spoken)))
       cmd.pronounResolution.ask=`掩护谁？「${cmd.pronounResolution.pronoun}」没有可沿用的上文目标，请说个部队名或地名。`;
   }
+  // 明确的武将兵种组合只解析到本局对应分队。
+  function scopedArmSubject(raw){
+    const t=cmdNorm(raw).trim().replace(/^(?:让|命令|请)/,'');
+    for(const L of (REG.leaders||[])){
+      if(L.side==='red'||!L.name)continue;
+      for(const [type,words] of Object.entries(TYPE_WORDS)){
+        for(const word of words){
+          for(const join of ['部的','部','的']){
+            const prefix=L.name+join+word;
+            if(!t.startsWith(prefix))continue;
+            const head=REG.units.find(u=>u.id===L.id);
+            const ids=REG.units.filter(u=>u.type===type&&
+              (u.id===L.id||u.person===L.name)).map(u=>u.id);
+            return {raw:prefix,leaderId:L.id,type,unitIds:ids,rest:t.slice(prefix.length)};
+          }
+        }
+      }
+    }
+    for(const [type,words] of Object.entries(TYPE_WORDS)){
+      for(const word of words){
+        const prefix='我的'+word;
+        if(t.startsWith(prefix))return {raw:prefix,leaderId:null,type,context:true,
+          unitIds:REG.units.filter(u=>u.type===type).map(u=>u.id),rest:t.slice(prefix.length)};
+      }
+    }
+    for(const [type,words] of Object.entries(TYPE_WORDS)){
+      for(const word of words){
+        const prefix='所有'+word;
+        if(t.startsWith(prefix))return {raw:prefix,leaderId:null,type,all:true,
+          unitIds:REG.units.filter(u=>u.type===type).sort((a,b)=>Number(a.role==='commander')-Number(b.role==='commander')).map(u=>u.id),rest:t.slice(prefix.length)};
+      }
+    }
+    return null;
+  }
   function parseCommand(raw,opt){
+    const scoped=scopedArmSubject(raw);
+    if(scoped){
+      curProvenance=null;
+      const res=parseCommandCore('全军'+scoped.rest,opt);
+      if(res&&res.cmd){
+        const c=res.cmd;
+        c.unitIds=scoped.unitIds.slice();c.leaderId=null;
+        c.armSubject=null;c.oldNameSubject=false;c.foreignLeaderSubject=null;c.allDeputies=false;
+        c.explicitCollective=scoped.all?{source:'spoken',kind:'arm',raw:scoped.raw,type:scoped.type,unitIds:scoped.unitIds.slice()}:null;c.completedSubject=null;
+        c.explicitNamed={source:'spoken',kind:'unit',raw:scoped.raw,
+          leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice(),spans:[]};
+        c.scopedSubject={source:'spoken',type:scoped.type,leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice()};
+        if(scoped.context){
+          const chosen=Array.isArray(opt&&opt.selectedUnitIds)?scoped.unitIds.filter(id=>opt.selectedUnitIds.includes(id)):[];
+          const ids=chosen.length===1?chosen:scoped.unitIds;
+          c.unitIds=ids.slice();c.scopedSubject.unitIds=ids.slice();
+          c.explicitNamed=null;c.completedSubject={source:'ctx',kind:'selection',unitIds:chosen.slice()};
+          if(chosen.length!==1&&ids.length>1){res.clarification_required=true;res.missing='leader';
+            res.options=ids.map(id=>({id,label:unitName(id)}));
+            res.assistantQuestion='您指的是哪支分队？';c.action=null;c.op=null;c.unitIds=[];}
+          else c.unitIds=ids.slice();
+        }
+        if(!scoped.unitIds.length){res.clarification_required=true;res.missing='leader';
+          res.assistantQuestion='本局没有该武将的这类分队。';c.action=null;c.op=null;}
+      }
+      return res;
+    }
     curProvenance=null;
     const res=parseCommandCore(raw,opt);
     if(res&&res.cmd&&curProvenance)attachProvenance(res.cmd,curProvenance);
@@ -4081,6 +4169,9 @@
     const t=cmdNorm(raw);
     if(kind==='unit'){
       const foe=cmdFindSpans(t,foeWords());
+      const named=cmdFindSpans(t,leaderWords()).filter(s=>!foe.some(f=>s.start<f.end&&f.start<s.end)&&t[s.start-1]!=='敌');
+      if(named.length>1)return null;
+      if(named.length===1&&t===named[0].w)return {ok:true,value:[named[0].id]};
       const spans=cmdFindSpans(t,unitWords()).filter(s=>!foe.some(f=>s.start<f.end&&f.start<s.end)&&t[s.start-1]!=='敌');
       if(spans.length)return {ok:true,value:[...new Set(spans.map(s=>s.id))]};
       const uid=typeCharHit(t);
@@ -4205,7 +4296,22 @@
     // parse 走 guardOut：绑定了 c 层能力表之后，b 层不会交出 c 层不认识的 action。
     // 155：补全放在 guardOut 之前——补出的 action 同样要过能力表闸。
     parse:(raw,opt)=>{
-      const r=parseCommand(raw,opt);
+      const spoken=cmdNorm(raw);
+      const dirs=[...spoken.matchAll(/(?:往|向)([东西南北])/g)];
+      const conflict=dirs.length>1&&new Set(dirs.map(m=>m[1])).size>1;
+      const correction=conflict&&/(?:不对|说错了|改成|改往)/.test(spoken.slice(dirs[0].index,dirs.at(-1).index));
+      let input=raw;
+      if(correction)input=spoken.slice(0,dirs[0].index)+spoken.slice(dirs.at(-1).index);
+      // 点名加单独方向的省略动作沿用移动。
+      if(/(?:向|往)[东西南北]$/.test(input))input=String(input)+'走';
+      const r=parseCommand(input,opt);
+      if(conflict&&!correction){
+        r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];
+        r.clarification_required=true;r.missing='direction';
+        r.assistantQuestion='您要往哪个方向走？';
+        r.options=[...new Set(dirs.map(m=>m[1]))].map(d=>({id:d,label:d}));
+        return r;
+      }
       inferVerbFromSound(raw,r);
       // 168：主语像人名却不在本方武将表里 → 追问"没有这位将军"，不许静默开走全军。
       //   放在导出层、166 追问之前：陌生名 unitIds 为空，不会被 166 的兵种/旧名分支接走。
@@ -4230,6 +4336,14 @@
       // 166：主语不合法时产出追问，不落命令。放在导出层而不是 parseCommand 里，
       //   因为那里 action 还没识别完（在主语收集之后才赋值），提前清会被重新填上。
       // 追问文案归 c 层口径，这里只给问题和标记；missing:'leader' 让 c 层知道缺的是主语。
+      if(r.cmd.explicitNamed?.kind==='ordinal'){
+        const m=/^#(\d+)$/.exec(r.cmd.explicitNamed.unitIds[0]||'');
+        const unit=m&&REG.units[Number(m[1])-1];
+        if(unit&&r.cmd.explicitNamed.unitIds.length===1){
+          r.cmd.oldNameSubject=false;r.cmd.unitIds=[unit.id];
+          r.cmd.explicitNamed.unitIds=[unit.id];
+        }
+      }
       if(r.cmd.armSubject||r.cmd.oldNameSubject){
         r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];
         r.clarification_required=true;r.missing='leader';

@@ -127,6 +127,7 @@
     const t = text || '';
     if (mVoiceStateEl.textContent !== t) mVoiceStateEl.textContent = t;
     if (t) voiceShow();
+    else if (!mVoicePin && !mVoiceList?.children?.length) mVoiceEl?.classList.remove('on');
   }
   // 命令日志 → 语音窗。只认**新条目**（n 大于上次见过的），否则开机就把上局的日志倒进来。
   function voiceFromLog(entries) {
@@ -162,6 +163,14 @@
   //   否则界面只有"识别中"三个字，玩家会以为卡死。就绪后把 hint 交回状态机，不在这里留话。
   function setVoiceProgress(p) {
     if (!p) return;
+    // 预热结束不会再发一次 idle。还原提示，避免 81.9/82 MB 留在战斗中。
+    if (['arming','recording','listening','transcribing','error','unsupported'].includes(mVoiceLiveState)) return;
+    if (p.state === 'ready' || p.state === 'error') {
+      const hint=p.state==='ready'?'':'语音加载失败，可继续打字，按住话筒可重试。';
+      voiceState(hint);
+      if(voiceHintEl)voiceHintEl.textContent=hint;
+      return;
+    }
     // 94MB 的首次下载同样要进语音窗：手机上提示条在页头，页头在手机端是隐藏的，
     //   只写 voiceHint 等于什么都没写（玩家会把"下载模型"当成"卡死"）。
     //   但录音/识别这两件事优先：那是玩家刚做的动作，不能被后台进度顶掉。

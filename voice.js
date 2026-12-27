@@ -108,6 +108,8 @@
     // 102：识别代次。每开一次麦克风 +1；识别回来时若代次变了，说明这一句早被后面一次覆盖，
     //   结果直接丢掉——晚到的旧结果以前会盖掉玩家刚下的新命令（"枪兵队"晚到，把"全军停止"顶掉）。
     let gen = 0;
+    // 本地流式、整句和 HTTP 共用录音编号。结果跨 await 后仍对应原录音。
+    let resultIndex = 0;
     // 134：流式识别（边说边显示）。live 只在引擎**已就绪**时开——首次使用那 94MB 还在下，
     //   这时没有流式可用，照老路整段识别；模型就绪之后每条新麦克风都会开流。
     let live = null, liveGen = -1, liveEmitAt = 0, liveLast = '';
@@ -147,7 +149,7 @@
       if (opt.mode === 'ptt') {
         if (!held && !releasing) { collecting = false; return; }
         if (!collecting) {
-          chunks = []; collecting = true; speechMs = 0; setState('recording');
+          chunks = []; collecting = true; resultIndex++; speechMs = 0; setState('recording');
           dbg = newDbg('ptt'); dbg.rate = rate; dbg.streamed = !!live;
         }
         if (dbg) {
@@ -192,7 +194,7 @@
       const rms = Math.sqrt(sum / Math.max(1, f32.length));
 
       if (rms >= opt.rmsThreshold) {
-        if (!collecting) { chunks = []; collecting = true; speechMs = 0; quietMs = 0; setState('recording'); }
+        if (!collecting) { chunks = []; collecting = true; resultIndex++; speechMs = 0; quietMs = 0; setState('recording'); }
         speechMs += frameMs; quietMs = 0;
         chunks.push(f32.slice());
         feedLive(f32);
@@ -236,7 +238,7 @@
       if (txt && txt !== liveLast && now - liveEmitAt >= 150) {
         liveLast = txt;
         liveEmitAt = now;
-        emit('partial', { text: txt });
+        emit('partial', { text: txt, session: gen, resultIndex, isFinal: false });
       }
     }
 
@@ -288,7 +290,7 @@
 
     async function finalize() {
       if (!collecting) return;
-      const myGen = gen;                     // 151：下面多了两次 await，必须锁住代次
+      const myGen = gen, turn = resultIndex; // 151：下面多了两次 await，必须锁住代次
       collecting = false;
       releasing = false;
       quietMsInRelease = 0;
@@ -327,11 +329,11 @@
           }
         }
         if (d) { d.textFinal = text; lastDbg = d; }
-        deliver(text, meta, myGen);
+        deliver(text, meta, myGen, turn);
         return;
       }
       if (d) lastDbg = d;
-      await transcribe(opt.trim ? trim(raw) : raw);
+      await transcribe(opt.trim ? trim(raw) : raw, turn);
     }
 
     function closeLive() {
@@ -396,15 +398,16 @@
       });
     }
 
-    function deliver(text, meta, myGen) {
+    function deliver(text, meta, myGen, turn) {
       if (myGen !== gen) return;           // 过期结果：这一趟的麦克风已经被新的一趟接替
       lastText = text;
       setState('listening', meta);
-      if (text) emit('text', { text, raw: text, ms: meta.ms, audioMs: meta.audio_ms });
-      else emit('text', { text: '', empty: true });   // 空识别也通知，便于界面提示"没听清"
+      const event = { session: myGen, resultIndex: turn, isFinal: true };
+      if (text) emit('text', { ...event, text, raw: text, ms: meta.ms, audioMs: meta.audio_ms });
+      else emit('text', { ...event, text: '', empty: true });   // 空识别也通知，便于界面提示"没听清"
     }
 
-    async function transcribe(samples) {
+    async function transcribe(samples, turn) {
       const myGen = gen;                 // 102：这一句属于第几代麦克风
       setState('transcribing');
 
@@ -413,7 +416,7 @@
         try {
           if (!local.isReady()) setState('transcribing', { loading: true });   // 首次加载，界面要说明
           const r = await local.transcribe(samples, rate);
-          deliver(r.text, { ms: r.ms, audio_ms: r.audioMs }, myGen);
+          deliver(r.text, { ms: r.ms, audio_ms: r.audioMs }, myGen, turn);
           return;
         } catch (e) {
           // 页面内引擎坏了（产物缺失、内存不足）：记一笔，继续走 HTTP，不把玩家卡死
@@ -433,7 +436,7 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `识别服务返回 ${res.status}`);
-        deliver(String(data.text || '').trim(), { ms: data.ms, audio_ms: data.audio_ms }, myGen);
+        deliver(String(data.text || '').trim(), { ms: data.ms, audio_ms: data.audio_ms }, myGen, turn);
       } catch (e) {
         if (myGen !== gen) return;
         lastError = { message: e && e.name === 'AbortError' ? '识别超时' : String(e && e.message || e) };

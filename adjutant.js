@@ -104,6 +104,7 @@
       units: o.units || [],
       key: o.key || `${kind}:${uid}`,
       maxMs: o.maxMs || 3000,
+      firstSight: !!o.firstSight,
       at: o.at != null ? o.at : (S ? S.simTime : 0),
     };
     return assertUtterance(u);
@@ -416,6 +417,10 @@
   const Q_CAP = 12;
   function dropLow() { for (let i = q.length - 1; i >= 0; i--) if (q[i].prio < 7) q.splice(i, 1); }
   function pushQ(u) {
+    // 同一情报只留最新，溢出时先给要紧战况让路。
+    const earlier = q.findIndex(x => x.key === u.key && x.droppable);
+    if (earlier >= 0) q.splice(earlier, 1);
+    if (q.length >= Q_CAP && !u.droppable) dropLow();
     if (q.length >= Q_CAP) { dropLog.push({ id: u.id, kind: u.kind, text: u.text, why: 'cap' }); return false; }
     q.push(u); return true;
   }
@@ -424,7 +429,7 @@
   function pushInfo(u) {
     if (!u) return null;
     if (UI && UI.echo) UI.echo(`副将：${u.screen}`);
-    if (typeof SPEECH !== 'undefined' && SPEECH && SPEECH.say) { try { SPEECH.say(u); } catch (_) {} }
+    if (typeof SPEECH !== 'undefined' && SPEECH && SPEECH.say) { try { SPEECH.say({ ...u, field: true, ageMs: Math.max(0, (S.simTime - u.at) * 1000) }); } catch (_) {} }
     return u;
   }
 
@@ -504,7 +509,7 @@
       //   两处都要绕开普通折损组：① 第一次挨打 ② 每跨一道血量带。
       //   绕开的原因不是礼貌问题——普通折损会按 sig 编组，主将一旦和友军并进一句
       //   「枪兵队乙、主将队快打光了」，玩家就分不清哪句是要命的。
-      const isCmdr = u.role === 'commander';
+      const isCmdr = u === S.commander || u.role === 'commander';
       if (!prev) { watch.set(u.id, { zone, hb, mb, routed: !!u.isRouted, hit: u.hp < u.maxHp }); continue; }
       if (baselined && isCmdr && u.hp < u.maxHp && !prev.hit) {
         // 第一次挨打**不报百分比**：149 秒那一下是 400→396，念"只剩 99%"是噪音。
@@ -622,7 +627,7 @@
                 seen ? `${e.name}又露面了。` : `${e.name}露头了。`,
                 seen ? `${e.name}又露面了，${bear}${d != null ? `，约 ${d} 格` : ''}。`
                      : `${e.name}冒头了——${bear}${d != null ? `，约 ${d} 格` : ''}。`,
-                { prio: seen ? 7 : 5, key: 'foe:' + e.id + ':live' }),
+                { prio: seen ? 7 : 5, key: 'foe:' + e.id + ':live', firstSight: !seen }),
             });
           } else {
             items.push({
@@ -697,7 +702,10 @@
     //   五处营地的全部意义就在"哪一处、被谁拿了"——合成一个总百分比，
     //   "敌军摸到了东南营地"这种最该说的一句会被平均掉。
     //   话术落在"能歇脚回血"，因为营地 ㊺ 起不是胜负条件。
-    for (const site of (S.sites || [])) {
+    // 只比较两次目视的营旗。失视期间不报易手，不把未探察当中立。
+    for (const marker of (S.SITES || [])) {
+      const site = S.siteIntel?.(marker.id);
+      if (!site || site.mode !== 'live') continue;
       const prev = siteWatch.get(site.id);
       if (prev === undefined) { siteWatch.set(site.id, site.holder); continue; }
       if (prev === site.holder) continue;
@@ -767,7 +775,7 @@
   //   所以这里念的只有"收没收到、办没办成"，细节全在 screen。
   const RECEIPT_TEXT = {
     EXECUTED: '得令。',
-    PARTIAL: '得令，有人没照办。',
+    PARTIAL: '部分受令，请看回执。',
     FAILED: '这令没下成。',
     UNSUPPORTED: '这令办不了。',
     OFFTOPIC: '跟战场无关，没人动。',
@@ -792,8 +800,10 @@
     // 屏幕与语音分岔就在这一行：屏幕是上面那句（多行、写全），语音只说定式。
     //   追问例外——它要把短问句念出来，玩家才知道该答话。
     const askTxt = typeof body === 'string' ? body : (body && body.act) || '';
-    const text = kind === 'ASK' ? speakable(askShort(askTxt)) : (RECEIPT_TEXT[status] || RECEIPT_TEXT.EXECUTED);
-    return utter(kind, text, screen, { key: 'order:' + (orderSeq++), droppable: false, needsAnswer: kind === 'ASK' });
+    const text = kind === 'ASK' ? speakable(askShort(askTxt)) :
+      (RECEIPT_TEXT[status] || (kind === 'ORDER_FAIL' ? RECEIPT_TEXT.FAILED : RECEIPT_TEXT.EXECUTED));
+    return { ...utter(kind, text, screen, { key: 'order:' + (orderSeq++), droppable: false, needsAnswer: kind === 'ASK' }),
+      status: status || null };
   }
   function remarkU(text) {
     const screen = remark(text);
