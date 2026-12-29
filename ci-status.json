@@ -1,0 +1,17 @@
+{
+  "state": "passed",
+  "checked_at": "2026-12-29T07:11:10Z",
+  "trigger": {
+    "build": "2026-12-29 179",
+    "source_commit": "5bf8e862125b35d2a77d5336b3a9097b13a7d0c7"
+  },
+  "online": {
+    "build": "2026-12-29 179",
+    "source_commit": "5bf8e862125b35d2a77d5336b3a9097b13a7d0c7",
+    "files": 67
+  },
+  "failed_suites": [],
+  "rollback_target": null,
+  "run": "https://github.com/wheren1213-art/hubaoqi/actions/runs/52469298445",
+  "note": ""
+}
