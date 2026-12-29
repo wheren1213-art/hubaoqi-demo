@@ -2978,7 +2978,6 @@
           const site=captureSiteOf(sim,target,cmd.locId);
           if(site)opts.captureSiteId=site.id;
           if(!lm)ns.push('占领目标默认为中央据点');
-          ns.push('已领命前往该营地占领；占领完成以该营地实际控制为准，敌军同站在场时进度暂停');
         }
         const r=record(sim.groupAssign(list,target.x,target.y,kind,opts));
         // 驻守要说清"守多大一块地"（73）：只报"驻守北桥"，玩家没法判断敌人走到
@@ -2992,7 +2991,7 @@
         // 138：河边的落点也要说清在哪一头——"去北桥"和"去北桥的河边"落点差半条桥，
         //   玩家看回执要能分辨自己有没有过河。
         if(cmd.bankTo&&cmd.action==='MOVE')ns.push(`落点是我方这一侧的 ${target.name}桥头，不过河`);
-        const ord=orderOf({who:list,act:U.CMD_VERBS[cmd.action],tgt:target.name,notes:ns});
+        const ord=orderOf({who:list,act:cmd.action==='CAPTURE'?'已受令占领':U.CMD_VERBS[cmd.action],tgt:target.name,notes:ns});
         const st=r.n>0?(r.failed>0?'PARTIAL':'EXECUTED'):'FAILED';
         // C1：d 层占领失败的可读原因（r.why）要进回执，不许只报一句"已领命"就盖过失败。
         const tt=lastToast()||'';
@@ -3358,10 +3357,10 @@
         const ord=isAnchor
           ? orderOf({who:followers,act:'向主将靠拢',
               notes:['一直跟着：主将再动，他们也跟着动'].concat(notes())})
-          : orderOf({who:followers,act:escort?'护卫':'领军',tgt:target.name,notes:notes()});
+          : orderOf({who:followers,act:escort?'已受令护卫':'已受令跟随',tgt:target.name,notes:notes()});
         const st=r.n>0?'EXECUTED':'FAILED';
         emit(src, ord, st, lastToast());
-        return {status:st,interp:orderText(ord),feedback:lastToast()};
+        return {status:st,interp:orderText(ord),feedback:r.n>0?orderText(ord):lastToast()};
       }
       case 'CALL_ARMS':{
         // "派出援军/弓箭手准备"：对系统说的话，需指明哪支部队执行什么

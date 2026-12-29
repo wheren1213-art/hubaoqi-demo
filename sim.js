@@ -1070,48 +1070,9 @@
     viewport = (x0 == null) ? null : { x0, y0, x1, y1 };
   }
   function computeFog(dt) {
-    fogTimer -= dt;
-    if (!fogDirty && fogTimer > 0) return;
-    fogTimer = FOG.recompute; fogDirty = false;
-    // 64：每次重算自增一个版本号。UI 拿它当缓存键——迷雾图（每格 1 像素）只在迷雾真变了才重建，
-    //   否则 128×96 个格每帧查三次 Set 是白烧的。语义上它只是"迷雾变过没有"，不参与任何判定。
-    fogVersion++;
-    fogBright = new Set(); fogThin = new Set(); fogClear = new Set();
-    const c = commander, W = FOG.window;
-    // 156b：实时区半径跟着亮区一起算，主将不在了就归零（没有"主将的眼睛"就没有实时区）
-    fogLiveR = (c && c.hp > 0) ? visionRadius(c) + FOG.liveMargin : 0;
-    const cx = c ? Math.round(c.x) : -1, cy = c ? Math.round(c.y) : -1;
-    const x0 = Math.max(0, cx - W), x1 = Math.min(COLS - 1, cx + W);
-    const y0 = Math.max(0, cy - W), y1 = Math.min(ROWS - 1, cy + W);
-    const W2 = W * W;
-    const inWindow = (x, y) => x >= x0 && x <= x1 && y >= y0 && y <= y1
-      && ((x - cx) * (x - cx) + (y - cy) * (y - cy)) <= W2;
-    // 98（Q11）：用**判定视距** `visionRadius()`，不再用旧的 `fogRadius()` 5 格小圈；
-    //   任一存活我方单位有视线 → 清晰。圈是按单位画的，不是全图逐格扫（性能）。
-    for (const u of units) {
-      if (u.hp <= 0) continue;
-      const r = visionRadius(u);
-      const rr = r * r, ux = Math.round(u.x), uy = Math.round(u.y), ceil = Math.ceil(r);
-      for (let dy = -ceil; dy <= ceil; dy++) for (let dx = -ceil; dx <= ceil; dx++) {
-        const d2 = dx * dx + dy * dy;
-        if (d2 > rr) continue;
-        const x = ux + dx, y = uy + dy;
-        if (!inside(x, y) || !inWindow(x, y)) continue;
-        // 山脊/树冠之后不照亮：画面上的"山影""树影"和 canSee 必须同源，
-        //   否则玩家看着亮区却打不着，或者看着黑区自己却挨打
-        if (d2 > 1 && Math.sqrt(d2) > losCap(ux, uy, x, y)) continue;
-        const k = key(x, y);
-        fogClear.add(k);
-        if (u === c) { fogBright.add(k); fogExplored.add(k); }   // reported() 仍只认主将亲见（Q13）
-      }
-    }
-    // 窗口内没被看见的格＝薄雾；**窗口外一格都不铺**（Q11 窗外是清晰地形）。
-    // 旧四档里的"已探索压暗 / 未探索近黑"整档退役：地形全图可知（Q10）。
-    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-      if (!inWindow(x, y)) continue;
-      const k = key(x, y);
-      if (!fogClear.has(k)) fogThin.add(k);
-    }
+    // 地形全图可见。实体目视独立于地图遮罩。
+    if(!fogVersion)fogVersion++;
+    fogBright=new Set();fogThin=new Set();fogClear=new Set();
   }
   // ── 情报延迟（d11′）：薄雾区的位置/状态不是实时的 ──────────────
   // 纪律：模拟层自己永远用真值（士气、伤害、寻路都读 units 本体）；
@@ -1179,85 +1140,24 @@
     };
   }
   // 报给人看的一份状态：主将自己＋主将亮区内的友军＝实时；其余按 FOG.lag 延后。
-  function reported(u) {
-    if (!u) return null;
-    if (!(FOG.lag > 0) || u === commander) return liveView(u);
-    // 站在主将亮区里的友军是被"看见"的，不必等信使
-    const ux = Math.round(u.x), uy = Math.round(u.y);
-    if (fogBright.has(key(ux, uy))) {
-      fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });   // 156：记下"此刻在主将亮区里"，供下面滞回用
-      return liveView(u);
-    }
-    // 156b：边界＝**画面内看不看得见**（ui 每帧写进来的视口），没人写时退回兜底圆。
-    //   圆只是"画面的近似"：主将居中、20 格高、4:3 时视口半宽 13.33、对角 16.67，视距 12 + 5 = 17 盖住。
-    //   视口比圆更准的两种情形：
-    //     · 主将贴地图边：相机被夹住，视口偏向一侧，那一侧能到 26 格——圆盖不住，按圆判会误判滞后；
-    //     · 主将站林中：视距掉到 6.6 格，圆缩到 11.6，但画面还是 26.7×20——按圆判，屏内的兵会滞后。
-    //   所以注入优先，圆只是兜底。
-    if (viewport) {
-      // 161（⑧ 上司："主视图边缘的部队还是有明显的滑动，彻底解决"）：
-      //   判"在不在画面里"时**往外放一圈 LAG_TRAVEL 格**（＝一次滞后最多能走多远）。
-      //   不放这一圈的后果是一道可算出来的接缝：一支骑兵在画面右边缘外 1 格被判"旧"，
-      //   于是画的是 2 秒前的位置——那在画面**里面** 10 格，于是它突然出现在屏幕中间，
-      //   再以 2 秒的延迟往前挪，出画那一瞬间又跳一次。玩家看到的就是"边缘部队在滑"。
-      //   放一圈之后，翻转点被推到画面外 12 格：那一刻它的旧位置仍在画面外，
-      //   所以**任何一次落位都不在可见区域里**，接缝就没有了（速度 5.4 格/秒的上限见注释）。
-      const M = LAG_TRAVEL;
-      if (ux >= viewport.x0 - M && ux <= viewport.x1 + M
-        && uy >= viewport.y0 - M && uy <= viewport.y1 + M) {
-        fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });
-        return liveView(u);
-      }
-    } else if (fogLiveR > 0 && commander) {
-      const dx = u.x - commander.x, dy = u.y - commander.y;
-      if (dx * dx + dy * dy <= fogLiveR * fogLiveR) {
-        fogLiveAt.set(u.id, { t: simTime, x: ux, y: uy });
-        return liveView(u);
-      }
-    }
-    // 156：出亮区不足 `FOG.staleHold` 秒 → 仍按实时报。
-    //   没有这一条，沿边界走会逐格来回翻（翻一次就是 `FOG.lag` 秒的位移）。
-    //   三条附加判据，各挡一种"这不是走出去"的情形：
-    //   · `out >= 0`：时钟被重置过（新局）时旧记录不作数，否则实时会被永久挂住；
-    //   · 跳了 3 格以上：那是被搬过（换图/复活/剧本搬兵），不是沿边界挪了一步。
-    //     走是走不出 3 格的——最慢的骑兵 5.4 格/秒 × 0.5 秒 = 2.7 格。
-    const seen = fogLiveAt.get(u.id);
-    if (seen) {
-      const out = simTime - seen.t;
-      if (out >= 0 && out < FOG.staleHold
-        && Math.abs(ux - seen.x) <= 3 && Math.abs(uy - seen.y) <= 3) return liveView(u);
-    }
-    const s = sampleOf(u, simTime - FOG.lag);
-    if (!s) return liveView(u);
-    return Object.assign({}, s, { id: u.id, name: u.name, team: u.team, type: u.type, stale: FOG.lag,
-      // 将领那一格从快照重建：滞后期间"将还在不在"也是旧消息
-      leader: s.leaderAlive ? { kind: s.leaderKind, name: u.leader ? u.leader.name : '', alive: true } : null });
-  }
+  function reported(u) { return u ? liveView(u) : null; }
   function isStale(u) { const v = reported(u); return !!v && v.stale > 0; }
   // 实体层：敌军 live（主将亲见）/ lagged（只有友军看见，位置与状态滞后）/ ghost（残影：最后目击点）
-  function seenEnemyIntel(e) {
-    if(!e||e.hp<=0)return null;
-    const live=()=>({mode:'live',x:e.x,y:e.y,age:0,hp:e.hp,maxHp:e.maxHp,state:e.state});
-    if(commander&&commander.hp>0&&S_canSee(commander,e))return live();
-    if(!units.some(u=>u.hp>0&&S_canSee(u,e)))return null;
-    if(FOG.lag>0){
-      const s=sampleOf(e,simTime-FOG.lag);
-      if(s)return {mode:'lagged',x:s.x,y:s.y,age:FOG.lag,hp:s.hp,maxHp:s.maxHp,state:s.state};
-    }
-    return live();
+  const teamSightings=new Map();
+  function teamSees(e){return !!e&&e.hp>0&&units.some(u=>u.hp>0&&S_canSee(u,e));}
+  function recordTeamSightings(){
+    for(const e of enemies)if(teamSees(e))teamSightings.set(e.id,{x:e.x,y:e.y,t:simTime});
+    for(const [id,v] of teamSightings)if(simTime-v.t>=12-1e-9)teamSightings.delete(id);
   }
-  function enemyFogState() {
-    const out = new Map();
-    for (const e of enemies) {
-      if (e.hp <= 0) continue;
-      const seen=seenEnemyIntel(e);
-      if(seen){out.set(e.id,seen);continue;}
-      let best = null;
-      for (const u of units) {
-        if (u.hp <= 0 || !u.contact || u.contact.id !== e.id) continue;
-        if (!best || u.contact.t > best.t) best = u.contact;
-      }
-      if (best && simTime - best.t <= FOG.ghostTTL) out.set(e.id, { mode: 'ghost', x: best.x, y: best.y, age: simTime - best.t });
+  function seenEnemyIntel(e){
+    return teamSees(e)?{mode:'live',x:e.x,y:e.y,age:0,hp:e.hp,maxHp:e.maxHp,state:e.state}:null;
+  }
+  function enemyFogState(){
+    const out=new Map();
+    for(const e of enemies){
+      const live=seenEnemyIntel(e);if(live){out.set(e.id,live);continue;}
+      const v=teamSightings.get(e.id),age=v?simTime-v.t:Infinity;
+      if(v&&age<12-1e-9)out.set(e.id,{mode:'ghost',x:v.x,y:v.y,age});
     }
     return out;
   }
@@ -1674,7 +1574,7 @@
   }
   function pushShot(attacker, target, hit, audibleFrom) {
     const visibleFrom = attacker.team==='blue' ? {x:attacker.x,y:attacker.y}
-      : commander && commander.hp>0 && S_canSee(commander,attacker) ? {x:attacker.x,y:attacker.y} : null;
+      : teamSees(attacker) ? {x:attacker.x,y:attacker.y} : null;
     const s = {
       from: visibleFrom ? {...visibleFrom} : null,
       visibleAtFire:!!visibleFrom, visibleFrom:visibleFrom?{...visibleFrom}:null,
@@ -2591,7 +2491,6 @@
     return true;
   }
   function orderAttack(unit,target,silent){
-    followDetach(unit);                                  // 124：点名开打＝脱离跟随
     if(unit.isRouted){if(!silent)toast(`${unit.name}正在溃退，士气恢复前无法接收新命令。`);return false;}
     // 抗命：士气垮了的部队会拒绝进攻，只肯守或退
     if(unit.morale<MORALE.DEFY_AT){
@@ -2601,9 +2500,13 @@
     if(!target||target.hp<=0||target.team===unit.team){if(!silent)toast('指定目标无法攻击。');return false;}
     const known=canSee(unit,target)?target:
       (unit.team==='blue'?enemyFogState().get(target.id):null);
+    if(unit.team==='blue'&&!canSee(unit,target)&&(!known||known.mode!=='live')){
+      if(!silent)toast('指定目标当前不可见。');return false;
+    }
     // 点名保留身份。没有合法位置时等待目击，绝不按隐藏坐标寻路。
     const path=known?findAttackPath(unit,known):[];
     if(path===null){if(!silent)toast(`${unit.name}无法抵达${target.name}的攻击范围。`);return false;}
+    followDetach(unit);
     acceptUnitAction(unit,'掩护部队收到新令');
     unit.rallyId=null;unit.syncId=null;unit.goal=null;unit._attackOrderTargetId=target.id;unit.targetId=target.id;unit.order='ATTACK';unit.hold=null;unit.path=path;unit.attackTimer=0;
     unit.state=!known?'等待目击':(path.length?'接近目标':'交战');
@@ -4261,6 +4164,7 @@
     target.lastHitKind=kind;
     target.lastHitRushImpact=kind==='melee'&&attacker._rushImpactAt===simTime&&attacker._rushImpactTarget===target.id;
     if(target.lastHitRushImpact){
+      if(attacker.team==='blue'||teamSees(attacker))
       rushImpacts.push({eventId:++rushImpactSeq,step:Math.round(simTime/STEP),time:simTime,
         attackerId:attacker.id,targetId:target.id,damage});
       attacker._rushImpactAt=-1;attacker._rushImpactTarget=null;
@@ -4272,8 +4176,10 @@
     // 挨了这一下就记住了方位。**只写 contact/contactAt，不动 alert、不抬戒备**——
     //   2026-11-23 删掉了"挨打抬戒备"与"枪声广播"：戒备是玩家的开关，不接受外部设定。
     //   contactAt 重置是必须的：否则在林子里挨射会"脱敌清零"，下一箭又重新定一次档。
-    target.contact={id:attacker.id,x:attacker.x,y:attacker.y,t:simTime};
-    target.contactAt=simTime;
+    if(canSee(target,attacker)){
+      target.contact={id:attacker.id,x:attacker.x,y:attacker.y,t:simTime};
+      target.contactAt=simTime;
+    }
     // 围攻（109 改动）：**这里不再破阵**。弧向/包夹本来就在伤害里算过（0.75/1.25/1.5），
     //   98 那条「被包夹 → breakFormation」随"阵型账本合并"一起删：109 的模型里
     //   "未列阵"只由"关戒备"一个入口产生，再留第三个入口就又是两套规则。
@@ -4750,10 +4656,28 @@
     if(u.order==='ATTACK'){
       const id=u._attackOrderTargetId;
       const t=id?targetById(id):null;
-      if(!t||t.hp<=0){u._attackOrderTargetId=null;u.targetId=null;u.order='MOVE';u.state='待命';u.path=[];return;}
+      if(!t||t.hp<=0){
+        if(u.team==='blue'){u.targetId=id;u.state=u.path.length?'接近目标':'等待目击';return;}
+        u._attackOrderTargetId=null;u.targetId=null;u.order='MOVE';u.state='待命';u.path=[];return;
+      }
       u._attackOrderTargetId=id;
-      // 点名令失视后只走原有路径，不读取敌人的实时位置。
-      if(!canSee(u,t)){u.targetId=id;u.state=u.path.length?'接近目标':'等待目击';return;}
+      // 团队目视允许转向，伤害仍须本队真实目视和射程。
+      const shared=u.team==='blue'&&teamSees(t);
+      if(!canSee(u,t)&&!shared){u.targetId=id;u.state=u.path.length?'接近目标':'等待目击';return;}
+      if(!canSee(u,t)){
+        u.targetId=id;
+        const facing=directionTo(u,t);
+        if(u.facing!==facing){u.path=[];turnToward(u,facing,dt);u.state='转向接敌';return;}
+        if(!u.path.length&&simTime>=(u._firingPlanAt??-Infinity)+.75){
+          u._firingPlanAt=simTime;
+          const p=searchPath(u,sxOf(u),syOf(u),(x,y)=>{
+            const eye={...u,x,y,cx:x,cy:y,facing:directionTo({x,y},t)};
+            return Math.hypot(x-t.x,y-t.y)<=u.range+RANGE_EPS+REACH2&&canSee(eye,t);
+          });
+          if(p&&p.length)u.path=p;
+        }
+        u.state=u.path.length?'接近射界':'射界受阻';return;
+      }
       u.targetId=id;
       if(distance(u,t)<=u.range+RANGE_EPS+REACH2){u.path=[];u.state='交战';return;}
       if(!u.path.length){
@@ -5259,7 +5183,7 @@
     if(!result){
       // -1) 视野地图（节流 0.2 秒重算）+ 情报历史（薄雾区延后汇报）
       computeFog(dt);
-      pushHistory(dt);
+      recordTeamSightings();
       taskCoverStep();
       // 0) 推进目标：每帧判断走/停（方向推进的"执行自行判断"在这里发生）
       for(const u of allUnits){
@@ -5434,6 +5358,7 @@
       for(const u of allUnits)if(judgeFormFit(u))changed=true;
 
       // 5) 目标点：中央据点（宿营恢复）＋ 双方本营（失守重挫士气）
+      recordTeamSightings();
       if(updateSites(dt))changed=true;
       observeSites();
       // 5.9) 胜负：**地图自带的胜利条件优先**（2026-12-04 上司定）。
@@ -6041,11 +5966,11 @@
         cands.push({x,y,score:Math.hypot(u.x-x,u.y-y)+r*.15});
       }
       cands.sort((x,y)=>x.score-y.score);
-      for(const c of cands){const p=findPath(u,sxOf(u),syOf(u),c.x,c.y);if(p)return {x:c.x,y:c.y,path:p};}
+      for(const c of cands.slice(0,4)){const p=findPath(u,sxOf(u),syOf(u),c.x,c.y);if(p)return {x:c.x,y:c.y,path:p};}
       return null;
     }
     const site=task&&task.kind==='CAPTURE'?siteState.find(s=>s.id===task.destination.siteId):null;
-    if(site){
+    if(site&&task.phase==='done'){
       // 营地入圈格全部留给 A；B 从可达的营外环格挑朝敌方向更靠前的一格。
       const cx=(site.x1+site.x2)/2,cy=(site.y1+site.y2)/2,ax=a.x,ay=a.y;
       const vx=cx-ax,vy=cy-ay,L=Math.hypot(vx,vy)||1,px=-vy/L,py=vx/L,cands=[];
@@ -6060,9 +5985,11 @@
     }
     let route=(a.path&&a.path.length)?a.path:null;
     if(!route||!route.length){
-      if(!task||task.kind!=='MOVE')return null;
-      const key=`${task.taskId}|${task.destination.x},${task.destination.y}`;
-      if(!rel.route||rel.route.key!==key){const p=findPath(a,sxOf(a),syOf(a),task.destination.x,task.destination.y);rel.route={key,path:p||[]};}
+      if(!task)return null;
+      const dest=site?{x:Math.round((site.x1+site.x2)/2),y:Math.round((site.y1+site.y2)/2)}:task.destination;
+      if(!dest||!Number.isFinite(dest.x))return null;
+      const key=`${task.taskId}|${dest.x},${dest.y}|${sxOf(a)},${syOf(a)}`;
+      if(!rel.route||rel.route.key!==key){const p=findPath(a,sxOf(a),syOf(a),dest.x,dest.y);rel.route={key,path:p||[]};}
       route=rel.route.path;
     }
     if(!route||!route.length)return null;
@@ -6076,13 +6003,15 @@
       cand.push({x,y,score:Math.hypot(u.x-x,u.y-y)+Math.hypot(a.x-x,a.y-y)*.2});
     }
     cand.sort((x,y)=>x.score-y.score);
-    for(const c of cand){
+    for(const c of cand.slice(0,4)){
       const p=findPath(u,sxOf(u),syOf(u),c.x,c.y);if(!p)continue;
       // B 不沿 A 的路心穿桥/窄口；侧翼路径与 A 的剩余路线贴得太近就让位。
       if(route.some(r=>p.some(q=>Math.hypot(r.x-q.x,r.y-q.y)<1.25)))continue;
       return {x:c.x,y:c.y,path:p};
     }
-    return null;
+    // 窄桥允许共享可达走廊，仍由原寻路规则处理占位。
+    const p=findPath(u,sxOf(u),syOf(u),front.x,front.y);
+    return p&&p.length?{x:front.x,y:front.y,path:p}:null;
   }
   function taskCoverStep(){
     for(const rel of taskCovers.values()){
@@ -6106,23 +6035,35 @@
         let threat=coverKnownThreat(b,as,liveTask,known);
         if(threat){
           const foe=threat.unit;
-          if(!threat.direct&&b.targetId){b.targetId=null;b.path=[];b._taskCoverState=null;}
-          if(threat.direct&&distance(b,foe)<=b.range+RANGE_EPS+REACH2){b.path=[];b.targetId=foe.id;b._taskCoverState='engaging';b.state='交战';}
-          else if(threat.direct&&distance(foe,as[0])<=12){
-            if(b.targetId===foe.id&&b.path.length){b._taskCoverState='engaging';continue;}
-            const p=findAttackPath(b,foe);
-            if(p&&p.length){b.path=p;b.targetId=foe.id;b._taskCoverState='advancing';b.state='掩护前出';}
-            else {b.targetId=null;b.path=[];b._taskCoverState=null;}
-          }else if(!threat.direct&&Math.hypot(b.x-threat.x,b.y-threat.y)>4){
-            if(b.path.length&&simTime<(b._taskCoverPlanAt||-Infinity)+.75)continue;
-            const alt=nearFreeTile(b,sxOf(b),syOf(b),Math.round(threat.x),Math.round(threat.y),2);
-            if(alt){taskCoverApproach(b,'advancing',alt);continue;}
+          if(threat.direct&&distance(b,foe)<=b.range+RANGE_EPS+REACH2){
+            b.path=[];b.targetId=foe.id;b._taskCoverState='engaging';b.state='交战';continue;
           }
-          if(threat.direct&&distance(foe,as[0])>12&&b.targetId){b.targetId=null;b.path=[];b._taskCoverState=null;}
-          if(b._taskCoverState==='engaging')continue;
+          const facing=directionTo(b,{x:threat.x,y:threat.y});
+          if(!threat.direct&&b.facing!==facing){
+            b.path=[];b.targetId=null;turnToward(b,facing,STEP);
+            b._taskCoverState='advancing';b.state='转向接敌';continue;
+          }
+          if(b._taskCoverTarget&&Math.hypot(b._taskCoverTarget.x-threat.x,b._taskCoverTarget.y-threat.y)<=2&&b.path.length){
+            b._taskCoverState='advancing';continue;
+          }
+          if(simTime<(b._taskCoverPlanAt??-Infinity)+.75)continue;
+          {
+            b._taskCoverPlanAt=simTime;
+            const p=searchPath(b,sxOf(b),syOf(b),(x,y)=>{
+              const eye={...b,x,y,cx:x,cy:y,facing:directionTo({x,y},threat)};
+              return Math.hypot(x-threat.x,y-threat.y)<=b.range+RANGE_EPS+REACH2&&canSee(eye,foe);
+            });
+            if(p&&p.length){b.path=p;b.targetId=null;b._taskCoverTarget={x:threat.x,y:threat.y};b._taskCoverState='advancing';b.state='接近射界';continue;}
+          }
+          b.targetId=null;b.path=[];b._taskCoverTarget=null;
+          const a=as.reduce((m,x)=>!m||distance(b,x)<distance(b,m)?x:m,null);
+          const fallback=a&&taskCoverWaypoint(b,a,liveTask,rel);
+          taskCoverSet(b,'guarding',fallback&&fallback.path.length?fallback:null,null);
+          if(fallback&&fallback.path.length)taskCoverSet(b,'guarding',fallback,fallback.path);
+          b.state='威胁受阻，掩护警戒';continue;
         }else if(b.targetId){b.targetId=null;b.path=[];b._taskCoverState=null;}
         // 既有路线最多每 0.75 秒重评一次；威胁仍每步核对，避免 A* 在每个逻辑步重复运行。
-        if(b.path.length&&simTime<(b._taskCoverPlanAt||-Infinity)+.75)continue;
+        if(simTime<(b._taskCoverPlanAt??-Infinity)+.75)continue;
         if(liveTask&&liveTask.phase==='done'){
           const site=liveTask.kind==='CAPTURE'?siteState.find(s=>s.id===liveTask.destination.siteId):null;
           if(site){const t=taskCoverWaypoint(b,as[0],liveTask,rel);taskCoverApproach(b,'perimeter',t);}
@@ -6137,6 +6078,7 @@
         }else{
           const g=a&&taskCoverWaypoint(b,a,null,rel);taskCoverApproach(b,'guarding',g);
         }
+        b._taskCoverPlanAt=simTime;
       }
       const states=bs.map(u=>u._taskCoverState).filter(Boolean);
       rel.state=states.length===bs.length&&states.length&&states.every(s=>s===states[0])?states[0]:null;

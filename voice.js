@@ -361,6 +361,7 @@
     // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 94MB（wasm 11.7 + 模型 81.9）。
     // 拿不到就返回 null，退回本机 HTTP 服务——两条路都不通才是真的没语音。
     let localEngine = null, localTried = false, progressHooked = false;
+    let enginePhase = 'uninitialized', pendingWords = false, builtWords = null;
 
     // 下载进度只从引擎转出来一次：这里是 a 层，不认识界面，谁订阅谁自己画。
     //   没有这一路，玩家看到的只有"识别中"三个字，94MB 的等待会被当成卡死。
@@ -382,6 +383,7 @@
         //   首次点麦克风（或开屏预热）时才走到这里，那时热词已经由 setHotwords 灌好了。
         const build = () => {
           const api = globalThis.createLocalAsr;
+          builtWords = opt.hotwords;
           localEngine = (typeof api === 'function')
             ? api({ hotwords: opt.hotwords, hotwordsScore: opt.hotwordsScore })
             : (globalThis.ASR_LOCAL || null);
@@ -462,10 +464,23 @@
       //   胶水脚本报 `Identifier 'SherpaExcInfo' has already been declared`，load 15 秒不完成，
       //   progress 卡在 loading。所以只剩"让调用方知道"这一条路。
       setHotwords(text) {
-        if (localEngine) return false;
         const t = String(text || '').trim();
+        if (localEngine && typeof localEngine.isReady === 'function' && localEngine.isReady()) {
+          pendingWords = t !== builtWords;
+          return !pendingWords;
+        }
+        if (enginePhase === 'loading' && localEngine) {
+          pendingWords = t !== builtWords;
+          if (t) opt.hotwords = t;
+          return !pendingWords;
+        }
         if (t) opt.hotwords = t;
+        pendingWords = false;
         return true;
+      },
+      hotwordState() {
+        const ready = !!(localEngine && typeof localEngine.isReady === 'function' && localEngine.isReady());
+        return { phase: ready ? 'ready' : enginePhase === 'ready' ? 'failed' : enginePhase, pending: pendingWords, recording: collecting };
       },
       isSupported() {
         return typeof env.getUserMedia === 'function' && typeof env.AudioContext === 'function';
@@ -517,11 +532,18 @@
       //   失败只记一笔，不改状态：预加载没成，照着按住说话的老路走一样能识别。
       async prewarm() {
         try {
+          enginePhase = 'loading';
           const eng = await ensureLocal();
-          if (!eng || typeof eng.load !== 'function') return false;
+          if (!eng || typeof eng.load !== 'function') { enginePhase = 'failed'; return false; }
           await eng.load();
+          if (typeof eng.isReady !== 'function' || !eng.isReady()) {
+            enginePhase = 'failed';
+            return false;
+          }
+          enginePhase = 'ready';
           return true;
         } catch (e) {
+          enginePhase = 'failed';
           lastError = { message: '语音模型预加载失败：' + String(e && e.message || e) };
           return false;
         }

@@ -504,7 +504,12 @@
       refreshHotwords = () => {
         const ok = VOICE.setHotwords(collect());
         if (!ok) {
-          const msg = '识别引擎已在运行，语音词表这次不更新；改名对下令立即生效。';
+          const state = VOICE.hotwordState ? VOICE.hotwordState() : {};
+          const msg = state.phase === 'ready'
+            ? '语音词表无法在本局更新，改名后仍可用文字下令。'
+            : state.phase === 'failed'
+              ? '语音模型加载失败，可继续使用文字下令。'
+              : '语音模型正在准备，词表更新待确认。';
           try { UI.echo(msg); } catch (_) { }
           try { UI.voiceNote(msg); } catch (_) { }
         }

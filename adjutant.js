@@ -330,7 +330,7 @@
     }
     if (status === 'PARTIAL') return say(line, '得令，不过有人没照办。');
     if (!status) return say(line, '');          // 没有 status 的说明句
-    return say(line, '得令。');
+    return say(line, order.act && order.act.startsWith('已受令') ? '' : '得令。');
   }
   function tuneWhy(t) {
     return humanPlain(t).replace(/[。；;]\s*$/, '');
@@ -352,19 +352,21 @@
     '迎敌': '在赶人', '归位': '正回守位',
     '接敌暂停': '跟敌人顶住了、动不了', '接近目标': '正摸向目标',
     '接敌停步': '路上撞见敌人，站着打',
+    '转向接敌': '正转向敌人', '接近射界': '正接近射界',
+    '射界受阻': '射界受阻', '等待目击': '在等新目击',
     // 133：「跟随」改名「领军」，状态串也跟着改了；旧的两个键留着，防别的分支还写旧串。
     '集结': '正往一处靠', '领军': '跟着', '领军待命': '跟着',
     '跟随': '跟着', '跟随待命': '跟着', '溃退': '在溃散',
   };
   // 这些状态是"真的在动"；其余状态若还挂着 goal，说明令在却人没动——这才是
   //   "为什么没动"的答案，必须说清楚，不能报成"往北去"。
-  const ON_THE_MOVE = new Set(['移动', '推进', '推进行列', '接近目标', '撤退', '集结', '领军', '跟随']);
+  const ON_THE_MOVE = new Set(['移动', '推进', '推进行列', '接近目标', '接近射界', '转向接敌', '撤退', '集结', '领军', '跟随']);
   function reportLine(r) {
     const hpIdx = bandIdx(r.hp / r.maxHp, HP_BANDS);
     const moIdx = bandIdx(r.morale, MO_BANDS);
     let s = `${r.name}${STATE_WORD[r.state] || r.state}`;
     if (r.advancing) {
-      s += ON_THE_MOVE.has(r.state)
+      s += ['射界受阻','等待目击'].includes(r.state) ? `，原令目标为${r.advancing}` : ON_THE_MOVE.has(r.state)
         ? `，往${r.advancing}去`
         : `，令是往${r.advancing}去的，人却窝在原地`;
     }
@@ -408,7 +410,7 @@
   let acc = 0;               // 扫描累加
   let baselined = false;     // 开局先建基线：一上来不报"某队正在移动"这种废话
   const watch = new Map();   // 我方部队 id → {zone,hb,mb,routed}
-  const foeWatch = new Map();// 敌军 id → {mode,x,y}
+  const discovered = new Set();
   const baseWatch = new Map();// 本营 id → 是否还在原主手里（㊺）
   const siteWatch = new Map();// 营地 id → 上一拍的归属（54：五处各记各的）
   let resultSeen = null;
@@ -523,29 +525,6 @@
         });
       }
       if (baselined) {
-        if (prev.zone !== zone && zone === 'thin') {
-          const bear = bearingAt(u.x, u.y);
-          items.push({
-            sig: 'fogIn', unit: u,
-            make: list => {
-              const us = list.map(x => x.unit);
-              const screen = us.length === 1
-                ? `${us[0].name}进了${bear}的薄雾，我只看得见个大概。`
-                : `${us.map(x => x.name).join('、')}都进了薄雾，我只看得见个大概。`;
-              return utter('INTEL', `${grp(us)}进雾了。`, screen, { prio: 4, key: 'group:fogIn', units: us.map(x => x.id) });
-            },
-          });
-        } else if (prev.zone !== zone) {
-          items.push({
-            sig: 'fogOut', unit: u,
-            make: list => {
-              const us = list.map(x => x.unit);
-              return utter('INTEL', `${grp(us)}出雾了。`,
-                us.map(x => `${x.name}出了雾，重新看得清了。`).join('\n'),
-                { prio: 3, key: 'group:fogOut', units: us.map(x => x.id) });
-            },
-          });
-        }
         if (hb > prev.hb) {
           const pct = Math.round(u.hp / u.maxHp * 100);
           const word = bandWord(u.hp / u.maxHp, HP_BANDS);
@@ -555,7 +534,7 @@
               sig: 'cmdrHp:' + hb, unit: u,
               // 分带词本身已经带"只剩"（"只剩三成"），后面再接"只剩 30%"就是复读。
               make: () => utter('ALERT', `${u.name}${word}。`,
-                `${u.name}（全军主将）${word}，现在 ${pct}%。主将阵亡，这一局就完了。`,
+                `${u.name}（全军主将）${word}，现在 ${pct}%。`,
                 { key: 'alert:cmdr:hp:' + hb, units: [u.id] }),
             });
           } else {
@@ -612,42 +591,20 @@
       watch.set(u.id, { zone, hb, mb, routed: !!u.isRouted, hit: u.hp < u.maxHp });
     }
 
-    // 敌军：只在"看不看得见"这件事跳变时开口。看得见就说方位与距离，脱出就说最后一次在哪。
+    // 每局每个敌方实体只报告首次有目击依据的发现。
     const fs = S.enemyFogState();
-    for (const e of S.enemies) {
-      if (e.hp <= 0) continue;
-      const st = fs.get(e.id), prev = foeWatch.get(e.id);
-      if (st) {
-        if (baselined && (!prev || prev.mode !== st.mode)) {
-          if (st.mode === 'live') {
-            const d = spanAt(st.x, st.y), bear = bearingAt(st.x, st.y);
-            const seen = !!prev;
-            items.push({
-              make: () => utter('INTEL',
-                seen ? `${e.name}又露面了。` : `${e.name}露头了。`,
-                seen ? `${e.name}又露面了，${bear}${d != null ? `，约 ${d} 格` : ''}。`
-                     : `${e.name}冒头了——${bear}${d != null ? `，约 ${d} 格` : ''}。`,
-                { prio: seen ? 7 : 5, key: 'foe:' + e.id + ':live', firstSight: !seen }),
-            });
-          } else {
-            items.push({
-              make: () => utter('INTEL', `${e.name}脱出了。`,
-                `${e.name}从视野里脱出去了，往后只能猜。`,
-                { prio: 5, key: 'foe:' + e.id + ':gone' }),
-            });
-          }
-        }
-        foeWatch.set(e.id, { mode: st.mode, x: st.x, y: st.y });
-      } else if (prev) {
-        foeWatch.delete(e.id);
-        if (baselined) {
-          const where = prev.x != null ? `${bearingAt(prev.x, prev.y)}一带` : '原处';
-          items.push({
-            make: () => utter('INTEL', `${e.name}没影了。`,
-              `${e.name}彻底没影了，最后在${where}。`,
-              { prio: 4, key: 'foe:' + e.id + ':lost' }),
-          });
-        }
+    for (const [id,st] of fs) {
+      const e = S.enemies.find(x => x.id === id);
+      if (!e) continue;
+      if (st && st.mode === 'live' && !discovered.has(e.id)) {
+        discovered.add(e.id);
+        if (!baselined) continue;
+        const d = spanAt(st.x, st.y), bear = bearingAt(st.x, st.y);
+        items.push({
+          make: () => utter('INTEL', `发现${e.name}。`,
+            `发现${e.name}，${bear}${d != null ? `，约 ${d} 格` : ''}。`,
+            { prio: 5, key: 'foe:' + e.id + ':live', firstSight: true }),
+        });
       }
     }
 
@@ -673,7 +630,7 @@
         });
       } else if (why === 'sighted') {
         // 兵种只取 live/lagged 条目，且取离侦察部队最近的那支；只有 ghost 时只说"有动静"，不编兵种。
-        const seen = (ev.foes || []).filter(f => f && (f.mode === 'live' || f.mode === 'lagged') && f.type);
+        const seen = (ev.foes || []).filter(f => f && f.mode === 'live' && f.type);
         seen.sort((a, b) => Math.hypot(a.x - ev.x, a.y - ev.y) - Math.hypot(b.x - ev.x, b.y - ev.y));
         const kind = seen.length ? seen[0].type : null;
         const say = kind ? `${where}有敌人，看着像一队${kind}。` : `${where}有动静，看不清是什么。`;
@@ -765,7 +722,7 @@
     UI = handles && handles.ui || null;
   }
   function reset() {
-    watch.clear(); foeWatch.clear(); baseWatch.clear(); siteWatch.clear();
+    watch.clear(); discovered.clear(); baseWatch.clear(); siteWatch.clear();
     q.length = 0; baselined = false; resultSeen = null; cool = 0; acc = 0; dropLog.length = 0;
   }
 
@@ -850,7 +807,7 @@
   function reportFoe(rows) {
     cool = Math.max(cool, 0.9);
     dropLow();
-    const list = (rows || []).filter(r => r && r.mode);
+    const list = (rows || []).filter(r => r && ['live','lastKnown','lagged','ghost'].includes(r.mode));
     if (!list.length) return '一支敌军都没见着——要么他们还没过来，要么我们还没探到。';
     const where = r => {
       const bear = bearingAt(r.x, r.y), d = spanAt(r.x, r.y);
@@ -860,17 +817,16 @@
       ? `，还剩 ${Math.max(0, Math.round(r.hp / r.maxHp * 100))}%` : '';
     const lines = list.map(r => {
       if (r.mode === 'live') return `${r.name}在${where(r)}${pctOf(r)}。`;
-      if (r.mode === 'lagged') return `${r.name}：${Math.round(r.age)} 秒前在${where(r)}${pctOf(r)}，那之后没再看见。`;
-      return `${r.name}最后一次露头是 ${Math.round(r.age)} 秒前，在${where(r)}，现在不知道去哪了。`;
+      return `${r.name}最后目击于 ${Math.round(r.age || 0)} 秒前，在${where(r)}，当前位置未知。`;
     });
     const live = list.filter(r => r.mode === 'live').length;
     const gone = list.length - live;
-    const tail = gone ? `\n（${gone} 支只有旧消息；要看实时的，把主将带过去。）` : '';
+    const tail = gone ? `\n（${gone} 支只有旧消息。）` : '';
     return lines.join('\n') + tail;
   }
   function reportFoeU(rows) {
     const screen = reportFoe(rows);
-    const list = (rows || []).filter(r => r && r.mode);
+    const list = (rows || []).filter(r => r && ['live','lastKnown','lagged','ghost'].includes(r.mode));
     let text;
     if (!list.length) text = '还没见着敌军。';
     else {

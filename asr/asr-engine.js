@@ -99,6 +99,8 @@
 
         // ① emscripten 的 Module 必须先于胶水脚本存在
         const Module = window.Module = window.Module || {};
+        // Share the runtime across model-download retries. Never inject its glue twice.
+        if (!globalThis.__ASR_RUNTIME__) globalThis.__ASR_RUNTIME__ = (async () => {
         Module.noInitialRun = true;
         Module.locateFile = (f) => (f === opt.wasmFile ? opt.base + opt.wasmFile : f);
         Module.print = () => { };
@@ -114,22 +116,32 @@
         await script(opt.base + opt.apiJs);   // 提供 OfflineRecognizer
         const OR = window.OfflineRecognizer || (typeof OfflineRecognizer !== 'undefined' ? OfflineRecognizer : null);
         if (typeof OR !== 'function') throw new Error('wasm 绑定里没有 OfflineRecognizer（产物不匹配）');
+        return OR;
+        })();
+        const OR = await globalThis.__ASR_RUNTIME__;
 
         // ② 模型写进 wasm 的虚拟文件系统
         const createFile = Module.FS_createDataFile || Module['FS_createDataFile'];
         if (!createFile) throw new Error('wasm 未导出 FS 接口');
         const items = [model.paraformer, model.tokens];
         let doneBytes = 0;
+        const files = [];
         for (const f of items) {
-          const bytes = await fetchToFs(opt.modelDir + f, (got, total) => {
+          let bytes;
+          try { bytes = await fetchToFs(opt.modelDir + f, (got, total) => {
             // 分母至少要等于分子。GitHub Pages 对 .onnx 走 br 压缩，`content-length` 报的是压缩后的
             //   74.2MB，而 fetch 流出来的是解压后的 81.9MB —— 直接用该头当分母，进度会冲到 78/74 再回落。
             //   界面另有写死的 82MB 分母（voice_ui.js / intro.js），这里只保证「永远不超过分母」。
             setProgress({ state: 'downloading', file: f, loaded: doneBytes + got, total: doneBytes + Math.max(total || 0, got) });
-          });
+          }); } catch (e) {
+            // No files have been written yet, so this download can be retried safely.
+            e.asrDownloadRetry = true;
+            throw e;
+          }
           doneBytes += bytes.length;
-          createFile('/', f, bytes, true, true, true);
+          files.push([f, bytes]);
         }
+        for (const [f, bytes] of files) createFile('/', f, bytes, true, true, true);
         setProgress({ state: 'downloading', loaded: doneBytes, total: doneBytes });
 
         // ③ 建离线识别器。paraformer 一次吃整段音频，没有流式接口——这正是它不丢字的原因。
@@ -144,7 +156,13 @@
         return globalThis.__ASR_BOOT_REC__;
       })());
       loadPromise = boot.then((rec) => { recognizer = rec; return true; });
-      loadPromise.catch((e) => { setProgress({ state: 'error', error: String(e && e.message || e) }); });
+      loadPromise.catch((e) => {
+        setProgress({ state: 'error', error: String(e && e.message || e) });
+        if (e && e.asrDownloadRetry) {
+          loadPromise = null;
+          if (globalThis.__ASR_BOOT__ === boot) globalThis.__ASR_BOOT__ = null;
+        }
+      });
       return loadPromise;
     }
 

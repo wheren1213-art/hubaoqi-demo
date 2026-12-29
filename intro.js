@@ -48,6 +48,12 @@ globalThis.INTROWIRE = (function () {
     //   加了 🎤 之后一次 setLine 就把按钮从 DOM 里擦掉——点了没反应的第二种死法。
     const lineEl = document.getElementById('introVoiceLine') || document.getElementById('introVoice');
     const startBtn = document.getElementById('introStart');
+    const retryBtn = typeof document.createElement === 'function'
+      ? document.createElement('button') : { addEventListener() {} };
+    retryBtn.type = 'button';
+    retryBtn.textContent = '重试语音';
+    retryBtn.hidden = true;
+    if (startBtn && startBtn.parentNode) startBtn.parentNode.insertBefore(retryBtn, startBtn);
     const micBtn = document.getElementById('introMic');
     const micLabel = document.getElementById('introMicLabel');
     let open = true;
@@ -79,6 +85,7 @@ globalThis.INTROWIRE = (function () {
       if (prepPromise) return prepPromise;
       if (blocked) return Promise.resolve(false);
       setMic('arming', '加载中');
+      retryBtn.hidden = true;
       setStart('正在加载语音模型…', true);
       setLine('正在加载语音模型（约 94MB，只需第一次）…<br><span class="bad">请先别关页面</span>，进度会显示在这行。');
       prepPromise = (async () => {
@@ -87,19 +94,22 @@ globalThis.INTROWIRE = (function () {
         prepPromise = null; prepDone = true; ready = ok;
         if (micBtn) micBtn.disabled = !ok;
         if (ok) {
+          retryBtn.hidden = true;
           setMic('', '按住说');
           setStart(START_LABEL, false);
           setLine('✓ <b>语音已就绪</b>。按住下面的 🎤 说一句「报告」，松开就能看到识别结果。');
         } else {
+          retryBtn.hidden = false;
           setMic('error', '不可用');
           setStart('先不用语音，进局', false);
           setLine('<span class="bad">语音模型没加载成功</span>（网络或浏览器存储受限）。<br>' +
-                  '再点「下一步」可以重试；不想等就直接进局，打字下令一样能玩。');
+                  '可重试语音，也可直接进局，打字下令一样能玩。');
         }
         return ok;
       })();
       return prepPromise;
     };
+    retryBtn.addEventListener('click', () => { prep().catch(() => {}); });
 
     const close = () => {
       if (!open) return;

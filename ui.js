@@ -156,6 +156,7 @@
   const rushSeen = new Set();
   const contactMotions = new Map();
   const motionHits = new Map();
+  const visibleEnemies = new Set();
   let withdrawalMarks = [];
   // 157：id 是字符串，抖动的正弦需要一个稳定的数字种子（只做展示，不进任何判定）
   const idSeed = new Map();
@@ -307,11 +308,14 @@
 
   // 按坐标找回发出这一箭的部队（pushShot 只带 from/to，没带 id）。
   //   找回只为取兵位画齐射；命中与否仍只看 pushShot 传来的 hit，这里不判任何东西。
-  function unitNear(pt, team){
+  function unitNear(pt, team, visibility){
     let best=null,bd=Infinity;
     for(const u of S.allUnits){
       if(team&&u.team!==team)continue;
-      const d=Math.hypot((u.cx==null?u.x:u.cx)-pt.x,(u.cy==null?u.y:u.cy)-pt.y);
+      const st=u.team==='blue'?null:visibility?.get(u.id);
+      if(u.team!=='blue'&&st?.mode!=='live')continue;
+      const d=st?Math.hypot(st.x-pt.x,st.y-pt.y):
+        Math.hypot((u.cx==null?u.x:u.cx)-pt.x,(u.cy==null?u.y:u.cy)-pt.y);
       if(d<bd){bd=d;best=u;}
     }
     return bd<=2?best:null;
@@ -352,7 +356,7 @@
       const dist=Math.hypot(toX-fromX,toY-fromY);
       const key=`${s.from.x},${s.from.y}>${s.to.x},${s.to.y},${s.team}`;
       const n=5+Math.floor(hash01(key+'#n')*4);   // 5~8 支，一支也不掷骰子
-      const shooter=unitNear(origin,s.team), target=unitNear(s.to,s.team==='blue'?'red':'blue');
+      const shooter=unitNear(origin,s.team,visibility), target=unitNear(s.to,s.team==='blue'?'red':'blue',visibility);
       // 旧版伤害出口也会送来近战记录。只有可见弓兵的射击展开为飞箭。
       // 双方任一位置不可见时不画连接隐藏位置的轨迹。
       if(!shooter||shooter.type!=='弓兵')continue;
@@ -411,7 +415,7 @@
     return px < r.x - m || px > r.x + r.w + m || py < r.y - m || py > r.y + r.h + m;
   }
   // 画面外才拿快照；画面里返回 null，调用处照旧读实时那一套（单位自己／renderPos）
-  function lagView(u){ return (u && u.team === 'blue' && offScreen(u)) ? S.reported(u) : null; }
+  function lagView(u){ return null; }
   // 手上这份情报是不是旧的（画面外，且信使还没带回更新的）
   function staleNow(u){ const v = lagView(u); return !!v && v.stale > 0; }
   // 镜头跟主将：每帧画之前对一次（主将阵亡后落到地图中心，那时画面已经没有指挥意义）。
@@ -729,12 +733,7 @@
     unknown:{ line:'#9aa095', fill:'rgba(154,160,149,.14)',full:'rgba(154,160,149,.28)',mini:'#9aa095' },
   };
   function siteKnown(s){
-    const fog=S.getFog?S.getFog():null;
-    if(!fog)return false;
-    const x=s.x!=null?s.x:Math.round((Number(s.x1)+Number(s.x2))/2);
-    const y=s.y!=null?s.y:Math.round((Number(s.y1)+Number(s.y2))/2);
-    const k=x+','+y;
-    return !!((fog.clear&&fog.clear.has(k))||(fog.bright&&fog.bright.has(k)));
+    return false; // 没有营地情报接口时不推断归属。
   }
   // 一处营地此刻**可以给人看**的状态：known / holder（blue|red|null）/ progress(0..1) /
   //   pct（未持有 0..99，持有固定 100）/ state（unknown|mine|foe|progress|neutral）/ col（配色）。
@@ -1641,46 +1640,6 @@
   // 98（Q10）：四档 → 两档，**没有黑雾**。清晰档 alpha=0；薄雾档只压一层极淡的冷色，
   //   地形轮廓必须始终可读（LoL 能看见草丛、看不见里面的人）。
   //   敌情不靠这层遮罩——敌军画不画由 canSee/enemyFogState 决定，营地归属在薄雾下改中性色。
-  const FOG_LEVELS = [[10, 14, 12, 34]];   // 薄雾（唯一一档）
-  // SS = 每格几个纹素。双线性的过渡宽度恒等于**一个纹素**：
-  //   1 → 过渡有一整格（30px）宽，河、桥这种细结构会被抹成一片渐变，画面对不上焦；
-  //   2 → 过渡半格（14px），台阶的直角没了、细节还在；
-  //   65 改 3 → 过渡三分之一格（9px）。地形换成有机底图之后，14px 的方块明暗反而成了
-  //   全画面最"方"的东西，收窄到 9px 才不抢眼。
-  const FOG_SS = 3;
-  let fogCanvas = null, fogCtx = null, fogStamp = '', fogBuilds = 0;
-  function fogLayer() {
-    const stamp = `${S.COLS}x${S.ROWS}#${S.fogVersion}`;
-    if (fogCanvas && fogStamp === stamp) return fogCanvas;
-    const W = S.COLS * FOG_SS, H = S.ROWS * FOG_SS;
-    try {
-      if (!fogCanvas) {
-        fogCanvas = document.createElement('canvas');
-        fogCanvas.width = W; fogCanvas.height = H;
-        fogCtx = fogCanvas.getContext('2d');
-        if (!fogCtx) { fogCanvas = null; return null; }
-      }
-      const fog = S.getFog();
-      const img = fogCtx.createImageData(W, H);
-      if (!img || !img.data) { fogCanvas = null; return null; }
-      const d = img.data;
-      for (let y = 0; y < S.ROWS; y++) for (let x = 0; x < S.COLS; x++) {
-        const k = x + ',' + y;
-        const clear = (fog.clear && fog.clear.has(k)) || fog.bright.has(k);
-        // 窗外＝清晰地形、不铺薄雾（Q11）；窗内没被看见的格才落薄雾。
-        const c = clear ? null : fog.thin.has(k) ? FOG_LEVELS[0] : null;
-        if (!c) continue;                        // 明亮格：alpha 保持 0
-        for (let sy = 0; sy < FOG_SS; sy++) for (let sx = 0; sx < FOG_SS; sx++) {
-          const i = ((y * FOG_SS + sy) * W + (x * FOG_SS + sx)) * 4;
-          d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2]; d[i + 3] = c[3];
-        }
-      }
-      fogCtx.putImageData(img, 0, 0);
-      fogStamp = stamp; fogBuilds++;
-      return fogCanvas;
-    } catch (_) { fogCanvas = null; return null; }   // 兜底：任何一步失败都退回逐格画
-  }
-
   // ── 头顶标识（121）：兵种图标 + 部队名 ─────────────────────────
   // 为什么要它：八支部队都是一簇兵，光看形状分不出"哪支是骑兵"；名字只在右侧列表里有，
   //   而玩家盯的是战场。头顶挂一块小牌，扫一眼就知道谁是谁。
@@ -1809,6 +1768,7 @@
     ctx.restore();
   }
   function draw(){
+    if(mapOpen&&!document.hidden&&S.simTime-mapBaseAt>=0.25)paintMap();
     pickPainted.clear();
     tagQueue.length=0;
     withdrawalMarks = [];
@@ -1822,7 +1782,7 @@
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
-      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); bowRelease.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
+      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); visibleEnemies.clear(); bowRelease.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
     }
     // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
@@ -1866,36 +1826,20 @@
       ctx.strokeStyle='#d9534f';ctx.setLineDash([6,4]);
       ctx.beginPath();ctx.moveTo(Z.x1*S.TILE,0);ctx.lineTo(Z.x1*S.TILE,worldH());ctx.stroke();ctx.setLineDash([]);
     }
-    // 战争迷雾渲染（d11 数据）：明亮无遮罩 / 薄雾轻暗 / 已探索重暗 / 未探索近黑
-    {
-      const fl = fogLayer();
-      if (fl) {
-        // 双线性放大：一格的过渡把台阶抹成渐变。imageSmoothingEnabled 属于画布状态，
-        //   save/restore 会把它带回来（这里必须在 restore 之后才是逐格路径那种硬边）。
-        ctx.save();
-        ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(fl, 0, 0, fl.width, fl.height, 0, 0, S.COLS * S.TILE, S.ROWS * S.TILE);
-        ctx.restore();
-      } else {
-        // 兜底（node 桩 / 建不出小图时）：原来的逐格路径，硬边但功能不缺。
-        //   同级格攒成一条路径一次 fill()——逐格 fillRect 一旦相邻重叠，重叠处 alpha 会叠两次、边界更暗。
-        // 98（Q10）：兜底路径同样只有一档薄雾，没有"已探索压暗 / 未探索近黑"。
-        const fog = S.getFog(), P = .5, T = S.TILE;
-        const bucket = [];
-        for (let y = ty0; y <= ty1; y++) for (let x = tx0; x <= tx1; x++) {
-          const k = x + ',' + y;
-          if ((fog.clear && fog.clear.has(k)) || fog.bright.has(k)) continue;
-          if (fog.thin.has(k)) bucket.push(x, y);
-        }
-        if (bucket.length) {
-          ctx.beginPath();
-          for (let i = 0; i < bucket.length; i += 2) ctx.rect(bucket[i] * T - P, bucket[i + 1] * T - P, T + 2 * P, T + 2 * P);
-          ctx.fillStyle = 'rgba(10,14,12,.13)'; ctx.fill();
-        }
-      }
-    }
     drawCorpses();   // 163 ①：倒地兵画在地面之上、部队之下，世界坐标冻结
     const fogState=S.enemyFogState();   // 提前算：悬停高亮要判断"这一格上是不是敌军"
+    // 重新目视时建立命中基线，避免补播失视期间的命中。
+    const nowVisible=new Set();
+    for(const [id,st] of fogState){
+      if(st.mode!=='live')continue;
+      nowVisible.add(id);
+      if(!visibleEnemies.has(id)){
+        const u=S.targetById(id);
+        if(u){blowSeen.set(id,u.lastHitAt);hitSeen.set(id,u.lastHitAt);motionHits.set(id,u.lastHitAt);}
+      }
+    }
+    visibleEnemies.clear();
+    for(const id of nowVisible)visibleEnemies.add(id);
     const visibleUnit=u=>u&&u.hp>0&&(u.team==='blue'?!S.isStale(u):fogState.get(u.id)?.mode==='live');
     for(const [id,m] of contactMotions){
       if(!visibleUnit(S.targetById(id))||!visibleUnit(S.targetById(m.source))||fxT-m.t0>=200)contactMotions.delete(id);
@@ -2220,38 +2164,17 @@
       }
       if(!stale&&u.order==='DEFEND'&&u.hold){ctx.strokeStyle='#8fbf6a';ctx.strokeRect(u.hold.x*S.TILE+3,u.hold.y*S.TILE+3,14,14);}
     }
-    // 薄雾区里的敌军（只有友军看见）：位置与状态是滞后的，画成半透明 + 沙漏
-    {
-      for(const [id,st] of fogState){
-        if(st.mode!=='lagged')continue;
-        const ax=(st.x+.5)*S.TILE,ay=(st.y+.5)*S.TILE,e=S.enemies.find(x=>x.id===id);
-        ctx.globalAlpha=.72;
-        // 敌军同样是"一簇单位"：统一表现，否则只有我方像军队、敌方还是棋子
-        // 67：队形名不再随情报滞后（快照里没有它了）——兵位动画一直是实时的，
-        //   只有模板名曾滞后 2 秒，两者本来就不一致；现在读的是它当下的样子。
-        const view={hp:st.hp!=null?st.hp:1,maxHp:st.maxHp||1,leader:null};
-        drawCluster(e,ax,ay,view);
-        const bb=TROOP.troopBounds(e,ax,ay,view), bw=Math.max(15,bb.x1-bb.x0), bx=(bb.x0+bb.x1)/2-bw/2;
-        if(st.maxHp){ctx.fillStyle='#211d1b';ctx.fillRect(bx-.5,bb.y0-6.6,bw+.9,2.6);ctx.fillStyle='#d77861';ctx.fillRect(bx,bb.y0-6.1,bw*(st.hp/st.maxHp),1.6);}
-        ctx.globalAlpha=1;
-        // 121：滞后的敌军也挂名牌——玩家要判断"这是不是刚才那支"，名字比颜色有用。
-        // 滞后情报不参与当前名牌排布。
-        ctx.strokeStyle='#9fb2c8';ctx.setLineDash([2,2]);ctx.strokeRect(bb.x0-1.2,bb.y0-1.2,bb.x1-bb.x0+2.4,bb.y1-bb.y0+2.4);ctx.setLineDash([]);
-        ctx.fillStyle='#9fb2c8';ctx.font=`${7/cam.zoom}px sans-serif`;ctx.fillText('⧗',bb.x1-8,bb.y0-9);
-      }
-    }
     // 敌军残影（薄雾区）：灰色半透明方块 + ?，位置=最后目击点
     {
       const fogState=S.enemyFogState();
       for(const [id,st] of fogState){
         if(st.mode!=='ghost')continue;
-        const px=st.x*S.TILE,py=st.y*S.TILE;
-        const e=S.enemies.find(x=>x.id===id);
+        const px=(st.x+.5)*S.TILE-10,py=(st.y+.5)*S.TILE-10;
         ctx.globalAlpha=Math.max(.25,1-st.age/S.FOG.ghostTTL);
         ctx.fillStyle='#8a8f8a';ctx.fillRect(px+4,py+4,12,12);
         ctx.fillStyle='#f1edcf';ctx.fillRect(px+7,py+7,6,6);
         ctx.globalAlpha=1;
-        ctx.fillStyle='#c7caba';ctx.font=`${9/cam.zoom}px sans-serif`;ctx.fillText('?',px+15,py+8);
+        ctx.fillStyle='#c7caba';ctx.font=`${9/cam.zoom}px sans-serif`;ctx.fillText('? '+id+' · '+Math.floor(st.age)+'s',px+15,py+8);
       }
     }
     // 独立事件保留同一步的多次冲锋，普通受击字段可能已被后续命中覆盖。
@@ -2492,26 +2415,9 @@
     mctx.clearRect(0,0,W,H);
     // 98（Q10/Q11）：小地图也守两档，**不要全黑的迷雾**（上司特别补的那条）。
     //   它画的是全图军图，地形轮廓始终可见；只有敌情信息受视野约束。
-    const fog=S.getFog(), STEP=2;
+
     const mc=miniTerrain();
     if(mc)mctx.drawImage(mc,0,0);
-    // 薄雾攒成一条路径一次填（和主视图同一手法）：逐块换 fillStyle 是这里最贵的部分。
-    {
-      const bucket=[];
-      for(let y=0;y<S.ROWS;y+=STEP)for(let x=0;x<S.COLS;x+=STEP){
-        const k=x+','+y;
-        if((fog.clear&&fog.clear.has(k))||fog.bright.has(k))continue;
-        if(fog.thin.has(k))bucket.push(x,y);
-      }
-      if(bucket.length){
-        mctx.beginPath();
-        for(let i=0;i<bucket.length;i+=2){
-          const bx=Math.floor(bucket[i]*cw),by=Math.floor(bucket[i+1]*ch);
-          mctx.rect(bx,by,Math.ceil(cw*STEP),Math.ceil(ch*STEP));
-        }
-        mctx.fillStyle='rgba(10,14,12,.13)';mctx.fill();
-      }
-    }
     // 三处目标点在小地图上也要能看见：营地（按可展示状态染色）+ 双方本营（按归属染色）
     // U1c：统一走 siteView——未探明用中性灰（#9aa095），已知未持中性的黄，我方蓝、敌方红；
     //   失视的营地不再按真值染色（旧写法只在这里门控过，其余四处会泄露敌占）。
@@ -2572,10 +2478,16 @@
       if(!hit){hit=[];clusters.push(hit);}
       hit.push(u);
     }
+    for(const [id,st] of fs){
+      if(st.mode!=='ghost')continue;
+      mctx.strokeStyle='#c7caba';mctx.lineWidth=1;
+      mctx.strokeRect(st.x*cw-2,st.y*ch-2,4,4);
+    }
     for(const u of S.allUnits){
       if(u.hp<=0||u.team==='blue')continue;
       const st=fs.get(u.id);if(!st)continue;
-      mctx.globalAlpha=st.mode==='live'?1:.6;mctx.fillStyle=u.color;
+      if(st.mode!=='live')continue;
+      mctx.globalAlpha=1;mctx.fillStyle=u.color;
       mctx.fillRect(st.x*cw-enemyDot/2,st.y*ch-enemyDot/2,enemyDot,enemyDot);
       mctx.globalAlpha=1;
     }
@@ -2684,6 +2596,10 @@
     }
     try{
       const fs=S.enemyFogState?S.enemyFogState():null;
+      if(fs)for(const [id,st] of fs){
+        if(st.mode==='ghost'&&Math.hypot(st.x-x,st.y-y)<=0.9)
+          return {name:id,note:`敌军旧情报 · ${Math.floor(st.age)} 秒前目击`};
+      }
       for(const e of (S.enemies||[])){
         if(!fs||e.hp<=0)continue;
         const st=fs.get(e.id);
@@ -2740,23 +2656,6 @@
         g.fillRect(mapOX+x*mapS,mapOY+y*mapS,Math.ceil(mapS),Math.ceil(mapS));
       }
     }
-    // 薄雾：与小地图同口径——地形始终可见，只压一层淡淡的"没亲眼看过"
-    const fog=S.getFog();
-    if(fog&&fog.thin&&fog.bright){
-      const STEP=2,bucket=[];
-      for(let y=0;y<S.ROWS;y+=STEP)for(let x=0;x<S.COLS;x+=STEP){
-        const k=x+','+y;
-        if((fog.clear&&fog.clear.has(k))||fog.bright.has(k))continue;
-        if(fog.thin.has(k))bucket.push(x,y);
-      }
-      if(bucket.length){
-        g.beginPath();
-        for(let i=0;i<bucket.length;i+=2){
-          g.rect(mapOX+bucket[i]*mapS,mapOY+bucket[i+1]*mapS,Math.ceil(mapS*STEP),Math.ceil(mapS*STEP));
-        }
-        g.fillStyle='rgba(10,14,12,.13)';g.fill();
-      }
-    }
     // 地名标签占位表：营地/本营/桥先占，部队名字后画时要避开它们，
     //   否则开局那八支的名字会盖在"我军本营"上（真机截图里发生过）。
     const nameBoxes=[];
@@ -2791,13 +2690,18 @@
     }
     // 单位：友军按 reported（小地图同一条规矩，看到的不是上帝视角），敌军按迷雾档
     const fs=S.enemyFogState();
+    for(const [,st] of fs){
+      if(st.mode!=='ghost')continue;
+      g.strokeStyle='#c7caba';g.lineWidth=1;
+      g.strokeRect(mapOX+st.x*mapS-3,mapOY+st.y*mapS-3,6,6);
+    }
     // 名字只给友军。但开局八支挤在一处，全画会叠成一团墨——先到先得，
     //   与已画标签相交就跳过（圆点照画，鼠标移上去仍能看全）。
     for(const u of S.allUnits){
       if(u.hp<=0)continue;
       if(u.team!=='blue'){
         const st=fs.get(u.id);
-        if(!st||st.mode==='ghost')continue;      // 残影是旧位置，不往全图上画
+        if(!st||st.mode!=='live')continue;      // 残影是旧位置，不往全图上画
         g.globalAlpha=st.mode==='live'?1:.55;
         g.fillStyle='#d77861';g.beginPath();g.arc(mapOX+st.x*mapS,mapOY+st.y*mapS,3,0,Math.PI*2);g.fill();
         g.globalAlpha=1;
@@ -2854,11 +2758,15 @@
 
   function paintMap(){
     if(!mapG)return;
-    if(!mapBase||S.simTime-mapBaseAt>0.5){buildMapBase();mapBaseAt=S.simTime;}
+    if(!mapBase||S.simTime<mapBaseAt||S.simTime-mapBaseAt>=0.25){buildMapBase();mapBaseAt=S.simTime;}
     mapG.setTransform(1,0,0,1,0,0);
     mapG.clearRect(0,0,mapCv.width||960,mapCv.height||720);
     mapG.drawImage(mapBase,0,0);
     if(mapHover){
+      const info=mapInfoAt(mapHover.x,mapHover.y);
+      if(mapTipEl&&info){
+        mapTipEl.innerHTML=`<b>${escHtml(info.name)}</b>`+(info.note? ` <small>${escHtml(info.note)}</small>`:'');
+      }
       const x=mapOX+mapHover.x*mapS,y=mapOY+mapHover.y*mapS;
       mapG.strokeStyle='rgba(240,220,131,.95)';mapG.lineWidth=2;
       mapG.strokeRect(x+0.5,y+0.5,Math.max(3,mapS-1),Math.max(3,mapS-1));
@@ -3097,7 +3005,7 @@
   function pickEnemyAt(wx,wy,fogNow){
     let best=null,bestD=Infinity;
     for(const [id,st] of fogNow){
-      if(st.mode==='ghost')continue;
+      if(st.mode!=='live')continue;
       const e=S.enemies.find(x=>x.id===id&&x.hp>0);
       if(!e)continue;
       const d=nearestMan(e,st.mode,wx,wy);
@@ -3131,11 +3039,16 @@
       // 点敌军就是打它——不再要求先切到"攻击"模式。看见谁想打，点下去就该开打。
       if(liveSelection().length){
         S.orderAttackGroup(selection,enemy);
-        if(fogNow.get(enemy.id).mode==='lagged')show(`按${S.FOG.lag.toFixed(1)} 秒前的情报打过去了——敌军可能已经挪了位置，注意看着。`);
         flush();refresh();
       }
       else show(`发现${enemy.name}，但手上没有能受令的部队（主将已阵亡或正在溃退）。其它部队仍可用文字命令调动。`);
       return;
+    }
+    for(const [id,st] of fogNow){
+      if(st.mode==='ghost'&&Math.hypot(wp.x-(st.x+.5)*S.TILE,wp.y-(st.y+.5)*S.TILE)<=S.TILE*.6){
+        show(`${id} · 敌军旧情报，${Math.floor(st.age)} 秒前目击`);
+        return;
+      }
     }
     const live=liveSelection();
     if(!live.length){show(selection.length?'主将已阵亡或正在溃退，鼠标暂时没有可指挥的部队。':'主将已阵亡：鼠标没有直属部队了，其它部队仍可用文字命令调动。');return;}
@@ -3449,6 +3362,10 @@
     // 开屏列表示例（桌面/手机同一句，按当前地图填）
     const setT=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t;};
     setT('introExDesk',ex.ex);
+    if(S.commander){
+      const others=S.units.filter(u=>u!==S.commander&&u.hp>0).length;
+      setT('introAuthority',`鼠标直接指挥${S.commander.name}本部；其余 ${others} 支分队可文字或语音点名下令。`);
+    }
     setT('introExMob',ex.ex);
     // 开屏同屏简报（U1b）：地图身份（生成图没有本局任务块，这里补上）+ 示例 + 手控边界。
     //   单独一块 #introBrief，不去改 main.js 写的 #introGoal（main 在 UI.boot 之后才填它）。
@@ -3557,7 +3474,7 @@
     //   不返回它，飘字会卡在半空、呼吸框会冻住（重绘是按 dirty 标志来的）。
     // 160 U3：箭在飞也算"还有东西在动"，否则两帧之间箭会冻在半空（同一个坑，见 README ⑤）。
     terrain3D:()=>land?{...land.stats,ink:!!ink?.ready}:null,
-    fxBusy:()=>!!(land?.stats.ready&&(sceneryDirty||(!reducedMotion&&land.stats.water&&S.simTime-lastWater>.074)))||
+    fxBusy:()=>!!(mapOpen&&!document.hidden&&S.simTime-mapBaseAt>=0.25)||!!(land?.stats.ready&&(sceneryDirty||(!reducedMotion&&land.stats.water&&S.simTime-lastWater>.074)))||
       (!!ink?.ready!==lastInk)||blows.length>0||floaters.length>0||arrows.length>0||stuckArrows.length>0||S.allUnits.some(u=>u.hp>0&&S.isEngaged(u)),
     withdrawalMarks:()=>withdrawalMarks.slice(),
     arrowDraws:()=>arrowDraws.map(a=>({...a})),

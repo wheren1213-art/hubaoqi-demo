@@ -60,17 +60,16 @@
     seen[kind][uid] = now;
   }
 
-  // 不泄密：看不见的敌军零声音。只读 SIM.reported / SIM.isStale，不另算一套。
-  // 己方（blue）与中立按回报看；敌军只有被回报且非 stale 才出声。
+  // 敌军仅在团队当步真实目视时可定位。旧情报和镜头不授权起音。
   function audible(SIM, u) {
-    if (!u || u.hp <= 0) return false;
+    if (!u) return false;
     const team = u.team;
-    if (team !== 'red') return true;
+    if (team !== 'red') return u.hp > 0;
     try {
-      if (!SIM.reported || !SIM.reported(u)) return false;
-      if (SIM.isStale && SIM.isStale(u)) return false;
+      return !!(SIM && typeof SIM.canSee === 'function' &&
+        (SIM.allUnits || SIM.units || []).some(a =>
+          a && a.team === 'blue' && a.hp > 0 && SIM.canSee(a, u)) && u.hp > 0);
     } catch (_) { return false; }
-    return true;
   }
 
   // 距离衰减：到主将越远越轻，超过 MAX_DIST 静音。
