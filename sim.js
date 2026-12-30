@@ -998,11 +998,41 @@
   //   按包围盒禁，西岸那道向东鼓出去的河湾会被一起禁掉，部队在自家岸边走不动；
   //   按包围盒放宽，禁令又会漏掉东岸的一部分。所以禁区改成**带判定函数的对象**：
   //   `test(x,y)` 逐格问"这一格是不是在河的对面"。矩形字段留着只为兼容旧读法，不参与判定。
-  function forbidFarSide(team) {
+  // 固定关卡的 bank:'one' 有意把地名和攻守判定放在同一岸。
+  // 禁渡单独按陆路连通域判定，允许绕过河源，封桥、浅滩和渡口。四邻域
+  // 与寻路禁止斜穿两个水格之间的角一致。静态地形仅在第一次禁渡时标记。
+  let dryLabels=null;
+  function dryRegion(x,y){
+    if(!dryLabels){
+      const labels=new Int32Array(COLS*ROWS), q=new Int32Array(labels.length);
+      const dry=(a,b)=>walkableTile(a,b)&&!CROSSABLE(tileBase(a,b));
+      let label=0,n=0;
+      function mark(a,b){
+        const i=b*COLS+a;
+        if(!inside(a,b)||labels[i]||!dry(a,b))return;
+        labels[i]=label;q[n++]=i;
+      }
+      for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+        if(labels[y*COLS+x]||!dry(x,y))continue;
+        ++label;n=0;mark(x,y);
+        for(let i=0;i<n;i++){
+          const a=q[i]%COLS,b=Math.floor(q[i]/COLS);
+          mark(a-1,b);mark(a+1,b);mark(a,b-1);mark(a,b+1);
+        }
+      }
+      dryLabels=labels;
+    }
+    return inside(x,y)?dryLabels[y*COLS+x]:0;
+  }
+  function forbidFarSide(team,unit) {
     const home = homeSideOf(team);
+    const entry=unit&&(unit._crossTrail?.[0]||unit);
+    const region=WORLD.bank==='one'&&entry?dryRegion(Math.round(entry.x),Math.round(entry.y)):0;
     return {
       kind: 'riverBan', side: home,
-      test: (x, y) => bankOfPoint(x, y) !== home,
+      test: (x, y) => WORLD.bank==='one'
+        ? (region?dryRegion(Math.round(x),Math.round(y))!==region:CROSSABLE(tileBase(Math.round(x),Math.round(y))))
+        : bankOfPoint(x, y) !== home,
       x1: 0, y1: 0, x2: COLS - 1, y2: ROWS - 1,
     };
   }
@@ -1144,6 +1174,7 @@
   function isStale(u) { const v = reported(u); return !!v && v.stale > 0; }
   // 实体层：敌军 live（主将亲见）/ lagged（只有友军看见，位置与状态滞后）/ ghost（残影：最后目击点）
   const teamSightings=new Map();
+  const confirmedDefeats=new Set(); // 我方实际击倒的目标。失视、残影消失都不算战果。
   function teamSees(e){return !!e&&e.hp>0&&units.some(u=>u.hp>0&&S_canSee(u,e));}
   function recordTeamSightings(){
     for(const e of enemies)if(teamSees(e))teamSightings.set(e.id,{x:e.x,y:e.y,t:simTime});
@@ -1838,10 +1869,20 @@
   // **启发式恒为 0（Dijkstra），不是偷懒**：原来是"所有落点各算一次代价，取最小"，
   //   带方向的启发式会让 A* 在**先碰到**的那个落点上停住，那不等于最便宜的那个
   //   —— 换上去就是行为变化，这一轮只该修性能。全图最多 19200 格，小顶堆翻一遍是毫秒级。
-  function searchPath(unit,sx,sy,isGoal,zone){
+  function searchPath(unit,sx,sy,isGoal,zone,goalHint,terrainOnly=false){
     if(!inside(sx,sy)) return null;
+    // 仅在夺守已经确定单个落点时使用八向距离下界。多目标仍按原代价从近到远展开。
+    // 这里每次只对当前同步搜索记一次阻挡快照，帧间、队间、军令间都不复用。
+    const fastest=goalHint?Math.max(1,...Object.values(SPEED)):1;
+    const density=goalHint&&!terrainOnly?new Uint8Array(COLS*ROWS):null;
+    if(density)for(const u of allUnits){
+      if(u===unit||u.hp<=0)continue;
+      const cell=Math.round(u.y)*COLS+Math.round(u.x);
+      density[cell]=u.team!==unit.team?OVERLAP.CAP:Math.min(OVERLAP.CAP,density[cell]+1);
+    }
+    const blocked=terrainOnly?()=>false:density?(x,y)=>density[y*COLS+x]>=OVERLAP.CAP:(x,y)=>occupied(x,y,unit);
     if(isGoal(sx,sy)) return [];                     // 原地就已经合格：空路径＝不用走
-    const inZone=(x,y)=>!zone||(x>=zone.x1&&x<=zone.x2&&y>=zone.y1&&y<=zone.y2);
+    const inZone=zone?.allow||((x,y)=>!zone||(x>=zone.x1&&x<=zone.x2&&y>=zone.y1&&y<=zone.y2));
     const open=[{x:sx,y:sy,g:0,f:0,parent:null}], best=new Map([[key(sx,sy),0]]), closed=new Set();
     // 2026-11-03（81）：**这条循环以前会让主线程卡死**。
     //   原来是每轮 `open.sort()` 取最小。目标是"取 f 最小的那个"，排序是杀鸡用牛刀；
@@ -1875,21 +1916,27 @@
         if(!inZone(x,y))continue;
         // 落点之外一律不许踩进有人的格子（同队没挤满 CAP 的除外，blockedFor 会放行）。
         // 终点也一样受这条约束：想站上别人的位置，本来就不该有路。
-        if(!Number.isFinite(cost)||closed.has(nk)||occupied(x,y,unit)) continue;
+        if(!Number.isFinite(cost)||closed.has(nk)||blocked(x,y)) continue;
         const diagonal=dx!==0&&dy!==0;
+        if(diagonal&&zone?.allow&&(!inZone(node.x+dx,node.y)||!inZone(node.x,node.y+dy)))continue;
         // Do not allow diagonal corner cutting through an impassable or occupied tile.
-        if(diagonal&&(!Number.isFinite(tileCost(unit,node.x+dx,node.y))||!Number.isFinite(tileCost(unit,node.x,node.y+dy))||occupied(node.x+dx,node.y,unit)||occupied(node.x,node.y+dy,unit)))continue;
+        if(diagonal&&(!Number.isFinite(tileCost(unit,node.x+dx,node.y))||!Number.isFinite(tileCost(unit,node.x,node.y+dy))||blocked(node.x+dx,node.y)||blocked(node.x,node.y+dy)))continue;
         const stepLength=diagonal?Math.SQRT2:1;
         const g=node.g+stepLength*cost;if(g>=(best.get(nk)??Infinity))continue;best.set(nk,g);
-        push({x,y,g,f:g,parent:node});
+        let f=g;
+        if(goalHint){
+          const a=Math.abs(goalHint.x-x),b=Math.abs(goalHint.y-y);
+          f+=(Math.max(a,b)+(Math.SQRT2-1)*Math.min(a,b))/fastest;
+        }
+        push({x,y,g,f,parent:node});
       }
     }
     return null;
   }
   // 单目标入口（原来那个 findPath，签名与语义一字未改，测试和别的层照旧）
-  function findPath(unit,sx,sy,tx,ty,zone){
+  function findPath(unit,sx,sy,tx,ty,zone,useHint=false){
     if(!inside(tx,ty)||!Number.isFinite(tileCost(unit,tx,ty))||occupied(tx,ty,unit)) return null;
-    return searchPath(unit,sx,sy,(x,y)=>x===tx&&y===ty,zone);
+    return searchPath(unit,sx,sy,(x,y)=>x===tx&&y===ty,zone,useHint?{x:tx,y:ty}:null);
   }
   function targetById(id){return allUnits.find(u=>u.id===id&&u.hp>0)||null;}
   // 98/104：距离是**连续量**——有 `cx/cy` 的对象按连续坐标算，纯格点 `{x,y}` 按格心算。
@@ -2084,6 +2131,8 @@
   function moraleWord(m){return m>=75?'高昂':m>=50?'稳定':m>=30?'动摇':'濒溃';}
   function startRout(unit){
     if(unit.hp<=0||unit.isRouted)return;unit.isRouted=true;unit._attackOrderTargetId=null;unit.targetId=null;unit.attackTimer=0;unit.order=null;unit.goal=null;unit.state='溃退';   // 103：不写坐标，位置留在原处
+    unit._post=null;        // 重整后不能沿用溃退前的驻营或接防军令。
+    markOrderChange(unit);
     unit.stance='LOOSE';   // 109：溃退强制未列阵（优先级最高），精力开始回复
     const path=findSafePath(unit);unit.path=path||[];
     // 一支部队溃退会带崩身边友军；这里直接扣减，避免连锁递归无限展开
@@ -2171,14 +2220,24 @@
       // 下达约束即停止当前行动：旧路径是约束生效前算好的，不取消就会继续走进禁区
       for(const u of live){
         acceptUnitAction(u,'禁渡已停止当前行动');followDetach(u);
-        u.avoid=forbidFarSide(u.team);u.order=null;u.path=[];u.targetId=null;u.goal=null;
+        u.avoid=forbidFarSide(u.team,u);u.order=null;u.path=[];u.targetId=null;u.goal=null;
+        u.rallyId=null;u.syncId=null;
         u.hold=null;u.charge=null;u.breakout=false;u.spd=0;u.state='待命';n++;
+        if(CROSSABLE(tileBase(u.x,u.y))){
+          // 从入桥端原路退清，绝不给通用寻路放开禁行格。无来路或出口被堵就停下。
+          const back=u._crossTrail?.slice().reverse();
+          if(back?.length&&back.every(p=>!occupied(p.x,p.y,u))){
+            u.order='MOVE';u.path=back;u.state='退回桥头';
+          }else u.state='退路受阻';
+        }
       }
-      toast(`${live.map(u=>u.name).join('、')}受命不得过河：已停止当前行动，只在西岸活动；说"可以过河"解除。`);
+      const clearing=live.filter(u=>u.state==='退回桥头').length, stuck=live.filter(u=>u.state==='退路受阻').length;
+      toast(`${live.map(u=>u.name).join('、')}受命不得过河，原行动已停。${clearing?clearing+'队沿来路退回。':''}${stuck?stuck+'队退路受阻，原地待命。':''}说"可以过河"解除。`);
     } else {
       for(const u of live)if(u.avoid){u.avoid=null;n++;}
       toast(n?`${n} 支部队解除过河限制。`:'没有部队受过河限制。');
     }
+    if(n)_reachCache.clear();
     return {n,acceptedIds};
   }
   // 活捉开关（97）。形状照 setRiverBan：改的是**部队身上的状态**，不碰位置和路径——
@@ -2354,11 +2413,26 @@
   }
   // 判定格同步：**唯一**把 cx/cy 折回 x/y 的地方。只许移动积分器在写完 cx/cy 之后调用。
   //   散到别处写 x/y 就等于又开了一本账（103 的教训：位置一旦有两个来源，就会有人写错那一个）。
-  function syncCell(u){u.x=Math.round(u.cx);u.y=Math.round(u.cy);}
+  function syncCell(u){
+    const x=Math.round(u.cx),y=Math.round(u.cy);
+    if(x===u.x&&y===u.y)return;
+    if(CROSSABLE(tileBase(x,y))){
+      if(!CROSSABLE(tileBase(u.x,u.y)))u._crossTrail=[];
+      const trail=u._crossTrail;
+      if(trail){
+        const i=trail.findIndex(p=>p.x===x&&p.y===y);
+        if(i>=0)trail.length=i;
+        else trail.push({x:u.x,y:u.y});
+      }
+    }else u._crossTrail=null;
+    if(u._post?.via)viaStep(u._post.via,u.x,u.y,x,y);
+    u.x=x;u.y=y;
+  }
   // 外部搬兵的唯一入口（测试摆位、剧本增援、探针）。**只写 u.x/u.y 不算搬兵**：
   //   104 起 x/y 是派生量，只改它等于只改判定格——成像还留在原地、distance 也还按 cx 算，
   //   "贴到脸上其实没贴到"。渲染快照一并搬走，否则下一帧会从旧位置插值滑过来。
   function teleport(u,x,y){
+    u._crossTrail=null; // 剧本搬兵不继承旧桥的来路
     u.cx=x;u.cy=y;u.x=Math.round(x);u.y=Math.round(y);
     u._rx0=u.cx;u._ry0=u.cy;
     // 156：搬兵是断点，不是"走出去的"。旧的"刚在亮区里"记录不作数，否则被搬出亮区后
@@ -2462,7 +2536,8 @@
     }
     return null;
   }
-  function orderDefend(unit,x,y){
+  function orderDefend(unit,x,y,silent=false){
+    if(arguments.length===1){x=sxOf(unit);y=syOf(unit);} // 当次掩护结束，就地警戒
     // 目标就是脚下这一格：不必寻路。这不只是省一次 A*——"原地驻守"最常见的失败
     //   恰在这里：同格的另一支部队（或半格站位取整到同一格）会让 findPath 判"目标格被占"，
     //   于是"就地驻守"回一句"无法到达"，人被留在原来的命令里（73 探针实测）。
@@ -2476,7 +2551,7 @@
     unit.path=path;unit.targetId=null;unit.order='DEFEND';unit.hold={x,y,r:HOLD.R};
     unit.holdWalk=null;unit.holdTick=0;
     unit.state=path.length?'移动':'驻守';
-    toast(path.length?`${unit.name}前往第 ${x+1} 列、第 ${y+1} 行并驻守。`:`${unit.name}就地驻守，攻击进入射程的敌军。`);
+    if(!silent)toast(path.length?`${unit.name}前往第 ${x+1} 列、第 ${y+1} 行并驻守。`:`${unit.name}就地驻守，攻击进入射程的敌军。`);
     return true;
   }
   function orderRetreat(unit,silent){
@@ -3233,7 +3308,251 @@
       if(findPath(u,sxOf(u),syOf(u),c.x,c.y)!==null)return {x:c.x,y:c.y};
     return null;
   }
-  function ringPositions(list,center){
+  // 持续合围单独使用近战围位和弓兵射位。旧的一次合围仍由下面的原分配处理。
+  // 受令只能是同一将领的完整三队。目标是否可见只由这三队决定。
+  const RING_LIMIT={start:18,reach:22,drift:14,interval:1.2,shift:2};
+  const ringPoint=u=>({x:contX(u),y:contY(u)});
+  function ringTeam(leaderId,ids,existing=false){
+    if(!Array.isArray(ids)||ids.length!==3||new Set(ids).size!==3||!ids.includes(leaderId))return null;
+    const list=ids.map(id=>units.find(u=>u.id===id)),head=list.find(u=>u?.id===leaderId);
+    if(!head?.leader||head.leader.alive===false||!head.group||list.some(u=>!u||u===commander||
+      u.group!==head.group||u.hp<=0||u.isRouted||u.following||u.charge||u.holdFire||u._taskCoverId||
+      (!existing&&(u._post||u.order&&!(u.order==='DEFEND'&&u.hold&&
+        (onPost(u)||u.holdWalk==='CHASE'||u.holdWalk==='BACK'))))))return null;
+    return list;
+  }
+  function ringEnemy(list,id){
+    const e=enemies.find(e=>e.id===id);
+    return e&&e.leader&&list.some(u=>canSee(u,e))?e:null;
+  }
+  function ringIssue(list,foe,r){
+    if(!foe)return '本部没有目视目标。';
+    if(foe.isRouted||foe.leader.alive===false)return '敌将已离阵。';
+    if(list.some(u=>!Number.isFinite(tileCost(u,u.x,u.y))))return '现有阵位在禁区内，不能就地合围。';
+    const bank=dryRegion(foe.x,foe.y);
+    if(!bank||list.some(u=>dryRegion(u.x,u.y)!==bank)||r&&bank!==r.bank)
+      return '必须与目标同岸，合围不越桥。';
+    if(!r&&list.some(u=>distance(u,foe)>RING_LIMIT.start))
+      return '分队距离目标过远，请先在同岸集结。';
+    if(r&&(distance(foe,r.origin)>RING_LIMIT.drift||
+      list.some(u=>distance(foe,r.starts[u.id])>RING_LIMIT.reach)))
+      return '目标已出本次合围范围。';
+    return '';
+  }
+  function ringTargets(leaderId,ids){
+    if(result)return [];
+    const list=ringTeam(leaderId,ids);
+    if(!list)return [];
+    const choices=[];
+    for(const e of enemies){
+      if(!e.leader||!ringEnemy(list,e.id)||e.isRouted||e.leader.alive===false)continue;
+      choices.push({id:e.id,name:e.leader.name,why:ringIssue(list,e)});
+    }
+    return choices;
+  }
+  const ringTau=2*Math.PI;
+  const ringAngle=(p,q)=>Math.atan2(contY(p)-contY(q),contX(p)-contX(q));
+  const ringDiff=(a,b)=>Math.acos(Math.max(-1,Math.min(1,Math.cos(a-b))));
+  const inRingRange=(u,e)=>distance(u,e)<=u.range+RANGE_EPS+REACH2&&canSee(u,e);
+  // 只有这个入口可批准弓兵在交火中换射位。与普通移动同样在写入新令前核验。
+  function ringSlideReady(u,foe){
+    return u.type==='弓兵'&&inRingRange(u,foe)&&willStand(u);
+  }
+  function ringGeometry(directions){
+    const sorted=directions.slice().sort((a,b)=>a-b);
+    let gap=ringTau,min=0;
+    if(sorted.length>1){
+      const widths=sorted.map((a,i)=>(sorted[i+1]??sorted[0]+ringTau)-a);
+      gap=Math.max(...widths);min=Math.min(...widths);
+    }
+    // 最大空扇区小于半圈，且各队方位有明确间隔。贴在一直线两边不能报合围。
+    return {gap:Math.round(gap*180/Math.PI),formed:sorted.length===3&&gap<=Math.PI-.08&&min>=Math.PI/6};
+  }
+  function ringSession(foeId,posts){
+    if(!Array.isArray(posts)||posts.length!==3||posts.some(p=>!p||!READ.postActive(p.id,p.orderId)))return null;
+    const r=units.find(u=>u.id===posts[0].id)?._post?.ring;
+    if(!r||r.foeId!==foeId)return null;
+    const list=ringTeam(r.leaderId,posts.map(p=>p.id),true);
+    if(!list||list.some(u=>u._post?.ring!==r||u.order!=='DEFEND'&&u.order!=='MOVE'))return null;
+    return {r,list,foe:ringEnemy(list,foeId)};
+  }
+  function ringState(foeId,posts){
+    const group=ringSession(foeId,posts);
+    if(!group)return null;
+    const {r,list,foe}=group;
+    const proof={...r.stats,replans:r.replans,paused:r.paused,seen:!!foe,confirmed:confirmedDefeats.has(foeId)};
+    if(!foe)return proof;
+    const angles=[],ready=[],engaged=[],pressed=[],bearings={};
+    for(const u of list){
+      bearings[u.id]=Math.round(ringAngle(u,foe)*180/Math.PI);
+      if(inRingRange(u,foe)){
+        angles.push(ringAngle(u,foe));
+        ready.push(u.id);
+      }
+      if(u.targetId===foeId&&ready.includes(u.id))engaged.push(u.id);
+      if(u.targetId&&u.targetId!==foeId){
+        const t=targetById(u.targetId);
+        if(t&&t.type!=='弓兵'&&inRingRange(u,t)&&distance(u,t)<=t.range+REACH2+RANGE_EPS)
+          pressed.push(u.id);
+      }
+    }
+    const why=ringIssue(list,foe,r);
+    const room=ringGeometry(angles);
+    const crowded=!r.shifted&&ready.length>=2&&list.some(u=>u.order!=='MOVE'&&ringSlideReady(u,foe));
+    const due=!why&&simTime+1e-9>=r.next&&
+      (r.paused||!room.formed&&(crowded||distance(foe,r.last)>=RING_LIMIT.shift));
+    return {...proof,ready,engaged,pressed,bearings,...room,why,due};
+  }
+  function ringPath(u,foe,angle,r,slide=false){
+    const current={x:sxOf(u),y:syOf(u)};
+    if(!slide&&inRingRange(u,foe))return {...current,path:[]};
+    const dangers=slide?enemies.filter(e=>e.hp>0&&!e.isRouted&&e.type!=='弓兵'&&canSee(u,e)):[];
+    const reach=u.range+REACH2,desired=reach-1,inside=p=>
+      dryRegion(p.x,p.y)===r.bank&&Number.isFinite(tileCost(u,p.x,p.y))&&
+      (!slide||distance(p,foe)>3.25&&dangers.every(e=>distance(p,e)>e.range+REACH2+.25))&&
+      distance(p,r.starts[u.id])<=RING_LIMIT.reach&&distance(p,r.origin)<=RING_LIMIT.drift+reach;
+    const cells=[];
+    for(let y=foe.y-reach;y<=foe.y+reach;y++)for(let x=foe.x-reach;x<=foe.x+reach;x++){
+      const p={x,y},d=distance(p,foe);
+      if(d>reach-.05||d<desired-.7||!inside(p)||!cellFree(x,y,u))continue;
+      const delta=ringDiff(ringAngle(p,foe),angle);
+      if(delta>Math.PI/4||d>losCap(x,y,foe.x,foe.y))continue;
+      cells.push({x,y,score:delta*4+Math.abs(d-desired)+distance(u,p)*.05});
+    }
+    cells.sort((a,b)=>a.score-b.score||a.y-b.y||a.x-b.x);
+    const zone={allow:(x,y)=>inside({x,y})};
+    // 近战队先去可交战范围外的同侧切入点，再接近目标。直接穿过正面会提前接敌停步。
+    // 这只规划路线，不解除途中接敌停步，也不为抢围位拉走已进入射程的队伍。
+    for(const p of cells.slice(0,4)){
+      if(u.type!=='弓兵'&&ringDiff(ringAngle(current,foe),angle)>.6&&distance(u,foe)>reach+.4){
+        const gate={x:Math.round(contX(foe)+Math.cos(angle)*(reach+1.5)),
+          y:Math.round(contY(foe)+Math.sin(angle)*(reach+1.5))};
+        if(inside(gate)){
+          const outer={allow:(x,y)=>inside({x,y})&&distance({x,y},foe)>reach+.25};
+          const a=findPath(u,current.x,current.y,gate.x,gate.y,outer,true);
+          const b=a&&findPath(u,gate.x,gate.y,p.x,p.y,zone,true);
+          if(b)return {x:p.x,y:p.y,path:a.concat(b)};
+        }
+      }
+      const path=findPath(u,current.x,current.y,p.x,p.y,zone,true);
+      if(path)return {x:p.x,y:p.y,path};
+    }
+    return null;
+  }
+  function ringRelief(list,foe,r){
+    const bow=list.find(u=>u.type==='弓兵');
+    if(!bow||!ringSlideReady(bow,foe)||distance(bow,foe)<=3.25)return null;
+    const fighters=list.filter(u=>u!==bow&&inRingRange(u,foe));
+    if(!fighters.length)return null;
+    const front=fighters[0],other=list.find(u=>u!==bow&&u!==front);
+    const axis=ringAngle(front,foe),turn=ringTau/3;
+    const a=ringAngle(other,foe),b=ringAngle(bow,foe);
+    const cost=sign=>ringDiff(b,axis-sign*turn)+ringDiff(a,axis+sign*turn);
+    const sign=cost(1)<=cost(-1)?1:-1;
+    const offset=Math.atan2(Math.sin(a-axis),Math.cos(a-axis));
+    if(fighters.length===2&&Math.abs(offset)<Math.PI/5)return null;
+    const angle=fighters.length===2?axis+offset/2+Math.PI:axis-sign*turn;
+    if(ringDiff(b,angle)<.42)return null;
+    const flank=ringPath(other,foe,axis+sign*turn,r);
+    const shift=flank&&ringPath(bow,foe,angle,r,true);
+    if(!shift||!shift.path.length)return null;
+    return [{unit:bow,...shift,shootMove:true},{unit:front,x:sxOf(front),y:syOf(front),path:[]},{unit:other,...flank}];
+  }
+  function movingRing(list,foe,r){
+    const moved=!r.last||distance(foe,r.last)>=RING_LIMIT.shift;
+    if(moved||!r.shifted){
+      const slots=ringRelief(list,foe,r);
+      if(slots)return slots;
+    }
+    const bow=list.find(u=>u.type==='弓兵')||list[0];
+    const wing=list.filter(u=>u!==bow);
+    const base=ringAngle(bow,foe),turn=ringTau/3;
+    const cost=sign=>wing.reduce((n,u,i)=>n+ringDiff(ringAngle(u,foe),base+sign*(i?-turn:turn)),0);
+    const first=r.side||((cost(1)<=cost(-1))?1:-1);
+    const back=ringPath(bow,foe,base,r);
+    if(!back)return [];
+    for(const sign of [first,-first]){
+      const a=ringPath(wing[0],foe,base+sign*turn,r);
+      const b=a&&ringPath(wing[1],foe,base-sign*turn,r);
+      if(!b)continue;
+      const slots=[{unit:bow,...back},{unit:wing[0],...a},{unit:wing[1],...b}];
+      if(slots.some((p,i)=>slots.slice(i+1).some(q=>q.x===p.x&&q.y===p.y)))continue;
+      r.side=sign;
+      return slots;
+    }
+    return [];
+  }
+  function assignRing(slots,r,foe,replan=false){
+    const gid=replan?r.id:++syncSeq;
+    r.id=gid;r.last=ringPoint(foe);r.next=simTime+RING_LIMIT.interval;r.paused=false;
+    if(replan)r.replans++;
+    const posts=[];
+    r.shifted=slots.some(({unit:u})=>ringSlideReady(u,foe))&&
+      slots.some(({unit:u})=>u.type!=='弓兵'&&inRingRange(u,foe));
+    for(const {unit:u,x,y,path,shootMove} of slots){
+      const role=u.type==='弓兵'?'ringBow':u.type==='骑兵'?'ringHorse':'ringFoot';
+      if(!replan)acceptUnitAction(u,'改为持续合围');
+      u._post={id:gid,ring:r,role};
+      u.hold={x,y,r:.5};u.holdWalk=null;u.holdTick=0;
+      u.syncId=null;u.rallyId=null;u.goal=null;
+      u.breakout=!!shootMove&&ringSlideReady(u,foe);u.order=u.breakout?'MOVE':'DEFEND';
+      u.path=path;
+      if(!u.targetId)u.state=path.length?'移动':'驻守';
+      if(!path.length)u.spd=0;
+      posts.push({id:u.id,orderId:gid,role});
+    }
+    return {n:posts.length,acceptedIds:posts.map(p=>p.id),posts};
+  }
+  function orderRing(leaderId,foeId,ids){
+    const fail=why=>({n:0,acceptedIds:[],posts:[],why});
+    const list=ringTeam(leaderId,ids);
+    if(!list||result)return fail('须由同一位将领率领三支可用分队，不能调走手控或另受令的部队。');
+    const foe=ringEnemy(list,foeId);
+    const why=ringIssue(list,foe);
+    if(why)return fail(why);
+    const r={leaderId,foeId,bank:dryRegion(foe.x,foe.y),origin:ringPoint(foe),replans:0,
+      starts:Object.fromEntries(list.map(u=>[u.id,ringPoint(u)])),
+      stats:{strikes:0,hits:0,loss:0,onTarget:0,damage:0}};
+    const slots=ringPositions(list,foe,r);
+    if(slots.length!==list.length)return fail('找不到三个同岸围位或通路，原令保留。');
+    return assignRing(slots,r,foe);
+  }
+  function updateRing(foeId,posts,action){
+    const group=ringSession(foeId,posts);
+    if(!group||result)return {ok:false,why:'原分队或军令已经变化。'};
+    const {list,foe,r}=group;
+    if(action==='wait'){
+      if(!r.paused){
+        for(const u of list){
+          u.path=[];u.hold={x:sxOf(u),y:syOf(u),r:.5};u.holdWalk=null;u.holdTick=0;u.spd=0;
+          u.order='DEFEND';u.breakout=false;
+          if(u.targetId===foeId)u.targetId=null;
+          if(!u.targetId)u.state='驻守';
+        }
+        r.paused=true;
+      }
+      return {ok:true};
+    }
+    if(action!=='adjust'||!ringState(foeId,posts)?.due)return {ok:false,why:'尚不符合重排条件。'};
+    const slots=ringPositions(list,foe,r);
+    if(slots.length!==list.length)return {ok:false,why:'新围位或通路不足。'};
+    assignRing(slots,r,foe,true);
+    return {ok:true};
+  }
+  // 到时、失视或有人改令，只让仍持有原令的队伍就地警戒，不追往任何旧围位。
+  function endRing(foeId,posts){
+    if(!foeId||!Array.isArray(posts)||result)return [];
+    const active=units.filter(u=>u!==commander&&u._post?.ring?.foeId===foeId&&
+      posts.some(p=>p?.id===u.id&&READ.postActive(u.id,p.orderId)));
+    for(const u of active){
+      u._post=null;u.order='DEFEND';u.hold={x:sxOf(u),y:syOf(u),r:.5};
+      u.path=[];u.breakout=false;u.holdWalk=null;u.holdTick=0;u.spd=0;
+      u.targetId=null;u.state='驻守';
+    }
+    return active.map(u=>u.id);
+  }
+  function ringPositions(list,center,ring=null){
+    if(ring)return movingRing(list,center,ring);
     const live=list.filter(u=>u&&u.hp>0&&!u.isRouted);
     if(!live.length||!center)return [];
     const n=live.length,taken=[],out=[];
@@ -3302,6 +3621,7 @@
     for(const e of foesOf(u)){
       if(e.hp<=0||e.isRouted||!canSee(u,e))continue;
       if(pred&&!pred(e))continue;
+      if(u._post?.ring?.foeId===e.id&&!u._post.ring.paused&&e.leader?.alive!==false)return e;
       const d=distance(u,e);
       list.push([e,d]);
       if(d<bestD){bestD=d;best=e;}
@@ -3346,6 +3666,7 @@
   //   逐格挪会在友军身上撞死。守位被别人占了就退到最近的可站格，别在原地干等。
   function holdBackStep(u,h){
     if(atHold(u,h))return null;
+    if(u._post?.via?.id&&u._post.via.cleared==null)return null; // 必经桥尚未通过，不以普通归位路线绕行
     let path=findPath(u,sxOf(u),syOf(u),h.x,h.y);
     if(path===null){
       const alt=nearestStand(u,h.x,h.y,[]);
@@ -3360,7 +3681,7 @@
   //   士气那 +8 也照拿：到了地方守着，本来就有阵地依托；之前怕"士气顶到 100 把地形加成
   //   挤掉"才不给——那是**显示口径**的问题（面板要报各分项原值），不该拿玩法去补。
   function settleIntoHold(u){
-    u.order='DEFEND';u.hold={x:Math.round(u.x),y:Math.round(u.y),r:HOLD.R};
+    u.order='DEFEND';u.hold={x:Math.round(u.x),y:Math.round(u.y),r:u._post?.ring ? .5 : HOLD.R};
     u.holdWalk=null;u.holdTick=0;u.targetId=null;u.state='驻守';
   }
   // ── 条件触发（78）：c 层说"等什么"，这里算"成不成" ─────────────────────
@@ -3372,9 +3693,11 @@
   //   foeDown{foeId}   —— 那支敌军已经没了（阵亡或不存在）
   // 看不到就是没看到：不做"大概在那个方向"的推测。推测等于替玩家开图。
   function foeMatchesKind(e,w){
+    if(w?.foeIds&&(!Array.isArray(w.foeIds)||!w.foeIds.includes(e.id)))return false;
+    if(w?.type&&w.type!==e.type)return false;
     if(!w||!w.who||w.who==='foe')return true;
     if(w.who==='commander')return !!(e.leader&&e.leader.alive!==false&&e.leader.kind==='commander');
-    return true;
+    return false;
   }
   function watchersOf(ids){
     const out=[];
@@ -3384,18 +3707,23 @@
     }
     return out;
   }
+  function sightedTarget(w,ids){
+    if(w?.kind!=='sight'||!Array.isArray(ids)||
+      (w.dist!=null&&(!Number.isFinite(w.dist)||w.dist<=0)))return null;
+    const watch=watchersOf(ids);
+    let best=null,nearest=Infinity;
+    for(const u of watch)for(const e of enemies){
+      if(!canSee(u,e)||e.isRouted||!foeMatchesKind(e,w))continue;
+      const d=distance(u,e);
+      if((w.dist==null||d<=w.dist)&&d<nearest){best=e.id;nearest=d;}
+    }
+    return best;
+  }
   function condMet(when,ids,since){
     const w=when||{kind:'arrived'};
-    if(w.kind==='elapsed')return simTime-(since||0)>=(w.sec||0);
+    if(w.kind==='elapsed')return simTime-(since||0)+1e-9>=(w.sec||0);
     if(w.kind==='foeDown'){const e=enemies.find(x=>x.id===w.foeId);return !e||e.hp<=0;}
-    if(w.kind==='sight'){
-      const watch=watchersOf(ids);
-      if(!watch.length)return false;
-      const cand=enemies.filter(e=>e.hp>0&&!e.isRouted&&foeMatchesKind(e,w));
-      if(!cand.length)return false;
-      return watch.some(u=>cand.some(e=>
-        (w.dist==null||distance(u,e)<=w.dist)&&canSee(u,e)));
-    }
+    if(w.kind==='sight')return sightedTarget(w,ids)!==null;
     return true;
   }
   // ── 压制（78）：伏着不动，不主动接敌 ─────────────────────────────────
@@ -3450,7 +3778,115 @@
     if(!free.length)return `${label}内已被占满，没有空位可落脚。`;
     return `${label}内没有可达的落点（路径被地形或部队挡住）。`;
   }
-  function captureSlots(list, site){
+  // 经桥夺营。按岸区和本图桥梁核对必经的第一渡，后面还需过河时给出公开的岸区提示。
+  // 预览不读动态占位，执行时每一支队伍再用正常寻路核实桥面、禁渡和营内外阵位。
+  const viaCache=new Map();
+  function viaDeck(id){
+    if(viaCache.has(id))return viaCache.get(id);
+    const place=LANDMARKS.find(l=>l.kind==='bridge'&&l.id===id&&!l.hidden);
+    if(!place)return null;
+    const crossing=crossingAtPoint(place);
+    if(!crossing)return null;
+    const {west:a,east:b}=crossing;
+    const edge={id,name:place.name,crossing,a,b,left:dryRegion(a.x,a.y),right:dryRegion(b.x,b.y)};
+    viaCache.set(id,edge);return edge;
+  }
+  function viaGuide(u,site,bridgeId){
+    const fail=why=>({ok:false,why});
+    const edge=viaDeck(bridgeId);
+    if(!edge||!site)return fail('请点明本图的一座桥和一处营地。');
+    const home=dryRegion(Math.round(u.x),Math.round(u.y)),goal=dryRegion(Math.round((site.x1+site.x2)/2),Math.round((site.y1+site.y2)/2));
+    if(!home)return fail('正在渡河，抵岸后再改走指定桥。');
+    if(home===goal)return fail('已在目标同岸，不派出往返过河的军令。');
+    if(home!==edge.left&&home!==edge.right)return fail('到达'+edge.name+'前还须先过其他桥。');
+    if(!goal||!edge.left||!edge.right||edge.left===edge.right)return fail('该桥无法作为前往目标的第一渡。');
+    const to=home===edge.left?edge.right:edge.left;
+    const far=home===edge.left?edge.b:edge.a;
+    if(u.avoid?.kind==='riverBan'||inAvoid(u.avoid,far.x,far.y))return fail('禁渡或禁行仍有效，不能经过'+edge.name+'。');
+    if(to!==goal){
+      const next=[to],seen=new Set([home,to]);
+      for(let i=0;i<next.length&&!seen.has(goal);i++){
+        for(const l of LANDMARKS){
+          if(l.kind!=='bridge'||l.hidden||l.id===edge.id)continue;
+          const r=viaDeck(l.id);
+          if(!r)continue;
+          const after=next[i]===r.left?r.right:next[i]===r.right?r.left:0;
+          if(!after||seen.has(after))continue;
+          seen.add(after);next.push(after);
+        }
+      }
+      if(!seen.has(goal))return fail('该桥过河后无法从其他岸区到达目标。');
+    }
+    return {ok:true,home,to,goal,edge,far};
+  }
+  function prepareVia(list,site,bridgeId){
+    const legs=new Map(),fail=why=>({why});
+    for(const u of list){
+      if(!units.includes(u)||u===commander||u.following||u.charge||!u.group||!groupLeaderAlive(u))
+        return fail('受令分队已不可用于迂回，保留原令。');
+      const trial=viaGuide(u,site,bridgeId);
+      if(!trial.ok)return fail(u.type+trial.why);
+      const {home,to,edge,far}=trial;
+      const onBridge=(x,y)=>CROSSABLE(tileBase(x,y));
+      const enter={allow:(x,y)=>onBridge(x,y)?crossingAtPoint({x,y})===edge.crossing:
+        dryRegion(x,y)===home||dryRegion(x,y)===to};
+      // 第一个抵达对岸的陆格就是交界。禁止从另外的渡点提前绕过去。
+      const prefix=searchPath(u,sxOf(u),syOf(u),(x,y)=>dryRegion(x,y)===to,enter,far);
+      if(!prefix?.length||!prefix.some(p=>onBridge(p.x,p.y)))return fail('无法按令渡过'+edge.name+'，保留原令。');
+      const last=prefix.at(-1);
+      const beyond={allow:(x,y)=>onBridge(x,y)?crossingAtPoint({x,y})!==edge.crossing:dryRegion(x,y)!==home};
+      legs.set(u,{prefix,last,beyond});
+    }
+    return {legs};
+  }
+  function viaPath(u,leg,cell){
+    const {prefix,last,beyond}=leg;
+    if(!beyond.allow(cell.x,cell.y))return null;
+    const rest=searchPath(u,last.x,last.y,(x,y)=>x===cell.x&&y===cell.y,beyond,cell);
+    return rest===null?null:prefix.concat(rest);
+  }
+  function viaName(x,y){
+    const deck=crossingAtPoint({x,y});
+    return LANDMARKS.find(l=>l.kind==='bridge'&&!l.hidden&&deck&&crossingAtPoint(l)===deck)?.name||'渡口';
+  }
+  function viaRecord(id,path){
+    const route=[],mouths=[];
+    let on=false;
+    for(let i=0;i<path.length;i++){
+      const p=path[i];
+      const wet=CROSSABLE(tileBase(p.x,p.y));
+      if(wet&&!on){
+        route.push(viaName(p.x,p.y));
+        mouths.push({deck:crossingAtPoint(p),remaining:path.length-i});
+      }
+      on=wet;
+    }
+    return {id,route,mouths,passed:[],on:'',entered:null,cleared:null};
+  }
+  function viaStep(rec,prevX,prevY,x,y){
+    if(CROSSABLE(tileBase(x,y))){
+      if(!rec.on){
+        rec.on=viaName(x,y);
+        rec.approach={x:prevX,y:prevY};
+        if(rec.on===viaDeck(rec.id)?.name)rec.entered??=simTime;
+      }
+    }else if(rec.on){
+      // 以入桥和离桥时分别靠近哪一端为准。退回原岸不算过桥，岸区相通的捷径也能记实。
+      const edge=LANDMARKS.find(l=>l.kind==='bridge'&&!l.hidden&&l.name===rec.on);
+      const deck=edge&&viaDeck(edge.id);
+      const atLeft=p=>distance(p,deck.a)<distance(p,deck.b);
+      if(deck&&rec.approach&&atLeft(rec.approach)!==atLeft({x,y})){
+        rec.passed.push(rec.on);
+        if(edge.id===rec.id)rec.cleared??=simTime;
+      }
+      rec.on='';rec.approach=null;
+    }
+  }
+  function viaSnapshot(rec){
+    return rec?{id:rec.id,route:rec.route.slice(),passed:rec.passed.slice(),on:rec.on,
+      entered:rec.entered,cleared:rec.cleared}:null;
+  }
+  function captureSlots(list,site,deployment,terrainOnly=false,legs=null){
     const cx=(site.x1+site.x2)/2, cy=(site.y1+site.y2)/2;
     const insideCells=[], ringCells=[];
     for(let y=site.y1;y<=site.y2;y++)for(let x=site.x1;x<=site.x2;x++)
@@ -3469,8 +3905,11 @@
       for(const c of cells){
         if(taken.some(t=>t.x===c.x&&t.y===c.y))continue;
         if(!inside(c.x,c.y)||tileBase(c.x,c.y)==='river')continue;
-        if(!cellFreeFootprint(u,c.x,c.y))continue;
-        const path=findPath(u,sx,sy,c.x,c.y);
+        if(!terrainOnly&&!cellFreeFootprint(u,c.x,c.y))continue;
+        if(terrainOnly&&!Number.isFinite(tileCost(u,c.x,c.y)))continue;
+        const path=legs?viaPath(u,legs.get(u),c):terrainOnly?searchPath(u,sx,sy,(x,y)=>x===c.x&&y===c.y,null,c,true):
+          findPath(u,sx,sy,c.x,c.y,null,!!deployment);
+        if(terrainOnly&&path===null)return null; // 估算止于首个候选，不遍历被封锁的营盘
         if(path===null)continue;   // 空路径（已在目标格）＝合法零步
         taken.push({x:c.x,y:c.y});
         return {unit:u,x:c.x,y:c.y,path};
@@ -3482,15 +3921,45 @@
       ? [{x:Math.round(u.x),y:Math.round(u.y)}].concat(insideCells.filter(c=>!(c.x===Math.round(u.x)&&c.y===Math.round(u.y))))
       : insideCells;
     // 先近后远；同距保持调用方顺序（可复现）
-    const ordered=list.map((u,i)=>({u,i,d:distance(u,{x:cx,y:cy})}))
+    // 夺守时调用方已按意图排好接替顺序，合法落点与路径仍由此处最终裁决。
+    const ordered=deployment?list:list.map((u,i)=>({u,i,d:distance(u,{x:cx,y:cy})}))
       .sort((a,b)=>a.d-b.d||a.i-b.i).map(o=>o.u);
     const slots=[], done=new Set();
     // 阶段 1：先给最近的可受令部队保留一个矩形内可达锚点
-    for(const u of ordered){
+    if(!deployment?.reinforceOnly)for(const u of ordered){
+      if(deployment?.pointId&&u.id!==deployment.pointId)continue;
       const a=placeAt(u,inCellsFor(u));
       if(a){slots.push(a);done.add(u);break;}
     }
-    if(!slots.length)return {slots:[],why:captureWhy(ordered,site,insideCells)};
+    if(!slots.length&&!deployment?.reinforceOnly)return {slots:[],why:legs?'过桥后没有可达的营内阵位。':terrainOnly?'':captureWhy(ordered,site,insideCells)};
+    if(deployment){
+      if(slots.length)slots[0].role='point';
+      // 火力位置须能看向目标且在本队射程内；预备队稍靠后。两者都避开桥面和桥口。
+      // 只筛静态地形和合法落点，不借此查询敌人、目标归属或预测战果。
+      const posts=ringCells.filter(p=>!CROSSABLE(tileBase(p.x,p.y))
+        &&!RING8.some(([dx,dy])=>CROSSABLE(tileBase(p.x+Math.sign(dx),p.y+Math.sign(dy)))));
+      const spaced=(p,r)=>Math.hypot(p.x-r.x,p.y-r.y)>=3;
+      // 已派出的援军可能尚未到岗。既要避让当前阵位，也须保护换防中暂时空出的退路。
+      const reserved=(deployment.reserved||[]).slice();
+      if(!terrainOnly)for(const a of units){
+        if(a._post?.siteId!==site.id||a.hp<=0||a.isRouted||list.includes(a))continue;
+        if(a.hold)reserved.push(a.hold);
+        if(a._post.rotation?.home)reserved.push(a._post.rotation.home);
+      }
+      for(const u of ordered){
+        if(done.has(u))continue;
+        const support=Array.isArray(deployment.supportIds)&&deployment.supportIds.includes(u.id);
+        const candidates=posts.filter(p=>Number.isFinite(tileCost(u,p.x,p.y))
+          &&taken.every(r=>spaced(p,r))&&reserved.every(r=>spaced(p,r))
+          &&(support?p.d<=u.range&&p.d<=losCap(p.x,p.y,Math.round(cx),Math.round(cy)):p.d>=CAPTURE_RING))
+          .map(p=>({...p,cost:Math.hypot(u.x-p.x,u.y-p.y)+2*Math.abs(p.d-(support?u.range-1:CAPTURE_RING+1))}))
+          .sort((a,b)=>a.cost-b.cost||a.y-b.y||a.x-b.x);
+        // 次要角色失败不阻止占营，也不能反复对不可达区域重做寻路。
+        const a=placeAt(u,candidates.slice(0,6));
+        if(a){a.role=support?'support':'reserve';slots.push(a);}
+      }
+      return {slots,why:slots.length?'':'没有可达的营外支援位置。'};
+    }
     // 阶段 2：其余部队先试矩形内余格，排不下再放营地外圈；都不可达则这项不派（保留旧任务）
     for(const u of ordered){
       if(done.has(u))continue;
@@ -3499,17 +3968,188 @@
     }
     return {slots,why:''};
   }
+  // 驻营换防用两个独立军令。先给接防队签发营内阵位，仍保留原守军的阵位和命令。
+  // 交接计时放在 d 层每一步核对，避免 c 层两次查询之间的离营或短暂接敌被漏掉。
+  const RELIEF_OVERLAP=1;
+  // 掩护推进只承诺从同一串已登记桥梁通过。按桥面归并相邻桥格，允许宽桥并排走。
+  // 只读本轮寻路结果，不依赖桥的朝向、名称、地图编号或敌军信息。
+  function routeBridges(a){
+    const bridges=[];
+    let previous=null;
+    for(const p of [a.unit,...a.path]){
+      const bridge=CROSSABLE(tileBase(p.x,p.y))?crossingAtPoint(p):null;
+      if(bridge&&bridge!==previous)bridges.push(bridge);
+      previous=bridge;
+    }
+    return bridges;
+  }
+  function shareBridges(slots){
+    const front=slots.find(a=>a.role==='point');
+    if(!front)return false;
+    const expected=routeBridges(front);
+    return slots.filter(a=>a.role==='support').every(a=>{
+      const path=routeBridges(a);
+      return expected.length===path.length&&path.every((p,i)=>p===expected[i]);
+    });
+  }
+  function onPost(u){
+    return !!(u?.hp>0&&!u.isRouted&&u.order==='DEFEND'&&u.hold&&!u.path.length&&
+      Math.round(u.x)===u.hold.x&&Math.round(u.y)===u.hold.y);
+  }
+  function rotationReady(fresh,site){
+    const r=fresh._post?.rotation;
+    if(!r||fresh._post.siteId!==site.id||!onPost(fresh)||!inRect(fresh,site,0))return false;
+    const guard=unitById(r.guardId);
+    if(!onPost(guard)||!inRect(guard,site,0)||guard._post?.id!==r.guardOrder||
+       guard._post.role!=='point'||guard._post.siteId!==site.id)return false;
+    const intel=siteIntel(site.id);
+    const engaged=u=>u.targetId!=null||['交战','迎敌','接敌停步'].includes(u.state);
+    return intel?.mode==='live'&&intel.owner==='blue'&&!intel.contested&&!engaged(guard)&&!engaged(fresh);
+  }
+  function trackRotations(){
+    for(const fresh of units){
+      const r=fresh._post?.rotation;
+      if(!r)continue;
+      const site=siteState.find(s=>s.id===fresh._post.siteId);
+      if(site&&rotationReady(fresh,site))r.since??=simTime;
+      else r.since=null;
+    }
+  }
+  function rotationSlots(list,site,req){
+    const fail=why=>({slots:[],why});
+    const fresh=list[0],post=fresh?._post;
+    if(list.length!==1||fresh===commander||!units.includes(fresh)||!fresh.hold||fresh.order!=='DEFEND'||
+       post?.siteId!==site.id||!READ.postActive(fresh.id,req.orderId))
+      return fail('接防队的原军令已失效。');
+    const guard=units.find(u=>u.id===req.guardId);
+    const active=guard&&guard!==fresh&&guard!==commander&&guard.group===fresh.group&&
+      guard._post?.role==='point'&&guard._post.siteId===site.id&&READ.postActive(guard.id,req.guardOrder);
+    // 不借换防穿越渡口或绕过禁行。所有落点与路径验证完再统一写入。
+    const road=(u,x,y)=>{
+      if(!inside(x,y)||!cellFreeFootprint(u,x,y)||CROSSABLE(tileBase(sxOf(u),syOf(u))))return null;
+      const path=findPath(u,sxOf(u),syOf(u),x,y,null,true);
+      return path&&!path.some(p=>CROSSABLE(tileBase(p.x,p.y)))?{unit:u,x,y,path}:null;
+    };
+    const atHome=()=>({unit:fresh,x:fresh.hold.x,y:fresh.hold.y,path:fresh.path.slice(),role:'point'});
+    if(req.step==='enter'){
+      const intel=siteIntel(site.id);
+      if(!active||intel?.mode!=='live'||intel.owner!=='blue'||!inRect(guard,site,0))
+        return fail('尚未确认守军在营，暂不交接。');
+      if(!['reserve','support','recover'].includes(post.role)||inRect(fresh.hold,site,0))
+        return fail('须从本次任务的营外分队中选择接防队。');
+      const cells=[];
+      for(let y=site.y1;y<=site.y2;y++)for(let x=site.x1;x<=site.x2;x++){
+        if(guard.hold?.x===x&&guard.hold?.y===y)continue;
+        cells.push({x,y,d:Math.hypot(fresh.x-x,fresh.y-y)});
+      }
+      cells.sort((a,b)=>a.d-b.d||a.y-b.y||a.x-b.x);
+      for(const p of cells){
+        const a=road(fresh,p.x,p.y);
+        if(a)return {slots:[{...a,role:'relief',rotation:{guardId:guard.id,guardOrder:req.guardOrder,
+          home:{x:fresh.hold.x,y:fresh.hold.y,role:post.role},since:null}}]};
+      }
+      return fail('没有安全的第二处营内阵位，原守军留守。');
+    }
+    const r=post.rotation;
+    if(post.role!=='relief'||!r||r.guardId!==req.guardId||r.guardOrder!==req.guardOrder)
+      return fail('两队的换防军令未匹配。');
+    if(req.step==='cancel'){
+      const a=road(fresh,r.home.x,r.home.y);
+      // 玩家已经撤回交接授权。原位被占时不再继续接防，更不能强行穿过友军。
+      return a?{slots:[{...a,role:r.home.role}]}:
+        {slots:[{unit:fresh,x:sxOf(fresh),y:syOf(fresh),path:[],role:'watch'}]};
+    }
+    // 原守军被玩家调走或失能。接防队只沿已获授权的路线继续，绝不改动原守军。
+    if(req.step==='fill'&&!active)return {slots:[atHome()]};
+    if(req.step!=='exchange'||!active||!rotationReady(fresh,site)||r.since==null||
+       simTime-r.since+1e-9<RELIEF_OVERLAP)return fail('两队尚未在营内共同站稳。');
+    const relief=road(guard,r.home.x,r.home.y);
+    if(!relief?.path.length)return fail('原守军退路受阻，两队继续守营。');
+    // 先完成换防。原队离营前不抢它的落点。将领只能在这份交接回执内请求整队。
+    const former={id:guard.id,x:guard.hold.x,y:guard.hold.y,expires:simTime+8};
+    return {slots:[{...atHome(),former}],relief};
+  }
+  // 同一守令内修正驻点，不换令号、不改变玩家的战术开关，也不穿过营地以外的地格。
+  function settleGuard(id,orderId){
+    const u=units.find(a=>a.id===id),post=u?._post,seat=post?.former;
+    const done={done:true},wait={done:false};
+    if(!seat||post.role!=='point'||u===commander||!READ.postActive(id,orderId)||
+       u.order!=='DEFEND'||!u.hold||u.following||u.charge||simTime>seat.expires)return done;
+    const site=siteState.find(s=>s.id===post.siteId);
+    if(!site||!inRect(seat,site,0))return done;
+    const center=p=>Math.hypot(p.x-(site.x1+site.x2)/2,p.y-(site.y1+site.y2)/2);
+    if(center(seat)>=center(u.hold))return done;
+    const old=units.find(a=>a.id===seat.id),intel=siteIntel(site.id);
+    if(!onPost(u)||!inRect(u,site,0)||u.targetId!=null||['交战','迎敌','接敌停步'].includes(u.state)||
+       intel?.mode!=='live'||intel.owner!=='blue'||intel.contested||old?.hp>0&&inRect(old,site,0))return wait;
+    const {x,y}=seat;
+    if(!cellFreeFootprint(u,x,y))return wait;
+    const path=findPath(u,sxOf(u),syOf(u),x,y,null,true);
+    if(!path?.length||path.some(p=>!inRect(p,site,0)||!cellFree(p.x,p.y,u)||CROSSABLE(tileBase(p.x,p.y))))
+      return wait;
+    u.path=path;u.hold={x,y,r:u.hold.r};u.holdWalk='BACK';u.holdTick=0;u.state='归位';
+    post.former=null;
+    return {done:true,post:{x,y}};
+  }
+  // 驻守桥头使用地图登记的两个桥端。由蓝方开局位置定本岸，不能随领军或改令漂移。
+  function guardHead(id,bank=0){
+    const bridge=LANDMARKS.find(l=>l.id===id&&l.kind==='bridge'&&!l.hidden);
+    const start=WORLD.spawns?.blue;
+    if(!bridge||!start?.length)return null;
+    const a=bridge.headA||bridge.west,b=bridge.headB||bridge.east;
+    if(!a||!b||![a.x,a.y,b.x,b.y].every(Number.isInteger)||(a.x===b.x)===(a.y===b.y))return null;
+    const distanceFromHome=p=>start.reduce((sum,s)=>sum+Math.hypot(p.x-s.x,p.y-s.y),0);
+    const useA=bank?dryRegion(a.x,a.y)===bank:distanceFromHome(a)<=distanceFromHome(b);
+    const [home,across]=useA?[a,b]:[b,a];
+    if(bank&&dryRegion(home.x,home.y)!==bank)return null;
+    return {x:home.x,y:home.y,dx:Math.sign(home.x-across.x),dy:Math.sign(home.y-across.y)};
+  }
+  function guardSlots(list,id,bank=0){
+    const head=guardHead(id,bank);
+    if(!head)return {slots:[],why:'本图没有这个可驻守的桥头。'};
+    const slots=[],reserved=units.filter(u=>u.hp>0&&!u.isRouted&&!list.includes(u)&&u.hold&&
+      u._post?.bridgeId===id).map(u=>u.hold);
+    // 预留桥面中央通路。枪骑近端列阵，弓兵靠后，但须能射及桥口。
+    for(const u of new Set(list)){
+      if(!units.includes(u)||u===commander||u.following||u.charge)continue;
+      const bow=u.type==='弓兵',candidates=[];
+      for(let back=0;back<=(bow?4:2);back++)for(const offset of [-2,2,-1,1,-3,3]){
+        const x=head.x+head.dx*back+head.dy*offset,y=head.y+head.dy*back-head.dx*offset;
+        if(!inside(x,y)||CROSSABLE(tileBase(x,y))||!Number.isFinite(tileCost(u,x,y))||
+            inAvoid(u.avoid,x,y)||reserved.some(p=>Math.hypot(x-p.x,y-p.y)<3)||!cellFreeFootprint(u,x,y))continue;
+        const d=Math.hypot(back,offset);
+        if(d>u.range+(bow?0:REACH2)||d>losCap(x,y,head.x,head.y))continue;
+        // 各路用同一套合法性检查。候选排序只决定试哪一个，不代替寻路。
+        const cost=Math.abs(back-(bow?3:1))*3+Math.abs(Math.abs(offset)-2)*2+Math.hypot(u.x-x,u.y-y)*.1;
+        candidates.push({x,y,cost});
+      }
+      candidates.sort((a,b)=>a.cost-b.cost||a.y-b.y||a.x-b.x);
+      for(const p of candidates.slice(0,6)){
+        const path=bank?returnToHead(u,id,bank,p):findPath(u,sxOf(u),syOf(u),p.x,p.y,null,true);
+        if(!path)continue;
+        slots.push({unit:u,x:p.x,y:p.y,path,role:bow?'bridgeBow':'bridge'});
+        reserved.push(p);
+        break;
+      }
+    }
+    return {slots,why:slots.length===list.length?'':'部分分队没有符合通行限制的桥头阵位或路径。'};
+  }
   // 群体指派（合并了旧 orderGroupMove / orderRally / 文字层 textGroupAssign 三份重复逻辑）。
   // strictSingle=true：单支部队直达目标格（鼠标点击的严格语义，目标不可达就报错）；
   // strictSingle=false：永远用 collectSlots 就近找可站格（文字命令的宽容语义，
   // "骑兵去东南森林"会落在林边而不是报错）。返回 {n, failed} 供命令日志归类。
   function groupAssign(list,cx,cy,kind,opts){
     opts=opts||{};
+    const guard=opts.guardBridgeId!=null;
+    if(guard&&(kind!=='DEFEND'||!opts.guardBridgeId||opts.captureSiteId!=null))
+      return {n:0,failed:list.length,acceptedIds:[],why:'守桥需要明确的驻守目标。'};
     // D2 共用约定：只有明确占领（kind='MOVE' 且带真实营地 ID）走本图选位；
     //   普通移动/驻守/集合不传 captureSiteId，行为与旧版一致。
     const capId=(kind==='MOVE'&&opts.captureSiteId!=null&&String(opts.captureSiteId)!=='')
       ? String(opts.captureSiteId) : null;
-    if(!capId)detachFollow(list);                        // 124：群体命令同样优先于跟随（占领成功后才脱离）
+    if(opts.deployment?.viaId!=null&&(!capId||typeof opts.deployment.viaId!=='string'))
+      return {n:0,failed:list.length,acceptedIds:[],why:'指定渡口须同时点明夺守的营地。'};
+    if(!capId&&!guard)detachFollow(list);                 // 124：普通群体命令优先于跟随。委派守桥不征用随军。
     // 166：本部已阵亡（leader.alive=false）的组此后拒绝任何点名命令——成员支本身还活着，
     //   但没有将了。b/c 展开整组后传进来的 list 里，本部支的 leader 就是判据；旧剧本无 group/leader
     //   时 groupDead() 恒 false，行为一字不变。被拒的支从名单剔除，不到达、不改名。
@@ -3523,8 +4163,12 @@
       toast('选中的部队已阵亡或正在溃退，无法受命。');
       return capId?{n:0,failed:0,why:'选中的部队已阵亡或正在溃退，无法受命。'}:{n:0,failed:0};
     }
-    let assigned=null, capSite=null;
-    if(capId){
+    let assigned=null, capSite=null,relief=null;
+    if(guard){
+      const trial=guardSlots(live,opts.guardBridgeId);
+      if(!trial.slots.length)return {n:0,failed:list.length,acceptedIds:[],why:trial.why};
+      assigned=trial.slots;
+    }else if(capId){
       capSite=siteState.find(s=>s.id===capId)||null;
       if(!capSite){
         const why=`目标营地「${capId}」不在本图。`;
@@ -3532,13 +4176,49 @@
         return {n:0,failed:live.length,why};
       }
       // 试算只读：失败时不得取消旧任务、冲锋或跟随；成功后才对已排到落点的部队产生副作用
-      const trial=captureSlots(live,capSite);
+      const rotation=opts.deployment?.rotation;
+      const via=opts.deployment?.viaId;
+      if(via!=null&&(rotation||!via||opts.deployment.relieveId||
+         opts.deployment.aidId||live.length!==list.length||new Set(live).size!==list.length))
+        return {n:0,failed:list.length,why:'指定渡口需完整的夺守名单，未派兵。'};
+      if(via&&opts.deployment.reinforceOnly){
+        const ref=opts.deployment.routeGuard,guard=ref&&units.find(u=>u.id===ref.id);
+        if(live.length!==1||!guard||live[0]===guard||guard.group!==live[0].group||guard.hp<=0||guard.isRouted||
+           guard._post?.id!==ref.orderId||guard._post?.role!=='point'||guard._post?.siteId!==capId)
+          return {n:0,failed:list.length,why:'归建前须有同营占营队的有效军令。'};
+      }
+      const crossing=via?prepareVia(live,capSite,via):null;
+      if(crossing?.why)return {n:0,failed:live.length,why:crossing.why};
+      const trial=rotation?rotationSlots(live,capSite,rotation):captureSlots(live,capSite,opts.deployment,false,crossing?.legs);
+      // 有明确分工的试算须整体验证必要条件。尚未受理任何人时才可回退到其他方法。
+      if(opts.deployment?.pointId&&!trial.slots.length)
+        return {n:0,failed:live.length,issue:'point',why:trial.why||'指定前队没有营内阵位。'};
+      if(opts.deployment?.requireSupport&&!trial.slots.some(p=>p.role==='support'))
+        return {n:0,failed:live.length,issue:'arc',why:'无法同时满足弓兵射界与阵位要求。'};
+      if(opts.deployment?.together&&!shareBridges(trial.slots))
+        return {n:0,failed:live.length,issue:'crossing',why:'前队与掩护弓兵计划经过不同的桥，无法沿途掩护。'};
+      if(via&&trial.slots.length!==live.length)return {n:0,failed:live.length,
+        why:trial.why||'过桥后部分阵位不可用，保留全组原令。'};
       if(!trial.slots.length){
         const why=trial.why;
-        toast(`无法占领${capSite.name||capSite.id}：${why}`);
+        if(!rotation&&!opts.deployment?.relieveId&&!opts.deployment?.aidId)
+          toast(`无法占领${capSite.name||capSite.id}：${why}`);
         return {n:0,failed:live.length,why};
       }
       const placed=trial.slots.map(a=>a.unit);
+      if(rotation)relief=trial.relief||null;
+      else if(opts.deployment?.relieveId){
+        // 必须同时有接替者的进营路线与前队的撤回路线。任一不通，两队均保留旧令。
+        const front=units.find(u=>u.id===opts.deployment.relieveId),fresh=placed[0];
+        const fail=()=>({n:0,failed:live.length,acceptedIds:[],why:'暂时无法安全交接，保留原令。'});
+        if(!front||front.hp<=0||front.isRouted||front.group!==fresh.group||front===fresh||
+           front._post?.role!=='point'||fresh._post?.role!=='reserve'||inRect(front,capSite,0)||
+           CROSSABLE(tileBase(sxOf(fresh),syOf(fresh)))||CROSSABLE(tileBase(sxOf(front),syOf(front))))return fail();
+        const x=sxOf(fresh),y=syOf(fresh);
+        const path=findPath(front,sxOf(front),syOf(front),x,y,null,true);
+        if(!path?.length||path.some(p=>CROSSABLE(tileBase(p.x,p.y))))return fail();
+        relief={unit:front,path,x,y};
+      }
       detachFollow(placed);
       for(const u of placed)if(u.charge)chargeStop(u,null);
       assigned=trial.slots;
@@ -3563,24 +4243,56 @@
       }
     }
     const gid=++syncSeq;
+    if(guard&&opts.pinBridge)rememberPost(gid);
+    if(opts.deployment?.aidId)rememberPost(gid,true);
+    const front=assigned.find(a=>a.role==='point')?.unit;
+    if(relief){
+      const u=relief.unit;
+      acceptUnitAction(u,'退回预备阵位');
+      u.order='RETREAT';u.targetId=null;u.syncId=null;u.goal=null;u.breakout=false;
+      u.path=relief.path;u.hold={x:relief.x,y:relief.y,r:2};u.holdWalk=null;u.state='撤退';
+      u._post={id:gid,role:'recover',siteId:capId};
+    }
     for(const a of assigned){
       const u=a.unit;
       // 122：突围标记在**改字段之前**判。这里与 orderMove 是同一条规矩：
       //   群体移动（groupAssign）与单支移动（orderMove）是两条执行路径，只改一处等于没改——
       //   122 第一版就是只改了 orderMove，结果"主将队去北桥"走的是这一条，压根没置上。
-      const brk=kind==='MOVE'?willStand(u):false;
+      const brk=kind==='MOVE'&&!a.role?willStand(u):false;
       acceptUnitAction(u,'掩护部队收到新令');
       u.rallyId=kind==='RALLY'?gid:null;u.syncId=gid;u.targetId=null;u.goal=null;
-      u.order=kind;u.hold=kind==='DEFEND'?{x:a.x,y:a.y,r:HOLD.R}:null;
+      // 营内队守住实际落点，防止为了追击离开占领圈。营外分队可在短距离内迎敌。
+      u.order=a.role?'DEFEND':kind;
+      if(guard){
+        u._post={id:gid,role:a.role,bridgeId:opts.guardBridgeId};
+        if(opts.pinBridge){
+          const home=u._crossTrail?.[0]||u;
+          u._post.pinHome={x:Math.round(home.x),y:Math.round(home.y)};
+        }
+      }
+      else if(a.role)u._post={id:gid,role:a.role,pointId:front?.id,siteId:capId,rotation:a.rotation,
+        aidId:opts.deployment?.aidId,former:a.former};
+      if(a.role&&opts.deployment?.viaId)u._post.via=viaRecord(opts.deployment.viaId,a.path);
+      else if(a.role&&opts.deployment?.traceBridges)u._post.via=viaRecord('',a.path);
+      u.hold=u.order==='DEFEND'?{x:a.x,y:a.y,r:guard||a.role==='point'||a.role==='relief'?0.5:a.role?2:HOLD.R}:null;
       u.holdWalk=null;u.holdTick=0;
       u.breakout=brk;
       u.path=a.path.slice();   // 103：只换路径，位置原地不动
-      u.state=a.path.length?(kind==='RALLY'?'集结':'移动'):(kind==='DEFEND'?'驻守':'待命');
+      u.state=a.path.length?(kind==='RALLY'?'集结':'移动'):(u.order==='DEFEND'?'驻守':'待命');
     }
     const acceptedIds=assigned.map(a=>a.unit.id);
     const fail=live.length-assigned.length+refused.length;
+    if(guard){
+      const posts=assigned.map(a=>({id:a.unit.id,role:a.role,orderId:gid}));
+      return {n:posts.length,failed:fail,acceptedIds,posts,why:fail?'部分分队无法驻守该桥头，未改动原令。':''};
+    }
     if(capId){
       const lbl=capSite.name||capSite.id;
+      if(opts.deployment){
+        const posts=assigned.map(a=>({id:a.unit.id,x:a.x,y:a.y,role:a.role,orderId:gid}));
+        const relieved=relief&&{id:relief.unit.id,x:relief.x,y:relief.y,role:'recover',orderId:gid};
+        return {n:posts.length,failed:fail,acceptedIds,posts,relieved,why:fail?'部分支援位置不可用，未改动未受令队伍。':''};
+      }
       toast(`${assigned.length} 支部队前往${lbl}占领${fail?`，${fail} 支未能就位`:''}。`);
       const ret={n:assigned.length,failed:fail,acceptedIds};
       if(fail){
@@ -3698,12 +4410,175 @@
       : (n?`${n} 支部队转入未列阵，精力开始回升。`:'没有部队处于列阵状态。'));
     return {n,seen,acceptedIds};
   }
-  function stopUnits(list){
+  // 按战场实际受令号留存。守桥仅记在岗，增援记全程及其中在援位的部分。
+  // 结算在撤令、改派和死亡清理之前，最后一次受击也能被指挥层结存。
+  const bridgeActions=new Map(),aidActions=new Map();
+  function observePost(u,field){
+    const post=u._post;
+    if(!post?.aidId&&!post?.pinHome)return;
+    const stood=onPost(u);
+    if(!post.aidId&&!stood)return;
+    const stats=(post.aidId?aidActions:bridgeActions).get(post.id);
+    if(!stats)return;
+    stats[field]++;stats.first??=simTime;stats.last=simTime;
+    if(post.aidId&&stood)stats[field==='strikes'?'atStrikes':'atHits']++;
+    return stats;
+  }
+  function rememberPost(gid,aid=false){
+    const book=aid?aidActions:bridgeActions;
+    if(book.size>=32){
+      const active=new Set(units.filter(u=>u.hp>0&&(aid?u._post?.aidId:u._post?.pinHome)).map(u=>u._post.id));
+      for(const key of book.keys())if(!active.has(key)){
+        book.delete(key);if(book.size<32)break;
+      }
+    }
+    book.set(gid,{strikes:0,hits:0,loss:0,first:null,last:null,...(aid?{atStrikes:0,atHits:0,atLoss:0}:{})});
+  }
+
+  // 只有尚未通过第一渡的整组原令可以撤回本岸。退路不借道别处的桥。
+  function returnToHead(u,id,home,p){
+    const deck=viaDeck(id);
+    if(!deck||dryRegion(p.x,p.y)!==home)return null;
+    const wet=CROSSABLE(tileBase(sxOf(u),syOf(u)));
+    const zone={allow:(x,y)=>CROSSABLE(tileBase(x,y))?
+      wet&&crossingAtPoint({x,y})===deck.crossing:dryRegion(x,y)===home};
+    return searchPath(u,sxOf(u),syOf(u),(x,y)=>x===p.x&&y===p.y,zone,p);
+  }
+  function fallBackVia(siteId,bridgeId,posts){
+    const fail=why=>({n:0,acceptedIds:[],posts:[],why});
+    const edge=viaDeck(bridgeId);
+    if(!edge||!siteState.some(s=>s.id===siteId)||!Array.isArray(posts)||!posts.length||
+      new Set(posts.map(p=>p?.id)).size!==posts.length)return fail('退守需要完整的原令和第一座桥。');
+    const team=[];
+    let home=0,on=0;
+    for(const p of posts){
+      const u=units.find(o=>o.id===p?.id),v=u?._post?.via;
+      if(!u||u===commander||!u.group||u.following||u.charge||!groupLeaderAlive(u)||
+          !READ.postActive(u.id,p.orderId)||u._post.siteId!==siteId||!v||v.id!==bridgeId||v.cleared!=null||
+          team.length&&team[0].group!==u.group)return fail('分队已经通过、失能或另受军令。');
+      const bank=v.approach||u,region=dryRegion(bank.x,bank.y);
+      if(!region||home&&home!==region||region!==edge.left&&region!==edge.right)
+        return fail('无法核实共同出发岸，未撤动原队。');
+      home=region;
+      if(v.on===edge.name&&crossingAtPoint(u)===edge.crossing)on++;
+      team.push(u);
+    }
+    if(!on)return fail('当前没有分队在指定渡口。');
+    if(units.some(u=>u.group===team[0].group&&u.hp>0&&!u.isRouted&&u._post?.siteId===siteId&&
+      u._post.via?.id===bridgeId&&!team.includes(u)))return fail('仍受托的分队未点齐。');
+    const {slots}=guardSlots(team,bridgeId,home);
+    if(slots.length!==team.length)return fail('未找到全组可用的本岸阵位与退路，保留原令。');
+    const gid=++syncSeq,next=[];
+    rememberPost(gid);
+    for(const {unit:u,x,y,path,role} of slots){
+      acceptUnitAction(u,'由强渡改为退守本岸');
+      u.targetId=null;u.goal=null;u.path=path;u.syncId=null;u.rallyId=null;u.breakout=false;
+      u.hold={x,y,r:.5};u.holdWalk=null;u.holdTick=0;
+      u.order=path.length?'RETREAT':'DEFEND';u.state=path.length?'撤退':'驻守';
+      u._post={id:gid,role,bridgeId,guardBank:home,pinHome:{x,y}};
+      next.push({id:u.id,role,orderId:gid});
+    }
+    return {n:next.length,acceptedIds:next.map(p=>p.id),posts:next};
+  }
+  // 撤回前核对仍有效的整组阵位，所有退路准备好才下发。原阵位被占用时只试邻近两格。
+  // 不传入任意落点，不能利用此入口另派新令。留守时只解除委派，保持守位和阵型。
+  function endPin(bridgeId,posts,withdraw){
+    const fail=why=>({n:0,acceptedIds:[],posts:[],why});
+    if(!bridgeId||!Array.isArray(posts)||!posts.length||new Set(posts.map(p=>p?.id)).size!==posts.length)
+      return fail('缺少有效的守桥分队。');
+    const originId=posts[0]?.orderId;
+    if(units.some(u=>u._post?.bridgeId===bridgeId&&READ.postActive(u.id,originId)&&
+       (u._post.pinHome||u._post.pinReturn)&&!posts.some(p=>p?.id===u.id)))
+      return fail('同令分队未点齐，保留原阵位。');
+    const slots=[];
+    for(const p of posts){
+      const u=units.find(u=>u.id===p?.id);
+      if(!u||u===commander||!groupLeaderAlive(u)||u.following||u.charge||!READ.postActive(u.id,p.orderId)||
+         u._post.bridgeId!==bridgeId||(!u._post.pinHome&&!(u._post.pinReturn&&!withdraw&&onPost(u)))||p.orderId!==posts[0].orderId)
+        return fail('牵制分队已改令或失能。');
+      if(!withdraw){slots.push({u});continue;}
+      const origin=u._post.pinHome;
+      const candidates=[];
+      for(let dx=-2;dx<=2;dx++)for(let dy=-2;dy<=2;dy++){
+        const x=origin.x+dx,y=origin.y+dy,d=dx*dx+dy*dy;
+        if(d>4||!inside(x,y)||CROSSABLE(tileBase(x,y))||!Number.isFinite(tileCost(u,x,y))||
+           slots.some(a=>a.x===x&&a.y===y)||!cellFreeFootprint(u,x,y))continue;
+        candidates.push({x,y,d});
+      }
+      candidates.sort((a,b)=>a.d-b.d||a.y-b.y||a.x-b.x);
+      let ready=false;
+      for(const {x,y} of candidates){
+        const path=findPath(u,sxOf(u),syOf(u),x,y,null,true);
+        if(!path)continue;
+        slots.push({u,x,y,path});ready=true;break;
+      }
+      if(!ready)return fail(u.type+'退路受阻，保留原阵位。');
+    }
+    const next=[],acceptedIds=slots.map(a=>a.u.id);
+    const gid=withdraw?++syncSeq:0;
+    for(const {u,x,y,path} of slots){
+      if(!withdraw){
+        if(onPost(u)||CROSSABLE(tileBase(u.x,u.y)))u._post=null;
+        else{
+          orderDefend(u,sxOf(u),syOf(u),true);
+          u.hold.r=.5;
+        }
+        continue;
+      }
+      acceptUnitAction(u,'牵制到期，撤回出发地');
+      u.path=path;u.targetId=null;u.goal=null;u.syncId=null;u.rallyId=null;u.breakout=false;
+      u.hold={x,y,r:.5};u.holdWalk=null;u.holdTick=0;
+      u.order=path.length?'RETREAT':'DEFEND';u.state=path.length?'撤退':'驻守';
+      u._post={id:gid,role:'return',bridgeId,pinReturn:true};
+      next.push({id:u.id,role:'return',orderId:gid});
+    }
+    return {n:slots.length,acceptedIds,posts:next};
+  }
+
+  // 仅重算原守桥或回撤阵位的路线。保留最早的出发地、战报令号和已走的计时。
+  function retryPin(bridgeId,posts){
+    const fail=why=>({n:0,acceptedIds:[],why});
+    if(!bridgeId||!Array.isArray(posts)||!posts.length||new Set(posts.map(p=>p?.id)).size!==posts.length)
+      return fail('未找到可重试的分队。');
+    const paths=[];
+    for(const p of posts){
+      const u=units.find(u=>u.id===p?.id);
+      if(!u||u===commander||!groupLeaderAlive(u)||u.following||u.charge||!READ.postActive(u.id,p.orderId)||
+        u._post.bridgeId!==bridgeId||(!u._post.pinHome&&!u._post.pinReturn)||!u.hold||onPost(u))
+        return fail('原分队已改令、失能或已经到位。');
+      const {x,y}=u.hold;
+      const path=Number.isFinite(tileCost(u,x,y))&&(u._post.guardBank?
+        returnToHead(u,bridgeId,u._post.guardBank,{x,y}):findPath(u,sxOf(u),syOf(u),x,y,null,true));
+      if(!path)return fail(u.type+'仍无可用路线，保留原令。');
+      paths.push({u,path});
+    }
+    for(const {u,path} of paths){
+      u.path=path;u.targetId=null;u.holdWalk=null;u.holdTick=0;
+      const retreat=u._post.pinReturn||u._post.guardBank;
+      u.order=path.length&&retreat?'RETREAT':'DEFEND';
+      u.state=path.length?(retreat?'撤退':'移动'):'驻守';
+    }
+    return {n:paths.length,acceptedIds:paths.map(({u})=>u.id)};
+  }
+
+  function endAid(aidId,posts,guard){
+    if(!aidId||!Array.isArray(posts))return [];
+    const active=units.filter(u=>u!==commander&&u._post?.aidId===aidId&&
+      posts.some(p=>p.id===u.id&&READ.postActive(u.id,p.orderId)));
+    if(guard){
+      for(const u of active){
+        if(onPost(u))u._post=null;
+        else orderDefend(u,sxOf(u),syOf(u),true);
+      }
+    }else if(active.length)stopUnits(active,true);
+    return active.map(u=>u.id);
+  }
+  function stopUnits(list,silent=false){
     detachFollow(list);                                  // 124：喊停也算命令
     const live=list.filter(u=>u.hp>0&&!u.isRouted);
     for(const u of live)acceptUnitAction(u,'掩护部队收到新令');
     for(const u of live){u.charge=null;u.breakout=false;u.path=[];u.targetId=null;u.order=null;u.hold=null;u.rallyId=null;u.goal=null;u.state='待命';u.spd=0;}  // D3：停步即速度为 0，别把上一段行军的 spd 留给 e1/sfx
-    toast(live.length>1?`${live.length} 支部队停止行动。`:(live.length?`${live[0].name}停止行动，保持当前位置。`:'没有可停止的部队。'));
+    if(!silent)toast(live.length>1?`${live.length} 支部队停止行动。`:(live.length?`${live[0].name}停止行动，保持当前位置。`:'没有可停止的部队。'));
     return live.length;
   }
 
@@ -3833,6 +4708,7 @@
   }
   function followAttach(u){
     if(!u || u===commander || u.hp<=0 || u.isRouted || u.charge)return false;
+    acceptUnitAction(u,'主将已召集该队');
     u.following=true;
     u.goal={follow:commander.id, keepDist:FOLLOW.RING, escort:false};
     u.rallyId=null;u.syncId=null;u.targetId=null;u.hold=null;u.order='FOLLOW';
@@ -4156,7 +5032,21 @@
     damage=Math.max(1,Math.min(damage,Math.round(target.maxHp*AWARE.MAX_HIT)));
     const kind=attacker.type==='弓兵'?'ranged':'melee';
     const audibleFrom=kind==='ranged'?shotSoundAtFire(attacker):null;
-    扣减兵力(target,damage);attacker.attackTimer=attacker.cooldown;target.lastHitBy=attacker.id;
+    observePost(attacker,'strikes');
+    const postHit=observePost(target,'hits');
+    const aidAtPost=target._post?.aidId&&onPost(target);
+    const lossOnHit=扣减兵力(target,damage);
+    if(postHit){
+      postHit.loss+=lossOnHit;
+      if(aidAtPost)postHit.atLoss+=lossOnHit;
+    }
+    const encircling=attacker._post?.ring,encircled=target._post?.ring;
+    if(encircling){
+      encircling.stats.strikes++;
+      if(target.id===encircling.foeId){encircling.stats.onTarget++;encircling.stats.damage+=lossOnHit;}
+    }
+    if(encircled){encircled.stats.hits++;encircled.stats.loss+=lossOnHit;}
+    attacker.attackTimer=attacker.cooldown;target.lastHitBy=attacker.id;
     // 160 D3：仅远程发射进入画面和声音箭矢队列，近战只记录实际命中。
     if(kind==='ranged')pushShot(attacker,target,damage>0,audibleFrom);
     // 78：挨了这一下＝知道有人要杀你，伏击的"不动"到此为止（不还手会被打死，那不是军令是事故）。
@@ -4276,7 +5166,7 @@
         }
         toast(`${target.name}被击破！${note}附近友军士气 −${破军}。${attacker.team==='blue'?'我方':'敌方'}士气振奋${attacker.hp>0?`，${attacker.name} +${MORALE.KILL_SELF}`:''}。${capMiss}`);
       }}
-    else toast(`${attacker.name}从${arc}攻击${target.name}，造成 ${damage} 点伤害${counter>1?'（兵种克制）':''}${surround>1?`（${surround}面包夹）`:''}；目标生命 ${target.hp}/${target.maxHp}、士气 ${Math.round(target.morale)}。`);
+    else toast(`${attacker.name}从${arc}攻击${target.name}，造成 ${damage} 点伤害${counter>1?'（兵种克制）':''}${surround>1?`（${surround}面包夹）`:''}；目标生命 ${Math.round(target.hp)}/${target.maxHp}、士气 ${Math.round(target.morale)}。`);
   }
 
   // 敌军营级状态机：巡逻 → 目视接敌 → 交战 → 失去接触后查证 → 回到巡逻
@@ -4538,6 +5428,55 @@
     return best;
   }
   // 玩家部队的驻守 / 撤退 / 攻击维持逻辑
+  // 接近目标前保持梯次，避免弓骑越过前队。过桥中途不因队距停在桥上。
+  // 这里只决定是否让行；接敌停步、伤害、视线、溃退都沿用原规则。
+  // 各队终点可相差数格。以共同的下一座桥为基准，避免后队因营位远而先踏上桥面。
+  // 只在岸上、行至桥口附近生效，已上桥的队伍不会因阵型等待而停住。
+  function viaSpacing(u,front){
+    const us=u._post.via.mouths,point=front._post.via.mouths;
+    for(const m of us){
+      const left=u.path.length-m.remaining;
+      if(left<0)continue;
+      if(left>14||!m.deck)break;
+      const same=point.find(p=>p.deck===m.deck);
+      if(same){
+        if(u._post.role==='reserve'&&left<=1&&front._post.via.on&&crossingAtPoint(front)===m.deck)
+          return 0;
+        return left-(front.path.length-same.remaining);
+      }
+      break;
+    }
+    return u.path.length-front.path.length;
+  }
+  function screenWait(u){
+    const post=u._post;
+    if(!post?.pointId||post.pointId===u.id||u.order!=='DEFEND'||u.isRouted)return false;
+    const front=unitById(post.pointId);
+    if(!front||front.hp<=0||front.isRouted||front._post?.id!==post.id||
+       !front.hold||front.path.length<=6||CROSSABLE(tileBase(u.x,u.y)))return false;
+    const support=post.role==='support', gap=support?3:6;
+    // 迂回会先背离目的地，过了第一座桥仍可能要绕行。用余下步数控制先后，保留弓兵援射例外。
+    const left=distance(front,front.hold);
+    if(post.via&&front._post.via?viaSpacing(u,front)>=gap:distance(u,front.hold)>=left+gap)return false;
+    // 前队在林口接敌时，三格梯次可能恰好把弓兵挡在同片林地的发现距离外。
+    // 只参考前队正在目视的目标，沿自己的合法路线最多看两个前方格。实际射击
+    // 仍须本队亲见，且不允许为了支援越过前队、跑上桥面或进入禁区。
+    if(support&&front.targetId&&!u.holdFire){
+      const foe=targetById(front.targetId);
+      if(foe&&canSee(front,foe)&&!canSee(u,foe)){
+        for(let i=0;i<Math.min(3,u.path.length);i++){
+          const next=u.path[i];
+          if(next.x===u.x&&next.y===u.y)continue;
+          if(distance(next,front.hold)<left+1.5||distance(next,u)>2.5||
+             CROSSABLE(tileBase(next.x,next.y))||!Number.isFinite(tileCost(u,next.x,next.y))||
+             occupied(next.x,next.y,u))break;
+          const peek={...u,x:next.x,y:next.y,cx:next.x,cy:next.y};
+          if(distance(peek,foe)<=u.range&&canSee(peek,foe))return false;
+        }
+      }
+    }
+    return true;
+  }
   function unitThink(u,dt){
     if(u.hp<=0||result)return;
     if(u.isRouted){u.state='溃退';return;}
@@ -4604,7 +5543,8 @@
     //   逐格播报会把消息栏刷满，等于没有播报。
     if(u.order==='DEFEND'){
       if(u.path.length){
-        u.state=u.holdWalk==='BACK'?'归位':(u.holdWalk==='CHASE'?'迎敌':'移动');
+        u.state=screenWait(u)?(u._post.role==='reserve'?'留后预备':'随队支援'):
+          u.holdWalk==='BACK'?'归位':(u.holdWalk==='CHASE'?'迎敌':'移动');
         return;
       }
       const h=holdOf(u);
@@ -5207,6 +6147,7 @@
         //   期间照常挨打与还击（还击走交火结算，只看 targetId，不看这一条）。
         const through=u.order==='MOVE'&&!!u.breakout;
         if(!through&&ENGAGE_STOP.includes(u.order)&&stopFoe&&canSee(u,stopFoe)&&distance(u,stopFoe)<=u.range+RANGE_EPS+REACH2){u.state='接敌停步';continue;}
+        if(screenWait(u)){u.spd=0;continue;}
         ensureCont(u);
         let timeLeft=dt;
         while(u.path.length&&timeLeft>0){
@@ -5269,15 +6210,20 @@
                 if(u.order==='DEFEND'){
                   u.state='驻守';
                   // 只有"奉命开赴守位"那一趟才播报；迎敌/归位是碎步，逐格播报等于没有播报
-                  if(u.holdWalk==null)toast(`${u.name}已到达并开始驻守。`);
+                  if(!u._post){
+                    if(u.holdWalk==null)toast(`${u.name}已到达并开始驻守。`);
+                  }
                   u.holdWalk=null;
                 }
-                else if(u.order==='RETREAT'){u.order=u.hold?'DEFEND':null;u.state=u.hold?'驻守':'待命';if(u.hold)toast(`${u.name}已撤至指定位置并驻守。`);else toast(`${u.name}已撤至后方。`);}
+                else if(u.order==='RETREAT'){
+                  u.order=u.hold?'DEFEND':null;u.state=u.hold?'驻守':'待命';
+                  if(!u._post?.pinReturn&&!u._post?.guardBank)toast(u.hold?`${u.name}已撤至指定位置并驻守。`:`${u.name}已撤至后方。`);
+                }
                 else if(u.order==='RALLY'){u.state='集结待命';}   // 集结不逐支播报，等 checkRally 统一提示
                 else if(u.order==='ADVANCE'){u.state='推进';}     // 推进是单步走的：到步不播报，goalStep 决定继续或收尾
                 // 到点即战（74）：以前这里说"已抵达目的地"，然后人就没了下文——
                 //   order 还挂着 MOVE，谁也不会再管它。现在当场转驻守，守位＝脚下这一格。
-                else if(u.order==='MOVE'){settleIntoHold(u);toast(`${u.name}已抵达目的地，就地驻守。`);}
+                else if(u.order==='MOVE'){settleIntoHold(u);if(!u._post?.ring)toast(`${u.name}已抵达目的地，就地驻守。`);}
                 // 129：跟随不是"去某地"，是"一直跟着走"——它会每 3 格重新铺一次短路径
                 //   （followStep 里 `p.slice(0,3)`），走完那 3 格就掉进这里。不单独挡掉的话，
                 //   跟随中的部队每秒播一次"XX队已抵达目的地"，一屏全是这句，真正的战报全被顶掉。
@@ -5345,7 +6291,11 @@
         }
           if(distance(u,t)<=u.range+RANGE_EPS+REACH2){
             u.attackTimer-=dt;
-            if(u.attackTimer<=0){attack(u,t);changed=true;}
+            if(u.attackTimer<=0){
+              attack(u,t);
+              if(u.team==='blue'&&t.hp<=0)confirmedDefeats.add(t.id);
+              changed=true;
+            }
           } else if(u.order==='DEFEND'||u.order==='ADVANCE'||u.order==='MOVE'){u.targetId=null;}
       }
 
@@ -5361,6 +6311,7 @@
       recordTeamSightings();
       if(updateSites(dt))changed=true;
       observeSites();
+      trackRotations();
       // 5.9) 胜负：**地图自带的胜利条件优先**（2026-12-04 上司定）。
       //   有 scenario 就完全不看"主将阵亡"那条一般规则——本图阶段 1 没有敌军、阶段 2 的敌军
       //   没有主将队，一般规则一进关就会判我方胜。一般规则保留给没有场景的地图，行为不变。
@@ -5625,6 +6576,81 @@
   }
 
   const READ = {
+    defeatConfirmed(id){return confirmedDefeats.has(id);},
+    sightedTarget,ringTargets,ringState,
+    // 仅供我方尚可行动的部队比对新旧行动。不会泄露敌方命令或位置。
+    orderRevision(id){
+      const u=units.find(ally=>ally.id===id);
+      return u&&u.hp>0&&!u.isRouted?(u._orderRevision||0):null;
+    },
+    // 一次只估算一队。沿用营外选位规则、己方承诺的间距与禁区，屏蔽所有动态占位。
+    // 不改变行动标记。连第一候选也算不出路径时只说估算不足，不能断言该营已被封锁。
+    aidRoute(id,siteId){
+      const u=units.find(a=>a.id===id&&a!==commander&&a.hp>0&&!a.isRouted);
+      const site=siteState.find(a=>a.id===siteId);
+      if(!site||!u||result)return null;
+      const reserved=[];
+      for(const a of units){
+        if(a===u||a._post?.siteId!==site.id||a.hp<=0||a.isRouted)continue;
+        if(a.hold)reserved.push(a.hold);
+        if(a._post.rotation?.home)reserved.push(a._post.rotation.home);
+      }
+      const deployment={reinforceOnly:true,reserved,supportIds:u.type==='弓兵'?[u.id]:[]};
+      const slot=captureSlots([u],site,deployment,true).slots[0];
+      if(!slot)return {ok:false,why:'暂时无法估计营外援位或路线'};
+      const speed=u.speed*(u.stance==='FORMED' ? .8 : 1);
+      const seconds=pathCost(u,slot.path)/speed;
+      return Number.isFinite(seconds)?{ok:true,role:slot.role,seconds:Math.ceil(seconds),
+        crossings:routeBridges(slot).length}:{ok:false,why:'行军时间未知'};
+    },
+    // 仅比较友军按公开地形前往营内、援射位时的渡口序列。预估不探测隐蔽单位，
+    // 不签发行动，也不返回路径。真实军令仍独立复核占用、射界及路径能否衔接。
+    screenRoute(frontId,bowId,siteId){
+      const site=siteState.find(s=>s.id===siteId);
+      const own=id=>units.find(u=>u.id===id&&u!==commander&&u.hp>0&&!u.isRouted);
+      const a=own(frontId),b=own(bowId);
+      if(!site||!a||!b||a===b||!a.group||a.group!==b.group||a.type==='弓兵'||b.type!=='弓兵')return null;
+      const {slots}=captureSlots([a,b],site,{pointId:a.id,supportIds:[b.id]},true);
+      return slots.length===2?shareBridges(slots):null;
+    },
+    viaBridge(id,siteId,bridgeId){
+      const u=units.find(a=>a.id===id&&a!==commander&&a.hp>0&&!a.isRouted);
+      const site=siteState.find(a=>a.id===siteId);
+      if(!u||!site||!viaDeck(bridgeId))return null;
+      const v=viaGuide(u,site,bridgeId);
+      return v.ok?{ok:true,more:v.to!==v.goal}:{ok:false,why:v.why};
+    },
+    aidAction(orderId){
+      const stats=aidActions.get(orderId);
+      return stats?{...stats}:null;
+    },
+    bridgeAction(orderId){
+      const stats=bridgeActions.get(orderId);
+      return stats?{...stats}:null;
+    },
+    bridgeApproach(id,bridgeId){
+      const u=units.find(ally=>ally.id===id),head=u&&guardHead(bridgeId);
+      if(!head)return null;
+      const x=Math.round(u.x),y=Math.round(u.y);
+      return {distance:Math.hypot(x-head.x,y-head.y),cell:y*COLS+x,onCrossing:CROSSABLE(tileBase(x,y)),
+        stationed:u._post?.bridgeId===bridgeId&&!u._post.pinReturn&&onPost(u),
+        returned:u._post?.bridgeId===bridgeId&&!!u._post.pinReturn&&onPost(u)};
+    },
+    siteApproach(id,siteId){
+      const u=units.find(ally=>ally.id===id),s=siteState.find(site=>site.id===siteId);
+      if(!u||!s)return null;
+      return {inside:inRect(u,s,0),distance:Math.hypot((s.x1+s.x2)/2-u.x,(s.y1+s.y2)/2-u.y),
+        onCrossing:CROSSABLE(tileBase(Math.round(u.x),Math.round(u.y))),stationed:onPost(u),
+        ...(u._post?.siteId===siteId&&u._post.via?{via:viaSnapshot(u._post.via)}:{}),
+        overlap:u._post?.siteId===s.id&&u._post.rotation?.since!=null?simTime-u._post.rotation.since:null,
+        requiredOverlap:RELIEF_OVERLAP,
+        cell:Math.round(u.y)*COLS+Math.round(u.x)};
+    },
+    postActive(id,orderId){
+      if(!Number.isSafeInteger(orderId)||orderId<=0)return false;
+      const u=units.find(ally=>ally.id===id);
+      return !!(u&&u.hp>0&&!u.isRouted&&u._post?.id===orderId);
+    },
     bounds: () => ({ x1: 0, y1: 0, x2: COLS - 1, y2: ROWS - 1 }),
     river: () => readRiverSpan(),
     crossings: () => readCrossings(),
@@ -5855,7 +6881,7 @@
     taskCovers.set(coverId,rel);
     return {coverId,acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:null};
   }
-  function updateTaskCover(coverId,task){
+  function updateTaskCover(coverId,task,routeIds){
     const rel=taskCovers.get(coverId);
     if(!rel||rel.ended)return {acceptedIds:[],state:'ended',reason:'掩护关系已结束'};
     const checked=validateCoverTask(task);
@@ -5869,6 +6895,20 @@
     }
     if(task&&rel.task&&task.taskId!==rel.task.taskId&&task.phase!=='active')
       return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:'任务实例不匹配'};
+    if(routeIds!==undefined){
+      // 原保护名单不变。只允许本次行动仍在执行的子集带路，点名另调者不再牵引全队。
+      if(!Array.isArray(routeIds)||!routeIds.length||routeIds.some(id=>!rel.protectedIds.includes(id)))
+        return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:'带路分队超出保护名单'};
+      const next=[...new Set(routeIds)];
+      if(next.join('/')!==(rel.routeIds||rel.protectedIds).join('/')){
+        rel.routeIds=next;rel.route=null;
+        for(const id of rel.acceptedIds){
+          const u=unitById(id);
+          if(!u||u._taskCoverId!==coverId||u.isRouted||u.hp<=0)continue;
+          u._taskCoverPlanAt=-Infinity;u._taskCoverTarget=null;u.path=[];u.targetId=null;
+        }
+      }
+    }
     const same=JSON.stringify(rel.task)===JSON.stringify(checked.task);
     if(!same){rel.task=checked.task;rel.activeTaskId=checked.task&&checked.task.taskId||null;rel.route=null;rel.lastPlanAt=-Infinity;}
     return {acceptedIds:rel.acceptedIds.slice(),state:coverStateOf(rel),reason:null};
@@ -5892,7 +6932,7 @@
     const states=live.map(u=>taskCoverActualState(u,rel)).filter(Boolean);
     const ended=rel.ended||!live.length||!protectedLive.length;
     const state=ended?'ended':(states.length===live.length&&states.length&&states.every(s=>s===states[0])?states[0]:null);
-    return {acceptedIds:live.map(u=>u.id),state,reason:rel.reason||(ended?'没有可执行掩护的部队':null)};
+    return {acceptedIds:live.map(u=>u.id),routeIds:(rel.routeIds||rel.protectedIds).slice(),state,reason:rel.reason||(ended?'没有可执行掩护的部队':null)};
   }
   function taskCoverActualState(u,rel){
     const s=u._taskCoverState;if(!s)return null;
@@ -5913,7 +6953,10 @@
     return null;
   }
   // 仅在新令已通过校验、即将接管行动时调用。
+  function markOrderChange(u){u._orderRevision=(u._orderRevision||0)+1;}
   function acceptUnitAction(u,reason){
+    markOrderChange(u);
+    u._post=null;
     u._attackOrderTargetId=null;
     detachTaskCoverUnit(u,reason);
   }
@@ -6017,7 +7060,7 @@
     for(const rel of taskCovers.values()){
       if(rel.ended)continue;
       const bs=rel.acceptedIds.map(id=>unitById(id)).filter(u=>u&&u._taskCoverId===rel.coverId&&u.hp>0&&!u.isRouted);
-      const as=rel.protectedIds.map(id=>unitById(id)).filter(u=>u&&u.team==='blue'&&u.hp>0&&!u.isRouted);
+      const as=(rel.routeIds||rel.protectedIds).map(id=>unitById(id)).filter(u=>u&&u.team==='blue'&&u.hp>0&&!u.isRouted);
       if(!bs.length||!as.length){cancelTaskCover(rel.coverId,!as.length?'被掩护部队已无可作战单位':'没有可执行掩护的部队');continue;}
       const known=enemyFogState();
       const task=rel.task;
@@ -6171,7 +7214,7 @@
     //   drainReconEvents() 取走即清空（学 drainShots），reconStateOf(unit) 读当前阶段与剩余停留，
     //   RECON 是常量块（DWELL 与四种结束由头 why）。三者都不改任何字段。
     orderRecon,drainReconEvents,reconStateOf,RECON,
-    orderTaskCover,updateTaskCover,cancelTaskCover,getTaskCover,
+    orderTaskCover,updateTaskCover,cancelTaskCover,getTaskCover,endAid,settleGuard,endPin,retryPin,fallBackVia,
     // 认知与状态更新（aware_test 探针直接调用）
     updateAwareness,directionTo,turnToward,attack,
     enemyThink,patrolStep,clampToZone,findBackoffCell,unitThink,
@@ -6183,7 +7226,7 @@
     // 78：条件触发与压制。condMet 是"等成了没有"的唯一判据（c 层不许自己算），
     //   setHoldFire/exposed 是"伏着不动"的唯一开关，setArmed 是把"在等什么"挂到部队上。
     condMet,setHoldFire,exposed,setArmed,foeMatchesKind,watchersOf,
-    groupAssign,ringPositions,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
+    groupAssign,ringPositions,orderRing,updateRing,endRing,stanceUnitsOn,stanceUnitsOff,stopUnits,retreatUnits,absorbNear,
     // 撤退-1：脱离接触的落点算法。retreatDisengage(list, foes) 是 c 层入口；
     //   nearestFallbackPoint(unitOrList, foes) 只选点不下令（返回 {x,y,kind,name}|null）。
     retreatDisengage,nearestFallbackPoint,

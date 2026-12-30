@@ -287,6 +287,7 @@
     dtCap: 0.1        // 一帧最多按 100ms 算：切后台回来时别一步跨完
   };
   let drawDt = 1 / 60;        // 本帧帧长（秒），draw 开头写。只用来算"这一帧最多追多少像素"
+  let lastDrawStep = null;
   let fxPrevT = 0;            // 上一帧的时钟（算帧长用）
   let sceneKey = '';          // 场景指纹：换图/换局就清掉缓存，免得兵从上一局的位置滑过来
 
@@ -485,6 +486,7 @@
   // 124：冲锋瞄准中的方向（{dx,dy} 已归一）。null＝没在瞄。
   //   **必须在这一层声明**：draw() 会读它，若声明放在下面的接线区，首帧 draw 就撞 TDZ。
   let aim = null;
+  let keyChargeAiming = false;
 
   // selected＝详情面板正在看的（可以是任何友军）；selection＝真正受令的（只能是主将）。
   // 两者分开是这套指挥权模型的地基，见下方 selectUnit / syncAuthority。
@@ -610,7 +612,7 @@
       //   156：界定"画面外"的是 offScreen（不是主将视野半径），与主地图、小地图同一把尺子。
       const v=lagView(u)||u;
       const txt=u.hp>0
-        ? `${u.type} · ${u.speed} 格/秒 · ${v.hp}/${v.maxHp} HP · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'}${v.forced?'·加速':''} · ${S.alertWord(v)} · ${v.state}${v.stale>0?` · 情报 ${v.stale.toFixed(1)}s 前`:''}`
+        ? `${u.type} · ${u.speed} 格/秒 · ${Math.round(v.hp)}/${v.maxHp} HP · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'}${v.forced?'·加速':''} · ${S.alertWord(v)} · ${v.state}${v.stale>0?` · 情报 ${v.stale.toFixed(1)}s 前`:''}`
         : (u.captured ? '被俘' : '阵亡');
       // 121：签名里必须带**名字和兵种**。以前只比状态文字（`txt` 里没有名字），
       //   改名之后这一行会一直显示旧名，直到 hp/士气/状态恰好变一次才刷新——
@@ -638,7 +640,7 @@
         const v=lagView(u)||u;
         if(v.stale>0){
           t=`${u.name} · 情报约 ${v.stale.toFixed(1)} 秒前\n`
-           +`生命 ${v.hp}/${v.maxHp} · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'} · 状态：${v.state}\n`
+           +`生命 ${Math.round(v.hp)}/${v.maxHp} · 士气 ${Math.round(v.morale)}（${S.moraleWord(v.morale)}） · ${v.stance==='FORMED'?'列阵':'未列阵'} · 状态：${v.state}\n`
            +`位置 (${Math.round(v.x)}, ${Math.round(v.y)}) · 认知：${S.alertWord(v)}\n`
            +`它已经走出画面，这是信使刚带回的旧情报；要实时，把主将带过去、或者把它挪回画面里。`;
         } else {
@@ -703,7 +705,7 @@
         const armedTxt=u.armed
           ? `\n待触发：等${u.armed.text} · 已挂 ${Math.max(0,S.simTime-u.armed.since).toFixed(0)} 秒${u.holdFire?' · 伏着不动（被打了才还手并暴露）':''}`
           : (u.holdFire?'\n伏击中：不主动接敌（被打了才还手并暴露位置）':'');
-        t=`生命 ${u.hp}/${u.maxHp} · 士气 ${Math.round(u.morale)}（${S.moraleWord(u.morale)}） · 精力 ${Math.round(u.stamina)} · 状态：${u.state}${u.path.length?` · 剩余 ${u.path.length} 格`:''}${grp}\n${edge} · 伤害系数 ×${S.zealOf(u.morale).toFixed(2)}${extras.length?` · ${extras.join(' · ')}`:''}\n阵型：${formTxt}${leadTxt}\n${visionLine}\n认知：${aware}${armedTxt}`;
+        t=`生命 ${Math.round(u.hp)}/${u.maxHp} · 士气 ${Math.round(u.morale)}（${S.moraleWord(u.morale)}） · 精力 ${Math.round(u.stamina)} · 状态：${u.state}${u.path.length?` · 剩余 ${u.path.length} 格`:''}${grp}\n${edge} · 伤害系数 ×${S.zealOf(u.morale).toFixed(2)}${extras.length?` · ${extras.join(' · ')}`:''}\n阵型：${formTxt}${leadTxt}\n${visionLine}\n认知：${aware}${armedTxt}`;
         }
       }
     }
@@ -869,6 +871,10 @@
         const shift=B*(impact.rush?.8:.38)*pulse;
         x=Math.max(bounds.x0,Math.min(bounds.x1,x+impact.dx*shift));
         y=Math.max(bounds.y0,Math.min(bounds.y1,y+impact.dy*shift));
+      }
+      // 行军微摆、后撤和受击位移可能把已经在岸上的兵推出岸线。只取消越界的这一笔。
+      if((x!==m.x||y!==m.y)&&S.tileBase(Math.floor(x/S.TILE),Math.floor(y/S.TILE))==='river'){
+        x=m.x;y=m.y;
       }
       return {x,y,leader:m.leader,kind:m.kind};
     });
@@ -1779,6 +1785,11 @@
     // 156：本帧帧长＋场景指纹。帧长只用来算"这一帧最多追多少像素"，不参与任何逻辑；
     //   指纹与地形烘图同一个口径（尺寸＋种子），换了图/开了新局就把坐标缓存清掉。
     drawDt = Math.min(DRAW_JOIN.dtCap, Math.max(0.001, (fxT - fxPrevT) / 1000));
+    // 加速推演时两次绘制之间可能已经走完一段过桥路线。不能再用墙钟帧长把兵从旧位置直线拖过河。
+    // 普通帧和后台恢复仍受 100ms 的追赶上限保护，只有确实推进的战场时间才能扩大这一次的距离。
+    const advanced = lastDrawStep == null ? 0 : S.simTime - lastDrawStep;
+    lastDrawStep = S.simTime;
+    if(advanced > DRAW_JOIN.dtCap + 1e-6) drawDt = advanced;
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
@@ -2967,9 +2978,44 @@
       if(key==='g'||key==='G'){ doAbsorb(); return; }
       // 技能键快捷键：Q 戒备 / W 出击 / E 领军 / F 冲锋（与键上标的字母一致）。
       // 复用按钮自己的 click 处理，不另写一套逻辑；方向键与 WASD 已在上面冲锋微调处优先消费。
-      const skillMap={q:'stanceButton',w:'postureButton',e:'followButton',f:'chargeButton'};
+      if(key.toLowerCase()==='f'){
+        const button=document.getElementById('chargeButton');
+        if(!button||button.disabled||e.repeat||keyChargeAiming)return;
+        if(S.chargeState?.()){
+          S.chargeStop?.(S.commander,'收住冲锋');flush();refresh();return;
+        }
+        if(!S.commander||S.commander.hp<=0||S.commander.isRouted){
+          S.chargeStart?.(0,0);flush();refresh();return;
+        }
+        keyChargeAiming=true;aimBegin();
+        window.addEventListener('pointermove',keyChargeMove);
+        return;
+      }
+      const skillMap={q:'stanceButton',w:'postureButton',e:'followButton'};
       const skillBtn=skillMap[key.length===1?key.toLowerCase():key];
       if(skillBtn){ const b=document.getElementById(skillBtn); if(b&&!b.disabled){b.click();} return; }
+    });
+    document.addEventListener('keyup',ev=>{
+      if(String(ev.key||'').toLowerCase()!=='f'||!keyChargeAiming)return;
+      keyChargeAiming=false;window.removeEventListener('pointermove',keyChargeMove);
+      // 捕获松键，军令簿的冒泡隔离不能留下旧手势；面板内松键只取消。
+      if(/^(INPUT|TEXTAREA|SELECT)$/.test(ev.target?.tagName||'')||
+         ev.target?.isContentEditable||ev.target?.closest?.('#missionBook')){
+        aimCancel();return;
+      }
+      aimRelease();
+    },true);
+    // 原生 select 弹出层也可能吞掉松键；焦点进入编辑区或军令簿时先结束手势。
+    document.addEventListener('focusin',ev=>{
+      if(!keyChargeAiming)return;
+      if(/^(INPUT|TEXTAREA|SELECT)$/.test(ev.target?.tagName||'')||
+         ev.target?.isContentEditable||ev.target?.closest?.('#missionBook')){
+        keyChargeAiming=false;window.removeEventListener('pointermove',keyChargeMove);aimCancel();
+      }
+    },true);
+    if(typeof window!=='undefined'&&window.addEventListener)window.addEventListener('blur',()=>{
+      if(!keyChargeAiming)return;
+      keyChargeAiming=false;window.removeEventListener('pointermove',keyChargeMove);aimCancel();
     });
   }
 
@@ -3171,6 +3217,7 @@
   //   按住冲锋键不放、拖到想冲的方向、松手。拖得离主将不足 1.5 格算取消，
   //   免得"手抖点了一下按钮"就把主将冲出去。
   function aimBegin(){ aim=null; }
+  function keyChargeMove(e){if(keyChargeAiming)aimMove(e.clientX,e.clientY);}
   function aimMove(clientX,clientY){
     if(!S.commander||S.commander.hp<=0){aim=null;return;}
     const rect=canvas.getBoundingClientRect();
@@ -3397,7 +3444,7 @@
     const capPhase=ph&&ph.find(p=>Array.isArray(p.camps)&&p.camps.length);
     if(capPhase){
       const campNames=capPhase.camps.map(id=>{const s=(S.sites||[]).find(x=>x.id===id);return s?s.name:id;}).join('、');
-      setH('helpSitesLegend',siteBase+`<b>本局第 ${ph.indexOf(capPhase)+1} 步要求 ${escCopy(campNames)} 同时占满</b>（人一撤控制度就回落）`);
+      setH('helpSitesLegend',siteBase+`<b>本局第 ${ph.indexOf(capPhase)+1} 步要求 ${escCopy(campNames)} 同时占满</b>（未占满撤离会损失进度，占满后保留归属，直到敌军夺回）`);
     }else if(scn&&scn.id){
       setH('helpSitesLegend',siteBase+'本局只作驻扎回血，不作通关条件');
     }else{

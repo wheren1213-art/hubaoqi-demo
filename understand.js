@@ -1733,7 +1733,15 @@
     //   注意 cmdNorm 已经把标点删掉了，所以这里不能靠标点划界，只能限制 1~4 字。
     t=t.replace(/跟(?!着|紧|上|住|来|进|入|前|随|同)([^]{1,4}?)走/g,'跟着$1');
     // 144：地名先收，再收兵种词（两者不重叠，顺序只为可读）
-    return unitSoundFix(placeSoundFix(t));
+    t=unitSoundFix(placeSoundFix(t));
+    // 只补齐确指本图营地的「占」。保留问句、定语和其他地点的原意。
+    if(t.includes('占')&&!/(?:谁|敌军|敌方|我方|被)占/.test(t)){
+      for(const l of REG.landmarks||[]){
+        if(l.kind==='camp'&&l.name&&t.endsWith('占'+l.name))
+          return t.slice(0,-l.name.length)+'领'+l.name;
+      }
+    }
+    return t;
   }
   // 是否发生了错字纠正（用于回显提示"已把 X 理解为 Y"）
   function cmdCorrected(raw){
@@ -2247,11 +2255,22 @@
   function isSuppressClause(s){return SUPPRESS_RE.test(s)||SUPPRESS_ANY.test(s);}
   // 中文数字（"等两秒"）。与 gridCount 同一个口径，但这里拿到的是不带"格"的数。
   function cnNum(s){
-    if(/^[0-9]+$/.test(s))return +s;
-    if(s==='十')return 10;
-    if(s.length===2&&s[0]==='十')return 10+(CN_NUM[s[1]]||0);
-    if(s.length===2&&s[1]==='十')return (CN_NUM[s[0]]||1)*10;
-    return CN_NUM[s[0]]||null;
+    if(/^[0-9]+$/.test(s))return Number.isSafeInteger(+s)?+s:null;
+    const m=/^([一二两三四五六七八九])?十([一二三四五六七八九])?$/.exec(s);
+    if(m)return (CN_NUM[m[1]]||1)*10+(CN_NUM[m[2]]||0);
+    return CN_NUM[s]||null;
+  }
+  // 计时必须读整个数词。半秒、一两秒、负数和“三到五”都没有唯一的正整数。
+  const WAIT_NUMBER=/([0-9零〇一二两三四五六七八九十百千万半几多俩]+)\s*秒(?:钟)?/;
+  function timer(s){
+    const m=WAIT_NUMBER.exec(s);
+    if(!m||s.indexOf('秒')!==s.lastIndexOf('秒'))return null;
+    const head=s.slice(0,m.index).trim(),tail=s.slice(m.index+m[0].length).trim();
+    if(/(?:[-－~～至负.．点]|[0-9零〇一二两三四五六七八九十几百千万](?:\s*到|分|、|\s+)|大约|大概|约|差不多|至少|至多)$/.test(head)||
+       /\d\s+\d\s*秒/.test(s)||/^(?:左右|以内|之内|多|半|上下)/.test(tail))return null;
+    const n=m[1],hundred=/^([一二两三四五六七八九])百(?:[零〇]([一二三四五六七八九])|([一二三四五六七八九]十[一二三四五六七八九]?))?$/.exec(n);
+    const sec=hundred?100*CN_NUM[hundred[1]]+(cnNum(hundred[2]||hundred[3])||0):cnNum(n);
+    return sec>0?{head,tail,sec}:null;
   }
   // 条件短语 → when。认不出就是 null（不猜）。
   //   · 带"过河/一半/半渡/渡到"的不认：「等他们渡河到一半」要的是"半渡而击"，
@@ -2259,10 +2278,28 @@
   function condOfCond(s){
     const t=(s||'').replace(COND_LEAD,'');
     if(/渡河|过河|一半|半渡|渡到/.test(t))return null;
-    const sec=/([0-9]+|[一二两三四五六七八九十]{1,3})\s*秒/.exec(t);
-    if(sec){const n=cnNum(sec[1]);if(n)return {kind:'elapsed',sec:n};}
-    if(PERCEIVE.test(t)&&FOE_RE.test(t)){
-      const w={kind:'sight',who:CMDER_RE.test(t)?'commander':'foe'};
+    if(t.includes('秒')){
+      const time=timer(t);
+      return time&&!PERCEIVE.test(t)?{kind:'elapsed',sec:time.sec}:null;
+    }
+    const sight=PERCEIVE.exec(t);
+    if(sight){
+      const seen=t.slice(sight.index+sight[0].length);
+      if(sight[0].startsWith('听')||/或|以及|并且/.test(seen))return null;
+      const names=(REG.leaders||[]).filter(l=>l.side==='red'&&l.name&&
+        (seen.includes(l.name)||(l.courtesy&&seen.includes(l.courtesy))));
+      if(names.length>1||(!FOE_RE.test(seen)&&!names.length))return null;
+      const w={kind:'sight',who:CMDER_RE.test(seen)?'commander':'foe'};
+      const types=[['弓兵',/弓兵|弓箭手|敌弓/],['骑兵',/骑兵|骑军|敌骑/],['枪兵',/枪兵|步兵|敌枪/]]
+        .filter(([,re])=>re.test(seen)).map(([type])=>type);
+      if(types.length>1)return null;
+      if(types.length)w.type=types[0];
+      if(names.length){
+        const leader=names[0];
+        const group=/(?:部|麾下|所率)/.test(seen)||!!w.type;
+        w.foeIds=group?foeGroupIds(leader.name):[leader.id];
+        w.label=leader.name+(group?'部':'')+(w.type||'');
+      }else if(w.type)w.label=(w.who==='commander'?'敌主将的':'敌')+w.type;
       const d=/([0-9]+|[一二两三四五六七八九十]{1,3})(?:个)?\s*格/.exec(t);
       if(d&&cnNum(d[1]))w.dist=cnNum(d[1]);
       return w;
@@ -2271,19 +2308,99 @@
   }
   // 一条指令 → {ok, pre:[前段文字], suppress:bool, mainText, cond, condText}
   //   返回 null 表示"这句话没有条件结构"，走原来的路（不改变任何既有行为）。
+  function hasConditionOrder(s){
+    // 沿用本图营地的“占西营”归一化，避免普通指令能听懂、放进条件句却被拒绝。
+    return primaryActionIn(s)||(s.includes('占')&&primaryActionIn(cmdNorm(s)));
+  }
+  const MISS_SIGHT=/(?:没(?:有)?|未|不|别)(?:看到|看见|发现|见到|遇到|听到|望见|遇见)|(?:看|遇|见|听|找)不(?:到|见)|未见/;
+  const conditionFail=reason=>({ok:false,seg:1,reason});
+  // 明说“到位后”时，到达/确认占领与之后的等令是两个独立节点。
+  // 先拆出前令。不要让原来的“就、再”把前令和目击对象合成一个地点。
+  function afterArrival(raw){
+    const match=/(?:之后|以后|然后|后(?!退|撤|排|方|面|卫|营)|再(?=等(?:待)?[0-9一二两三四五六七八九十]))/.exec(raw);
+    if(!match||!match.index)return null;
+    const pre=cmdNorm(raw.slice(0,match.index));
+    if(PERCEIVE.test(pre)||pre.includes('秒'))return null;
+    const rest=raw.slice(match.index+match[0].length).replace(/^[\s，,；;。]+/,'').replace(/^再(?!过)/,'');
+    if(!(PERCEIVE.test(rest)||MISS_SIGHT.test(rest)||/秒|等到|直到|待到/.test(rest)))return null;
+    const head=pre.replace(/(?:到位|到了|抵达|到达|站稳|拿下|攻下|占领|夺下|攻占|占好|到齐)了?$/,'');
+    if(!hasConditionOrder(head)||/^(?:直到|等到|待到)/.test(head)||/(?:别|不要|禁止|不许|如果|要是)/.test(head))
+      return conditionFail('请说清到哪或占领哪座营，再说明要等待的条件。');
+    // 独立时间短句位于逗号前时，整句归一会把它视作口头引子。先保留各段再复核。
+    const condition=rest.split(/[，,。；;！!？?]/).map(s=>cmdNorm(s)).join('');
+    if(/或|以及|并且|(?:不要|别|禁止|不许|不准)|(?:不|勿)(?:进攻|攻击|行动|开火)/.test(condition)||
+       (condition.includes('秒')&&PERCEIVE.test(condition))||MISS_SIGHT.test(condition))
+      return conditionFail('到位后只能等一个明确条件。请分别说明时间或要看见的敌军。');
+    // 这里承接的是前令受理者。若夹带了另一部队的主语，先让玩家分开指明。
+    const start=condition.replace(/^(?:一直|如果|要是|一旦|只要|先)?(?:直到|等到|待到|等候|等待|等|待)?/,'')
+      .replace(/^(?:在)?(?:视野内|前方|附近)/,'');
+    if(!/^(?:再过|过)?(?:[0-9]+|[一二两三四五六七八九十]+)秒/.test(start)&&
+       !new RegExp('^(?:在?[0-9一二两三四五六七八九十]+(?:个)?格(?:以内|内)?)?'+PERCEIVE.source).test(start))
+      return conditionFail('请用“到位后等三秒再出发”或“到位后看到敌人就进攻”，不要更换受令人。');
+    const result=splitCondition(rest);
+    if(!result?.ok||result.pre.length||result.suppress)return conditionFail(
+      result?.reason||'到位后的触发条件和动作不完整，尚未派兵。');
+    return {...result,pre:[head],cond:{...result.cond,afterArrival:true},
+      requireCapture:/(?:拿下|攻下|占领|夺下|攻占|占好)了?$/.test(pre)};
+  }
+  function timedCondition(raw){
+    const time=timer(raw);
+    if(!time)return conditionFail('请只说一个准确的正整数秒数，例如“等三秒再去北营”。');
+    if(PERCEIVE.test(raw))return conditionFail('请分开下令。一次只等时间或敌情中的一种。');
+    const trimEnd=s=>s.replace(/[\s，,。；;]+$/,'');
+    const trimStart=s=>s.replace(/^[\s，,。；;]+/,'');
+    const act=trimStart(time.tail).replace(/^(?:以后|之后|后(?!撤|退|方|卫))[\s，,。；;]*/,'')
+      .replace(/^(?:然后|接着|随后|再(?!次)|就|才|便)[\s，,。；;]*/,'');
+    if(!act||!hasConditionOrder(act))return conditionFail('没听清计时结束后要做什么。');
+    const prefix=trimEnd(trimEnd(time.head).replace(/(?:再|先)?(?:等待|等候|等到|稍等|等|待|再过|过|停留)$/,''));
+    const clock='等'+time.sec+'秒，'+act;
+    if(/(?:之后|然后|以后|后)$/.test(prefix))return afterArrival(prefix+clock)||
+      conditionFail('请说清第一步要去哪，或占领哪座营。');
+    if(hasConditionOrder(prefix))return afterArrival(prefix+'后'+clock)||
+      conditionFail('请分开说明前令和等待时间。');
+    return splitCondition(prefix+clock)||conditionFail('请点明等待的部队和接下来的命令。');
+  }
   function extractCond(raw){
+    raw=String(raw||'');
+    // “见敌即打”是条件的简写。不要替换“看见敌人”或“未见敌军”里的半个词。
+    raw=raw.replace(/(?<!看|未|没|不|别|遇|发|撞|听)(?:见敌|遇敌)(军|人|兵)?(?=(即|便|就|才|再|进攻|攻击|打|冲|不|别|[，,。；;]))/g,
+      (_,target,next)=>'看到敌'+(target||'人')+(/^(?:进攻|攻击|打|冲)$/.test(next)?'就':''))
+      .replace(/(看到敌[人军兵])即/,'$1就');
+    if(/(?:等|等待|等候|再过|延迟).{0,8}分钟/.test(raw))
+      return conditionFail('请用整数秒说明等待时间。');
+    if(/等(?:到)?(?:敌人|敌军|敌方|他们)(?:走|离开|撤|退|来|到|进|靠近|过去)/.test(raw))
+      return conditionFail('现在可以等亲眼看到敌军或等指定秒数，无法判断这个时机。');
+    const timed=raw.includes('秒')&&/(?:等|待|延迟|再过|[0-9一二两三四五六七八九十百零几半]\s*秒)/.test(raw);
+    if(PERCEIVE.test(raw)||MISS_SIGHT.test(raw)||timed){
+      const compound=timed||/就|才|再|后|便|[，,；;]/.test(raw);
+      if(compound&&(/[?？]|吗[啊呀呢！!。\s]*$/.test(raw)||isQuestion(raw)))
+        return conditionFail('这是询问，未派兵。查看已有军令可说“查询队列”。');
+      if(compound&&MISS_SIGHT.test(raw))
+        return conditionFail('暂不支持以未发现敌军为触发条件。没有发出军令。');
+      if(compound&&/(?:听到|听见)/.test(raw))return conditionFail('目前只能以部队亲眼看见的敌军作触发条件。');
+      const clauses=raw.split(/[，,。；;！!？?]/),neg=/不要|别|不许|不准|禁止|(?:不|勿)(?:等|去|动|打|攻击|进攻|冲|撤|许|主动)/;
+      if(clauses.some((p,i)=>neg.test(p)&&!(isSuppressClause(p)&&clauses.slice(i+1).some(v=>COND_LEAD.test(v)&&PERCEIVE.test(v)))))
+        return conditionFail('这句带有否定，未发令。请单说要执行的行动，或按编号取消后续。');
+      if(timed)return timedCondition(raw);
+      const staged=afterArrival(raw);
+      if(staged)return staged;
+    }
+    return splitCondition(raw);
+  }
+  function splitCondition(raw){
     let clauses=(raw||'').split(/[，,。；;！!？?]/).map(s=>(s||'').trim()).filter(Boolean);
     // 没有标点的「遇到敌人就打」：中文里这类条件句常常一口气说完，靠"就"分界。
     //   不先切这一刀，整句会被当成一条命令，条件从句根本认不出来（splitSegments 会切成
     //   ["遇到敌人","打"]，但那时"遇到敌人"已经被当成主令去解析）。
-    if(clauses.length<2){
+    clauses=clauses.flatMap(clause=>{
       // 没有标点的一口气句：「遇到敌人就打」「全军等 3 秒再进攻」。
       //   分界词抓到了还不够，前半句必须**确实是个条件**（感知或时间），否则
       //   「全军去北桥再驻守」也会被这一刀切开——那句该交给 splitSegments。
-      const m=/^(.{1,18}?)(就|便|再|然后|才)(.{1,40})$/.exec((raw||'').trim());
+      const m=/^(.{1,32}?)(就(?!地|近|位)|便|再(?!过)|然后|才)(.{1,80})$/.exec(clause);
       if(m&&(PERCEIVE.test(m[1])||COND_LEAD.test(m[1])||/[0-9一二两三四五六七八九十]\s*秒/.test(m[1])))
-        clauses=[m[1],m[3]];
-    }
+        return [m[1],m[3]];
+      return [clause];
+    });
     if(clauses.length<2)return null;
     // ① 「… 直到 X 才 Y」
     for(let i=0;i<clauses.length;i++){
@@ -2300,10 +2417,10 @@
           reason:`「${condText}」这个条件现在说不成触发。能等的有两种：看到某支敌军（或敌主将）进视野、过几秒；`
             +`「渡河到一半」这类时机还表达不了。`};
       let mainText=(ci>0?rest.slice(ci+1):'').trim(), mi=i;
-      if(!mainText||!primaryActionIn(mainText)){
+      if(!mainText||!hasConditionOrder(mainText)){
         mainText=null;
         for(let j=i+1;j<clauses.length;j++)
-          if(primaryActionIn(clauses[j])){mainText=clauses[j];mi=j;break;}
+          if(hasConditionOrder(clauses[j])){mainText=clauses[j];mi=j;break;}
       }
       if(!mainText)
         return {ok:false,seg:i+1,reason:'只说到了条件，没说条件成立之后做什么'};
@@ -2312,20 +2429,28 @@
       //   不拼的话「全军直到看到敌主将才进攻」会让"全军"两个字单独成段——
       //   它解析不出动作，整条命令就地作废，而玩家说的是完全成立的一句话。
       if(head){
-        if(primaryActionIn(head))pre.push(head);
-        else if(mainText.indexOf(head)<0)mainText=head+mainText;
+        if(hasConditionOrder(head))pre.push(head);
+        else{
+          const sub=conditionSubject(head);
+          if(sub===null||unknownReceiver(mainText))return unknownConditionSubject(i);
+          if(sub&&!mainText.includes(sub))mainText=sub+mainText;
+        }
       }
       return buildItems(pre,clauses,mainText,cond,condText,i,mi);
     }
     // ② 「X 就 Y」：X 没有主令动作，只有条件（看见谁 / 过几秒）
     for(let i=0;i<clauses.length-1;i++){
       const c=clauses[i];
-      if(primaryActionIn(c))continue;
+      if(hasConditionOrder(c))continue;
       const cond=condOfCond(c);
-      if(!cond)continue;
+      if(!cond){
+        if(PERCEIVE.test(c)&&!isSuppressClause(c))return {ok:false,seg:i+1,reason:'没有认出唯一的目击条件，请说明等待哪支敌军。'};
+        continue;
+      }
       for(let j=i+1;j<clauses.length;j++){
-        if(!primaryActionIn(clauses[j]))continue;
+        if(!hasConditionOrder(clauses[j]))continue;
         const sub=condSubj(c);
+        if(sub===null||unknownReceiver(clauses[j]))return unknownConditionSubject(i);
         const main=(sub&&clauses[j].indexOf(sub)<0)?sub+clauses[j]:clauses[j];
         return buildItems(clauses.slice(0,i),clauses,main,cond,c,i,j);
       }
@@ -2337,27 +2462,62 @@
   //   命令会悄悄变成"对画面内所有部队"——人数变了，玩家还不知道。
   //   只认得出才用：残渣不是主语时宁可丢掉，也不要往主句里塞一段谁也解析不了的字。
   function condSubj(c){
-    const r=(c||'')
-      .replace(/[等待]+\s*[0-9一二两三四五六七八九十]{1,3}\s*秒/g,'')   // "等 3 秒"
-      .replace(COND_LEAD,'')
-      .replace(new RegExp(PERCEIVE.source,'g'),'')
-      .replace(/敌[^]{0,4}?(主将|将|军|兵|队|人)/g,'')
-      .replace(/[的了吗呢吧啊，,]/g,'').trim();
-    return r&&cmdFindSpans(r,unitWords()).length?r:'';
+    // 只从触发词之前取主语，避免把“看到敌军弓兵”里的弓兵当作我方受令者。
+    const t=cmdNorm(c);
+    const cut=[t.search(PERCEIVE),t.search(/(?:再过|过|等待|等候|等|待)?[0-9一二两三四五六七八九十]+秒/)]
+      .filter(n=>n>=0);
+    return conditionSubject(cut.length?t.slice(0,Math.min(...cut)):'');
+  }
+  function conditionSubject(head){
+    const r=cmdNorm(head).replace(/^(?:请|让|由|命令|派|如果|要是|一旦)/,'')
+      .replace(/(?:在)?(?:[0-9一二两三四五六七八九十]+格(?:内|以内)?|视野内|前方|附近)$/,'')
+      .replace(/(?:先|再|一直|稍微|一|在|等)$/,'');
+    if(!r||/^(?:我方|我军|我|当|有|现在|只要|等到|一旦|等候|延迟)$/.test(r))return '';
+    if(cmdFindSpans(r,subjectWords()).length)return r;
+    // 未登记姓名不能降级为整屏。老地图和纯条件口头语仍可只提供触发条件。
+    return REG.leaders?.length&&/^[\u3400-\u9fff]{2,9}$/.test(r)?null:'';
+  }
+  function unknownConditionSubject(i){
+    return {ok:false,seg:i+1,reason:'没有认出等待命令中的部队，请点明本局将领或兵种。'};
+  }
+  function unknownReceiver(text){
+    if(!REG.leaders?.length)return false;
+    const raw=cmdNorm(text);
+    if(foreignLeaderInSubject(raw))return true;
+    const action=raw.replace(/^(?:请|叫|派|让|命令|由|再|先|就|立即|立刻|给我|赶快|马上|迅速|全速|赶紧)*/,'');
+    const name=action.match(/^(.{2,4}?)(?=去|到|向|前往|占领|攻击|进攻|撤退|出发|驻守|守住)/)?.[1];
+    return !!(name&&!isKnownLeaderSubjectWord(name)&&!hasConditionOrder(name)&&!cmdFindSpans(name,subjectWords()).length);
   }
   // 前段里夹着"遇到普通敌人不攻击"这种压制从句：它不是一条命令，读成 STOP 就错了
   //   （"不攻击"里的否定会被 negationOf 翻成"停止"），所以先摘出来当 suppress。
   function buildItems(pre,clauses,mainText,cond,condText,condAt,mainAt){
+    // 不认识的点名对象不能降级成“随便找一支看得见的敌军”。
+    const target=cmdNorm(mainText).match(/(?:攻击|进攻|攻打|打击|活捉|击溃|追击|冲向|打)([\u3400-\u9fff]{2,4}?)(?:将军|本人|的部队)?[啊呀吧！!。]*$/)?.[1];
+    if(target&&REG.leaders?.length&&!landmarkNames().includes(target)&&!cmdFindSpans(target,foeWords()).length&&
+       !/^(?:敌人|敌军|敌主将|敌兵|对方|他们|目标|过去|起来|进去|出去|前方|前面|最近的敌人|附近敌军)$/.test(target))
+      return conditionFail('没有认出“'+target+'”这个目标。请点明本局的敌将或地点。');
     const segs=[],supp=[];
     for(const s of pre){
       if(isSuppressClause(s)){supp.push(s);continue;}
-      if(s&&(primaryActionIn(s)||hasActionWord(s)))segs.push(s);
+      if(s&&(hasConditionOrder(s)||hasActionWord(s)))segs.push(s);
       else if(s)return {ok:false,seg:1,reason:`「${s}」这段没有一个能执行的动作`};
     }
     // 条件与本段之间被跳过的句子（"直到X才Y"后面还有半句）：不静默吞掉，报出来
     const skipped=clauses.slice(mainAt+1).filter(Boolean);
+    // “等三秒再去北营，然后去东北营”：计时只约束第一步，下一步等上一段到位。
+    // 不接受无连接词的第二道独立军令，也不把另一条件当成普通的到位动作。
+    const orders=[mainText];
+    for(const piece of skipped){
+      if(SEG_FILLER.test(piece))continue;
+      if(!/^(?:然后|接着|随后|之后|再)/.test(piece))
+        return {ok:false,seg:mainAt+2,reason:'条件后还有未分清的命令，请用“然后”连接，或分开下令。'};
+      orders.push(piece);
+    }
+    const parts=orders.flatMap(t=>t.split(/然后|接着|随后|之后|再(?!次)/)).map(t=>t.trim()).filter(Boolean);
+    if(!parts.length||parts.some(t=>COND_LEAD.test(t)||condOfCond(t)))
+      return {ok:false,seg:mainAt+1,reason:'一次只能指定一个等待条件，请分开下令。'};
     return {ok:true,pre:segs,suppress:supp.length>0||isSuppressClause(condText),
-      mainText:mainText,cond:cond,condText:condText,skipped:skipped};
+      mainText:parts[0],cond:cond,condText:condText,then:parts.slice(1),skipped:[]};
   }
 
   // 只有这几类动作"需要一个地点"，其余动作里出现的地名只是顺带提到，不该拿它追问。
@@ -4060,8 +4220,407 @@
     }
     return null;
   }
+  // 将领任务只在完整的复合谓语上成立。词法层保留意图和明示范围，
+  // 不代填上一句的人、不选战术、不在这里判断存亡或地图可达性。
+  function missionSubject(raw){
+    const s=cmdNorm(raw).replace(/^(?:请|让|命令|委派|交给|派)/,'');
+    const scoped=scopedArmSubject(s);
+    if(scoped?.leaderId&&!scoped.rest)
+      return {leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice(),scope:'unit',raw:s};
+    for(const l of REG.leaders||[]){
+      if(l.side==='red')continue;
+      for(const alias of [l.name,l.courtesy]){
+        if(!alias||!s.startsWith(alias))continue;
+        const tail=s.slice(alias.length);
+        const whole=/^(?:部|所部)?(?:全体|全部|全员|全军)(?:部队)?$/.test(tail);
+        const rest=/^(?:部|的)?(?:其余|剩下的)(?:部队|人马|分队)$/.test(tail);
+        const lead=/^(?:部)?本部$/.test(tail);
+        if(whole||rest||lead||/^(?:部|所部|将军|的部队|的|部队)?$/.test(tail))
+          return {leaderId:l.id,unitIds:lead?[l.id]:[],scope:lead?'unit':rest?'others':whole?'whole':'group',raw:s};
+      }
+    }
+    return null;
+  }
+  // 上游只给一段裸文本。明确说出受援将领和营地才建立持续关联。
+  // 单说“支援某人”“增援某地”仍交给原有动词处理。期限有歧义则整句拒绝。
+  // 只举本图已有的友方、兵种和地名。名单属于语法信息，具体能否受令仍在执行时核验。
+  function missionExample(verb,place,targetId){
+    const allies=(REG.leaders||[]).filter(l=>l.side!=='red'&&l.name);
+    const camp=place||(REG.landmarks||[]).find(l=>l.kind==='camp'&&l.name&&!l.hidden)?.name;
+    if(!camp)return '。';
+    const dest=verb==='增援'?(allies.find(l=>l.id===targetId)||allies.at(-1)):null;
+    for(const leader of allies){
+      if(leader===dest)continue;
+      const units=(REG.units||[]).filter(u=>u.person===leader.name&&u.id!==leader.id&&u.type&&u.role!=='commander');
+      const arm=units.find(u=>u.type===(verb==='增援'?'弓兵':'骑兵'))||units[0];
+      if(!arm)continue;
+      const subject=leader.name+'部'+arm.type;
+      if(missionSubject(subject)?.unitIds.length===1)
+        return '，例如“'+subject+verb+(dest?dest.name+'的':'')+camp+'”。';
+    }
+    return '。';
+  }
+  function aidIntent(t,question){
+    if(!/增援|驰援/.test(t))return null;
+    const reject=message=>({kind:'reject',message});
+    const camps=(REG.landmarks||[]).filter(l=>l.kind==='camp'&&l.name)
+      .map(l=>l.name).sort((a,b)=>b.length-a.length);
+    const endCamp=s=>camps.find(name=>s.endsWith(name))||'';
+    const v=t.replace(/(?:了吗|没有|吗|呢|吧)$/,'');
+    const op=v.match(/^(取消|撤销|停止|中止|查询|查看|报告|汇报)?(.*?)(?:的)?(?:增援|驰援)(任务)?(如何|进度|情况|怎么样|到哪了|状态|详情)?$/);
+    if(op&&(op[1]||op[3]||op[4]||question)){
+      const kind=!question&&/^(取消|撤销|停止|中止)$/.test(op[1])?'cancelAid':'aidStatus';
+      const place=endCamp(op[2]);
+      const raw=(place?op[2].slice(0,-place.length):op[2]).replace(/的$/,'');
+      const who=raw?missionSubject(raw):null;
+      if((raw&&!who)||(kind==='cancelAid'&&!who))return reject('请指明哪位将领派出的援军。');
+      if(who?.scope==='unit'&&who.unitIds.length!==1)return reject('请点名一支确切的援军。');
+      return {kind,who,place};
+    }
+    // “别取消”“如果……再停止”等不完整撤令不得落回普通停止，否则会停下整部。
+    if(/取消|撤销|中止|停止|撤回|解除|撤掉/.test(v))
+      return reject('未撤回增援。请将撤援、条件和其他命令分开说。');
+    const m=v.match(/^(.*?)(?:增援|驰援)(.+)$/);
+    if(!m)return null;
+    const ending=m[2].match(/(守到撤令|直到撤令|直到占领|守到占领|占领为止|守([0-9一二两三四五六七八九十]+)秒)$/);
+    const dst=(ending?m[2].slice(0,-ending[0].length):m[2]).replace(/(?:的)?任务$/,'');
+    const place=endCamp(dst);
+    if(!ending&&!/任务/.test(m[2])&&(place===dst||missionSubject(dst)))return null;
+    const mentionedLeader=(REG.leaders||[]).some(l=>[l.name,l.courtesy].some(a=>a&&m[2].includes(a)));
+    if(!ending&&!mentionedLeader&&!/任务|守|撤令|秒/.test(m[2]))return null;
+    const other=place&&missionSubject(dst.slice(0,-place.length).replace(/(?:的|夺守|守|驻守)$/,''));
+    const who=missionSubject(m[1].replace(/(?:前去|去)$/,''));
+    if(!who||!other||other.scope!=='group'||who.leaderId===other.leaderId)
+      return reject('请分别说出援军、受援将领和营地'+missionExample('增援',place,other?.leaderId));
+    let seconds=null;
+    if(ending?.[2]){
+      const word=ending[2];
+      const zh=word.match(/^([一二两三四五六七八九]?)十([一二两三四五六七八九]?)$/);
+      seconds=zh?(CN_NUM[zh[1]]||1)*10+(CN_NUM[zh[2]]||0):
+        /^(?:[1-9][0-9]?|[一二两三四五六七八九])$/.test(word)?cnNum(word):null;
+      if(!seconds||seconds<5||seconds>99)return reject('增援时长可说五至九十九秒。');
+    }
+    const until=seconds?'timed':ending?.[0].includes('占领')?'capture':'withdraw';
+    return {kind:question?'aidStatus':'aid',who,other,place,until,seconds};
+  }
+  // 撤队列只撤后续步骤。必须完整命中一个编号，不能让“取消”落到普通停止行动。
+  function queueIntent(raw){
+    if(!/队列|排队的?(?:命令|军令)/.test(raw))return null;
+    const t=cmdNorm(raw).replace(/^(?:请帮我|请|帮我)/,'').replace(/军令队列|排队的?(?:命令|军令)/g,'队列');
+    const reject=()=>({kind:'reject',message:'未改动队列。可说“查询队列”或“取消一号队列”。'});
+    const cancel=/^(?:取消|撤销|撤回)/.test(t);
+    if(cancel&&(/[?？]|[，,、；;。！!]\s*[^。！!\s]|\d\s+\d/.test(raw)||isQuestion(raw)))return reject();
+    if(!cancel&&/^(?:(?:查询|查看|显示|列出|查一下|还有哪些|有哪些)(?:所有|全部)?)?队列(?:情况如何|有哪些|怎么样|状态|进度)?$/.test(t))
+      return {kind:'list'};
+    const key=cancel?t.replace(/^(?:取消|撤销|撤回)/,'').replace(/的?后续(?:命令|军令|动作|步骤)?$/,''):
+      t.replace(/^(?:查询|查看|显示|查一下)/,'').replace(/(?:在等什么|还要多久|还有多久|情况如何|怎么样|状态|进度)$/,'');
+    const m=key.match(/^(?:第|q)?([0-9一二两三四五六七八九十]+)(?:号|条|个)?队列$/)||
+      key.match(/^队列(?:第|q)?([0-9一二两三四五六七八九十]+)(?:号|条|个)?$/);
+    if(!m)return reject();
+    const word=m[1];
+    const number=word.startsWith('0')?null:cnNum(word);
+    if(!Number.isSafeInteger(number)||number<1)return reject();
+    return {kind:cancel?'cancel':'inspect',number};
+  }
+  // 分守和牵制共用本局的全名、唯一别名。多座桥共用一个别名时保留歧义。
+  function missionNames(kinds){
+    const places=(REG.landmarks||[]).filter(l=>l.name&&!l.hidden&&kinds.includes(l.kind));
+    const names=new Map();
+    for(const place of places)for(const name of [place.name,...(place.aliases||[])]){
+      if(!name)continue;
+      const previous=names.get(name);
+      if(!names.has(name)||previous?.id===place.id)names.set(name,place);
+      else names.set(name,null);
+    }
+    for(const place of places)names.set(place.name,place);
+    const all=[...names.keys()].sort((a,b)=>b.length-a.length);
+    return {places,names,all};
+  }
+
+  // 牵制是委派守桥。“后撤”是到期处置，不可拆成即刻撤退或从下令时开始的队列。
+  function pinIntent(raw){
+    if(!/牵\s*制/.test(raw))return null;
+    const reject=message=>({kind:'reject',message});
+    const invalid=()=>reject('未改动军令。请单说将领、桥名和牵制时长，或单独查询、取消牵制。');
+    const t=cmdNorm(raw);
+    if(!/牵制/.test(t)||t.indexOf('牵制')!==t.lastIndexOf('牵制')||
+       /[别不禁勿]|如果|要是|一旦|然后|等到|看到|再去/.test(t)||
+       /[0-9零〇一二两三四五六七八九十百][，,、；;。！!：:\s]+[0-9零〇一二两三四五六七八九十百]/.test(raw))return invalid();
+    const {places,names,all}=missionNames(['bridge']);
+    if(!places.length||!REG.leaders?.length)return reject('本局没有可委派牵制的桥头或将领。');
+    const bridgeError=()=>reject('请点明本图的一座桥，可说“'+places.map(p=>p.name).join('”“')+'”。');
+    const ask=/[?？]|[吗呢][呀啊吧。！!]*$/.test(raw)||isQuestion(raw);
+    const [prior,tail]=t.split('牵制');
+    const op=/取消|停止|撤销|撤掉|解除|中止|继续|恢复|查看|查询|报告|汇报/.exec(prior);
+    const info=/^(?:任务)?(?:如何|进度|状态|情况|怎么样|到哪了|怎么样了|呢|吗|了吗)?$/.test(tail);
+    if(op||(info&&(tail||ask))){
+      if(op&&op.index>0&&!missionSubject(prior.slice(0,op.index)))return invalid();
+      const word=op?.[0];
+      const part=(word?prior.replace(word,''):prior).replace(/的$/,'');
+      const target=all.find(n=>part.endsWith(n));
+      const parent=(target?part.slice(0,-target.length):part).replace(/(?:的|在)$/,'');
+      const who=parent?missionSubject(parent):null;
+      const place=target?names.get(target):info?null:names.get(tail);
+      if(target&&(!place||!info)||!info&&!place)return bridgeError();
+      const kind=ask||!word||/查询|查看|报告|汇报/.test(word)?'pinStatus':
+        /继续|恢复/.test(word)?'resumePin':'cancelPin';
+      if(parent&&!who||who?.scope==='unit'&&who.unitIds.length!==1)return invalid();
+      if(kind!=='pinStatus'&&!who)return reject('请点明哪位将领的牵制任务。');
+      return {kind,who,place:place?.name||''};
+    }
+    if(ask)return reject('未派兵。查看现有牵制请说“查询牵制”。');
+    const ending=tail.match(/(?:直到撤令|直至撤令|守到撤令|到撤令为止|([0-9零〇一二两三四五六七八九十百]+)秒(?:钟)?(后撤|后撤回|后退|之后撤回|后回撤|后就地警戒)?)$/);
+    const object=ending?tail.slice(0,-ending[0].length):tail;
+    const target=all.find(n=>prior.endsWith('在'+n));
+    if(target&&object)return invalid();
+    const place=names.get(target||object);
+    if(!place)return bridgeError();
+    const who=missionSubject((target?prior.slice(0,-target.length-1):prior).replace(/(?:负责|前去|去)$/,''));
+    if(!who||who.scope==='unit'&&who.unitIds.length!==1)return reject('请点明一位将领或其一支分队。');
+    const seconds=ending?.[1]?timer(ending[0])?.sec:null;
+    if(ending?.[1]&&(!seconds||/^0/.test(ending[1])||seconds<5||seconds>180))
+      return reject('牵制时长可说五至一百八十秒，或说“直到撤令”。');
+    const withdraw=!!ending?.[2]&&ending[2]!=='后就地警戒';
+    return {kind:'pin',who,place:place.name,seconds,withdraw};
+  }
+
+  // 两路分守必须同时点出两处不同目标。按本图全名或唯一别名匹配，避免把“东北营”截成“北营”。
+  function splitIntent(raw){
+    const marker=/(?:分守|分兵(?:去|分头|分别|各自)?(?:驻防|驻守|把守|守住|守)|兵分两路(?:分别|各自)?(?:驻防|驻守|把守|守住|守))/;
+    if(!/分守|分兵|兵分/.test(raw))return null;
+    const t=String(raw).split(/[，,；;。！!、]/).map(s=>cmdNorm(s)).join('');
+    const m=marker.exec(t);
+    if(!m)return null;
+    const reject=message=>({kind:'reject',message});
+    const op=/取消|停止|撤销|撤掉|解除|中止|继续|恢复|查看|查询|报告|汇报/;
+    const prior=t.slice(0,m.index),tail=t.slice(m.index+m[0].length);
+    if(!REG.leaders?.length||/^(?:两|三|四|五|全部|所有)(?:座|处|个)?桥$/.test(tail)){
+      if(!op.test(t)&&m[0]!=='分守')return null;
+      return reject('请在有具名将领的战场上点出两处不同的营地或桥头。');
+    }
+    if(/(?:别|不要|禁止|不|勿|如果|要是|一旦|然后|之后|再去|等到|看到|秒)/.test(t)||marker.test(tail))
+      return reject('未执行。请单说分守的将领和两个目标，或点明要撤的那一路。');
+    const {names,all}=missionNames(['bridge','camp']);
+    const ask=/[?？]|[吗呢][呀啊吧。！!]*$/.test(raw)||isQuestion(raw);
+    const operation=op.exec(prior);
+    const status=/^(?:任务)?(?:如何|进度|状态|情况|怎么样|到哪了|怎么样了|呢|吗|了吗)?$/.test(tail);
+    if(operation||status){
+      const word=operation?.[0],part=prior.replace(op,'').replace(/(?:的)?(?:两路|全部)?$/,'');
+      const action=ask||!word||/查询|查看|报告|汇报/.test(word)?'splitStatus':
+        /继续|恢复/.test(word)?'resumeSplit':'cancelSplit';
+      const target=all.find(n=>part.endsWith(n));
+      const parent=(target?part.slice(0,-target.length):part).replace(/的$/,'');
+      const who=parent?missionSubject(parent):null;
+      const place=target?names.get(target):status?null:names.get(tail);
+      if(target&&(!place||!status)||!status&&!place||parent&&!who||who?.scope==='unit')
+        return reject('没有认清分守的将领或目标。请指定原将领和其中一处。');
+      if(action!=='splitStatus'&&!who)return reject('调整分守时请点明将领，避免误动别部。');
+      if(!word&&!ask&&!tail)return reject('请点出两处不同的营地或桥头。');
+      return {kind:action,who,place:place?.name||''};
+    }
+    if(ask)return reject('这是询问，未派兵。查看已有分守请说“查询分守”。');
+    const who=missionSubject(prior.replace(/(?:负责|自行|前去|去)$/,''));
+    if(!who||who.scope==='unit')return reject('分守需要一位具名将领和至少两支可用分队。');
+    const pairs=[];
+    for(const first of all){
+      if(!tail.startsWith(first))continue;
+      const second=tail.slice(first.length).replace(/^(?:以及|和|与|及|跟)/,'');
+      const a=names.get(first),b=names.get(second);
+      if(a&&b&&a.id!==b.id&&!pairs.some(p=>p[0]===a.id&&p[1]===b.id))pairs.push([a.id,b.id]);
+    }
+    if(pairs.length!==1)return reject('分守需要两处不同的本图营地或桥头。请用全名逐一指明。');
+    return {kind:'split',who,targets:pairs[0]};
+  }
+  // 只接受明确的第一渡和夺守目标，不能把包抄人名解释为普通扫荡或驻守。
+  function viaIntent(raw){
+    if(!/桥|强\s*渡|迂\s*回|包\s*抄|侧\s*击|绕\s*行|绕\s*到.*身后/.test(raw))return null;
+    const t=cmdNorm(raw);
+    if(/(?:放弃|停止|取消)强渡|强渡.*退守/.test(t)){
+      const cmd=t.match(/^(.+?)(?:放弃|停止|取消)强渡退守(.+桥)$/);
+      const actor=cmd&&missionSubject(cmd[1]),bridge=cmd&&missionNames(['bridge']).names.get(cmd[2]);
+      if(!actor||!bridge||/[?？]|[别不禁勿]|如果|要是|一旦|等到|看到/.test(raw)||isQuestion(raw))
+        return {kind:'reject',message:'请单说“将领放弃强渡退守某桥”，点明第一座桥。原令不变。'};
+      return {kind:'fallBackVia',who:actor,viaId:bridge.id};
+    }
+    const travel=/(?:经由|经过|经|从|走|取道|途经)([^桥]{1,12}桥)/;
+    const match=travel.exec(t);
+    const maneuver=/迂回|包抄|侧击|绕行|绕到.*身后/.test(t);
+    const ally=(REG.leaders||[]).some(l=>l.side!=='red'&&[l.name,l.courtesy].some(n=>n&&t.includes(n)));
+    if(!(ally&&maneuver)&&!(match&&/夺守|夺取|攻占|拿下|占领|抢占|驻守|守住|坚守|固守|驻防|迂回/.test(t)))return null;
+    const reject=message=>({kind:'reject',message});
+    const invalid=()=>reject('未派兵。请单说“将领经某桥夺守某营”。无法保证包抄或侧击指定敌将。');
+    if(!match||/[?？]|[别不禁勿]|如果|要是|一旦|等到|看到/.test(raw)||isQuestion(raw))return invalid();
+    const bridges=missionNames(['bridge']),camps=missionNames(['camp']);
+    const bridge=bridges.names.get(match[1]);
+    if(!bridge)return reject('请点明本图第一座桥的全名。'+bridges.places.map(l=>l.name).join('、')+'。未派兵。');
+    const who=missionSubject(t.slice(0,match.index).replace(/(?:负责|自行|前去|先)$/,''));
+    if(!who||who.scope==='unit'&&who.unitIds.length!==1)return reject('请点明一位将领或其一支分队，再指定渡口和营地。');
+    const tail=t.slice(match.index+match[0].length).replace(/^(?:过河|过去|渡河)?(?:迂回|绕行)?/,'');
+    const action=tail.match(/^(?:夺守|(?:夺取|拿下|攻占|占领|抢占|夺下)(?:并且|并|后)?(?:守住|驻守|坚守|固守|驻防))(.+)$/);
+    if(!action)return invalid();
+    const place=camps.names.get(action[1]);
+    if(!place)return reject('请单独指定本图的一处营地。'+camps.places.map(l=>l.name).join('、')+'。未派兵。');
+    return {kind:'via',who,place:place.name,viaId:bridge.id};
+  }
+  // 明说持续才建立追踪委派。普通“合围”仍是一次性占围位。
+  function ringIntent(raw){
+    if(!/合\s*[围违为]|河\s*围|包\s*围|围\s*[住堵]/.test(raw))return null;
+    const t=cmdNorm(raw);
+    const word='(?:合围|包围|围住|围堵)';
+    const marker='(?:持续|保持|一直)';
+    if(/(?:持续|保持|一直)合为/.test(t))
+      return {kind:'reject',message:'没有确认合围意图，请明确说“持续合围”并点名双方将领。原令不变。'};
+    const ongoing=new RegExp(marker+word).test(t);
+    const operation=/查询|查看|取消|停止|解除|撤销|撤消|撤回|情况|如何|怎么样|暂停|继续|恢复/.test(t);
+    if(!ongoing&&!operation)return null;
+    if(/暂停|继续|恢复/.test(t))
+      return {kind:'reject',message:'合围按目视自动停追或恢复。可查询或取消该将领的合围，原令不变。'};
+    const reject=()=>({kind:'reject',message:'请单说“将领持续合围敌将”、“查询将领的合围”或“取消将领的合围”。原令不变。'});
+    if(/[别不禁勿]|如果|要是|一旦|等到|然后|看到|再去/.test(t))return reject();
+    const status=t.match(new RegExp('^(?:查询|查看)(.+?)(?:的)?'+marker+'?'+word+'(?:情况)?$'))||
+      t.match(new RegExp('^(.+?)(?:的)?'+marker+'?'+word+'(?:情况|(?:情况)?(?:如何|怎么样))(?:了)?$'));
+    const cancel=t.match(new RegExp('^(?:取消|撤销|撤消|停止|解除|撤回)(.+?)(?:的)?'+marker+'?'+word+'$'))||
+      t.match(new RegExp('^(.+?)(?:取消|停止|解除|撤销)'+marker+'?'+word+'$'));
+    const start=t.match(new RegExp('^(.+?)'+marker+word+'(.+)$'));
+    const match=status||cancel||start;
+    const who=match&&missionSubject(match[1]);
+    if(!who||!['group','whole'].includes(who.scope))return reject();
+    if(status)return {kind:'ringStatus',who};
+    if(/[?？]/.test(raw)||isQuestion(raw))return reject();
+    if(cancel)return {kind:'cancelRing',who};
+    const target=start[2].replace(/^敌将/,'');
+    const names=(REG.leaders||[]).filter(l=>l.side==='red'&&target&&[l.name,l.courtesy].includes(target));
+    if(names.length!==1)return reject();
+    return {kind:'ring',who,foeId:names[0].id};
+  }
+  function missionIntent(raw){
+    const ring=ringIntent(raw);
+    if(ring)return ring;
+    const pin=pinIntent(raw);
+    if(pin)return pin;
+    const via=viaIntent(raw);
+    if(via)return via;
+    const split=splitIntent(raw);
+    if(split)return split;
+    if(!/任务|夺|守|驻防|掩护|归建|归队|占领|攻占|换防|接替|接防|援|增原/.test(raw))return null;
+    const t=cmdNorm(raw).replace(/[?？]$/,'');
+    const question=isQuestion(raw)||/[?？]|了吗|没有$/.test(raw);
+    const aid=aidIntent(t,question);
+    if(aid)return aid;
+    const reject=message=>({kind:'reject',message});
+    const take='(?:夺取|拿下|占领|攻占|抢占|夺下|占)';
+    const guard='(?:守住|驻守|坚守|固守|驻防)';
+    const subject=part=>missionSubject(part.replace(/(?:自行|负责|前去|去)$/,''));
+    const camp=word=>(REG.landmarks||[]).filter(l=>l.kind==='camp'&&l.name&&word.endsWith(l.name))
+      .sort((a,b)=>b.name.length-a.name.length)[0]?.name||'';
+    const relief=t.match(/^(.+?)(?:损兵|伤亡)([一二三四五六七八九1-9])成(?:时)?(?:自动)?换防$/);
+    const permission=t.match(/^(.+?)(禁止|允许|取消|恢复)自动换防$/);
+    if(relief||permission){
+      const prefix=(relief||permission)[1],place=camp(prefix);
+      const who=subject(place?prefix.slice(0,-place.length).replace(/的$/,''):prefix);
+      if(!who)return reject('请指明要调整换防的将领。');
+      const n=relief&&(Number(relief[2])||'一二三四五六七八九'.indexOf(relief[2])+1);
+      if(n&&(n<3||n>7))return reject('自动换防可设为损兵三至七成。');
+      return {kind:question?'status':'threshold',who,...(place?{place}:{}),loss:n||(/禁止|取消/.test(permission[2])?0:5)};
+    }
+    // 语音上游只需给出将领、兵种、动作和可选的营名。没有标点也必须整句匹配。
+    // 先识别“取消换防”，防止通用的“取消”停止整部。没说清或有附加条件时不调兵。
+    if(/接防|接替守营|换防/.test(t)){
+      const v=t.replace(/(?:了吗|没有|如何|情况|吗|呢|吧)$/,'');
+      const stop=v.match(/^(?:取消|撤销|中止|停止)(.+?)(?:的)?(?:本次)?(?:换防|接防)$/);
+      if(stop){
+        const place=camp(stop[1]);
+        const who=subject((place?stop[1].slice(0,-place.length):stop[1]).replace(/的$/,''));
+        if(!who)return reject('请指明哪位将领取消接防。');
+        return {kind:question?'status':'cancelRotation',who,place};
+      }
+      const swap=v.match(/^(.+?)(?:接防|接替守营|换防)(.*?)$/);
+      const who=swap&&subject(swap[1]);
+      if(question&&who)return {kind:'status',who};
+      if(who?.scope!=='unit'||who.unitIds.length!==1)
+        return reject('请只点名一支分队接防'+missionExample('接防',camp(v)));
+      const place=swap[2];
+      if(place&&camp(place)!==place)return reject('请只说本次接防的营地名，其他命令另行下达。');
+      return {kind:'rotate',who,place};
+    }
+    if(/接替(?:占营|占领|夺营)/.test(t)){
+      const takeOver=t.match(/^(.+?)接替(?:占营|占领|夺营)(?:了吗|没有|吗|呢|吧)?$/);
+      const who=takeOver&&subject(takeOver[1]);
+      if(who?.scope!=='unit'||who.unitIds.length!==1)return reject('请单独点名一支分队接替占营。');
+      return {kind:question?'status':'takeOver',who};
+    }
+    const reinforce=t.match(/^(.+?)(?:归建|归队)$/);
+    if(reinforce&&/归建|(?:弓兵|骑兵|枪兵)归队/.test(t)){
+      const who=subject(reinforce[1]);
+      if(who?.scope==='unit')return {kind:question?'status':'return',who};
+    }
+    const op=t.match(/^(取消|停止|撤销|中止|解除|继续|恢复|查询|查看|报告|汇报)?(.*?)(?:的)?(?:当前|本次|夺守|将领)?任务(?:进度|情况|如何|怎么样|到哪了|是什么|呢|状态|详情)?$/);
+    if(op){
+      const kind=question?'status':/^(取消|停止|撤销|中止|解除)$/.test(op[1])?'cancel':
+        /^(继续|恢复)$/.test(op[1])?'resume':'status';
+      let part=op[2],place='';
+      const lm=(REG.landmarks||[]).filter(l=>l.kind==='camp'&&l.name&&part.endsWith(l.name))
+        .sort((a,b)=>b.name.length-a.name.length)[0];
+      if(lm){place=lm.name;part=part.slice(0,-place.length).replace(/的$/,'');}
+      const who=part?subject(part):null;
+      if(part&&!who)return reject('没认清是哪项任务，请说将领名和本图营地名。');
+      return {kind,who,place};
+    }
+    const cover=t.match(new RegExp('^(.+?)掩护(.+?)(?:这次|本次)?'+take+'(.+)$'));
+    const direct=t.match(new RegExp('^(.*?)(?:夺守|'+take+'(?:并且|并|和|且)?'+guard+')(.*?)$'));
+    const suffix=t.match(new RegExp('^(.*?)'+take+'(.+?)(?:并且|并|且)'+guard+'(.*)$'));
+    if(!cover&&!direct&&!suffix)return null;
+    if(/(?:不要|不能|不准|不许|不可|禁止|别|暂缓|取消|撤销|停下|不对|改成|改为|如果|假如|一旦|等到|再说|先别)/.test(t))
+      return reject('未下达夺守令。请将否定、条件或改令单独说明。');
+    if(question)return {kind:'status',who:subject((cover||direct||suffix)[1])};
+    if(cover)return {kind:'escort',who:subject(cover[1]),protected:subject(cover[2]),place:cover[3]};
+    const s=direct||suffix;
+    if(!direct&&s[3]&&s[2]!==s[3])return reject('夺取与驻守地点不同，请用“先……再……”分别下令。');
+    const who=subject(s[1]);
+    if(s[1]&&!who)return reject('请指明一位本军将领，或点名该将领的一支分队。');
+    return {kind:'secure',who,place:s[2].replace(/(?:吧|去吧)$/,'')};
+  }
+  // 语音识别常省略停顿。只在前半句有唯一营地、后半句有明确掩护双方时切分。
+  // 不把带否定、问题或条件的句子拆成两道肯定军令。
+  function missionPair(raw){
+    if(!raw.includes('掩护')||!/(?:夺守|守住|驻守|坚守|固守|驻防)/.test(raw))return null;
+    if(/[?？不别禁]|取消|假如|若是|一旦|等到|如果/.test(raw)||isQuestion(raw))
+      return {error:'这句话含有询问、否定或条件，未派兵。请分别说明夺守与掩护。'};
+    const t=cmdNorm(raw),i=t.indexOf('掩护');
+    if(i<=0||i!==t.lastIndexOf('掩护'))return {error:'请分别说明由谁夺守、由谁掩护。'};
+    const compound=/(?:夺守|(?:夺取|拿下|占领|攻占|抢占|夺下|占).*(?:守住|驻守|坚守|固守|驻防))/.test(t.slice(0,i));
+    for(const l of REG.landmarks||[]){
+      if(l.kind!=='camp'||!l.name)continue;
+      const at=t.indexOf(l.name);
+      if(at<=0||at+l.name.length>=i)continue;
+      const first=t.slice(0,at+l.name.length),next=t.slice(first.length),a=missionIntent(first);
+      if(a?.kind!=='secure'||a.place!==l.name||!a.who)continue;
+      const [actor,target]=next.split('掩护'),b=missionIntent(next);
+      const who=missionSubject(actor),guarded=b?.kind==='escort'?b.protected:missionSubject(target);
+      if(!who||!guarded||who.leaderId===guarded.leaderId||guarded.leaderId!==a.who.leaderId)continue;
+      if(b&&(b.kind!=='escort'||b.place!==l.name))continue;
+      return {first,actor,target,escort:b};
+    }
+    return compound?{error:'未派兵。请核对前后两句的将领和营地，或分两次下令。'}:null;
+  }
+  function scopedDetachment(raw){
+    const t=cmdNorm(raw).replace(/^(?:请|让|命令|派|由)/,'');
+    for(const L of REG.leaders||[]){
+      if(L.side==='red')continue;
+      for(const name of [L.name,L.courtesy]){
+        if(!name||!t.startsWith(name))continue;
+        const tail=t.slice(name.length);
+        const m=/^(?:(?:部)?本部|(?:部|的)?(?:其余|剩下的)(?:部队|人马|分队))/.exec(tail);
+        if(!m)continue;
+        const ids=m[0].endsWith('本部')?[L.id]:REG.units
+          .filter(u=>u.id!==L.id&&u.person===L.name).map(u=>u.id);
+        return {leaderId:L.id,raw:name+m[0],rest:tail.slice(m[0].length),unitIds:ids,type:null};
+      }
+    }
+    return null;
+  }
   function parseCommand(raw,opt){
-    const scoped=scopedArmSubject(raw);
+    const scoped=scopedArmSubject(raw)||scopedDetachment(raw);
     if(scoped){
       curProvenance=null;
       const res=parseCommandCore('全军'+scoped.rest,opt);
@@ -4292,6 +4851,7 @@
   }
 
   globalThis.UNDERSTAND={
+    missionIntent,missionSubject,missionPair,queueIntent,splitIntent,pinIntent,viaIntent,ringIntent,
     // 解析与理解（纯逻辑，不依赖 wire，可注入任意注册表独立测试）
     // parse 走 guardOut：绑定了 c 层能力表之后，b 层不会交出 c 层不认识的 action。
     // 155：补全放在 guardOut 之前——补出的 action 同样要过能力表闸。

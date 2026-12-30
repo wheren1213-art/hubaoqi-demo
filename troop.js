@@ -812,6 +812,10 @@
     if (!Number.isFinite(cross) || cross < c0 - 1.5 || cross > c1 + 1.5) return null;
     const on = along >= lo - 1 && along <= hi + 1;
     const route = (u.path || []).slice(0, 12).some(p => p && p.x >= d.x0 && p.x <= d.x1 && p.y >= d.y0 && p.y <= d.y1);
+    // 固定守位就在桥外。只凭轴向距离判断“上桥”会把侧翼守军整队横移到通行轴上。
+    // 接令路上若确实使用这座桥，仍按原桥面收列。此处不动实际阵位、编制或通行判定。
+    if (!route && u.order === 'DEFEND' && u.hold?.r <= .5 &&
+        (cross < c0 - .5 || cross > c1 + .5) && (along < lo - .5 || along > hi + .5)) return null;
     const next = u.path && u.path[0];
     const leaving = next && (along < lo ? (d.vertical ? next.y : next.x) < along : (d.vertical ? next.y : next.x) > along);
     if (!on && !route && !leaving) return null;
@@ -924,7 +928,23 @@
     // 裁剪使用最终绘制坐标，包围盒也读取同一份兵位。
     const gx = view && view !== u ? Math.round(ax / T - .5) : Math.round(u.x);
     const gy = view && view !== u ? Math.round(ay / T - .5) : Math.round(u.y);
-    return out.filter(m => walkable(gx + Math.round((m.x - ax) / T), gy + Math.round((m.y - ay) / T)));
+    // 仍按相对格决定人数。连续队心、堆叠避让和转身时，实体脚点可能恰好落到相邻的河格。
+    // 只在真实世界坐标下校正脚点，保留未越界方向。局部模板量尺（例如原点锚定）不套世界格。
+    const world = Math.abs(ax / T - .5 - gx) <= 2 && Math.abs(ay / T - .5 - gy) <= 2;
+    const insideCell = (pos, cell) => Math.max((cell + .12) * T, Math.min(pos, (cell + .88) * T));
+    return out.filter(m => {
+      const x = gx + Math.round((m.x - ax) / T), y = gy + Math.round((m.y - ay) / T);
+      if (!walkable(x, y)) return false;
+      if (!world) return true;
+      const px = Math.floor(m.x / T), py = Math.floor(m.y / T);
+      if ((px === x && py === y) || walkable(px, py)) return true;
+      const dx = insideCell(m.x, x), dy = insideCell(m.y, y);
+      const alongX = walkable(x, py), alongY = walkable(px, y);
+      if (alongX && (!alongY || Math.abs(dx - m.x) <= Math.abs(dy - m.y))) m.x = dx;
+      else if (alongY) m.y = dy;
+      else { m.x = dx; m.y = dy; }
+      return true;
+    });
   }
 
   // 编队包围盒（世界像素）：血条、士气条、选中角标、异常框全部按它定位，
