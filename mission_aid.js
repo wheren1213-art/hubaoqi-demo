@@ -5,7 +5,7 @@
   const PHASE={march:'驰援中',contact:'途中接敌',partial:'部分到位',station:'援守中',
     blocked:'受阻',unknown:'待核实',ended:'已结束'};
   const limitText=a=>a.until==='timed'?'到岗后守'+a.seconds+'秒':a.until==='capture'?'至确认占领':'守到撤令';
-  function create({sim,unit,commands,name,live,record,deploy,busy,notify,continueOrder}){
+  function create({sim,unit,commands,name,live,record,deploy,busy,notify,continueOrder,execution,copyExecution,bindCreation,finishRuntime}){
     const aids=new Map(),recent=[];
     let seq=0;
     const all=()=>[...aids.values()];
@@ -32,7 +32,7 @@
     function view(a){
       const combat=sim.read.aidAction(a.reportId);
       const combatText=a.phase==='ended'&&combat&&!combat.strikes&&!combat.hits?'援令期间未交手':evidence(combat);
-      return {id:a.id,combat,combatText,taskId:a.task.id,missionId:a.missionId,leader:a.leader,leaderId:a.leaderId,group:a.group,
+      return {id:a.id,execution:execution(a,'aid'),combat,combatText,taskId:a.task.id,missionId:a.missionId,leader:a.leader,leaderId:a.leaderId,group:a.group,
         target:a.target,targetId:a.targetId,site:a.site,siteId:a.siteId,delegation:a.scope,
         until:a.until,seconds:a.seconds,limit:limitText(a),served:a.served,
         remaining:a.seconds?Math.max(0,Math.ceil(a.seconds-a.served-1e-9)):null,
@@ -46,34 +46,36 @@
         v.limit+(v.seconds?'，还需'+v.remaining+'秒':''),v.reason,v.phase==='ended'||v.combat?.first!=null||v.arrived?v.combatText:'',miss].filter(Boolean).join('。')+'。';
     }
     // 先由执行器按军令号核实归属，再记录结果。主动改派已经由新动作接管，不在这里叫停。
-    function close(a,reason,mode='stop'){
+    function close(a,reason,mode='stop',status='ended',code='task-ended'){
       aids.delete(a.id);
       const accepted=mode==='stop'||mode==='guard'?
         continueOrder(ids(a),()=>sim.endAid(a.id,a.posts,mode==='guard')):[];
       change(a,'ended',reason);
       a.task.phase=mode==='guard'?'done':mode==='lost'?'lost':'superseded';
+      finishRuntime(a,status,code);
       recent.unshift(view(a));
       if(recent.length>8)recent.pop();
       return accepted;
     }
-    function remove(a,out,reason){
+    function remove(a,out,reason,code='orders-reassigned'){
       const gone=a.posts.filter(p=>out.includes(p.id));
       if(!gone.length)return;
       for(const p of gone)a.excluded.push({id:p.id,type:p.type,reason});
       a.posts=a.posts.filter(p=>!out.includes(p.id));
-      if(!a.posts.length){close(a,'援军均'+reason,reason==='已失能'?'lost':'detached');return;}
+      if(!a.posts.length){close(a,'援军均'+reason,code==='units-unavailable'?'lost':'detached',code==='units-unavailable'?'failed':'superseded',code);return;}
       a.task.units=ids(a);a.clock=null;
     }
     function reconcile(a){
       if(!commands(unit(a.leaderId))){
-        close(a,'援将已失去指挥资格，停止增援');
+        close(a,'援将已失去指挥资格，停止增援','stop','failed','commander-unavailable');
         notify(a.leader+'无法继续指挥，援令结束。');
         return;
       }
       const invalid=a.posts.filter(p=>!active(p));
       for(const p of invalid){
         const u=unit(p.id);
-        remove(a,[p.id],!u||u.hp<=0||u.isRouted?'已失能':'已另受令');
+        const lost=!u||u.hp<=0||u.isRouted;
+        remove(a,[p.id],lost?'已失能':'已另受令',lost?'units-unavailable':'orders-reassigned');
       }
     }
     function update(a){
@@ -81,7 +83,7 @@
       if(!aids.has(a.id))return;
       const parent=live.get(a.missionId);
       if(!parent||!commands(unit(parent.leaderId))||!parent.posts.some(active)){
-        close(a,'原夺守任务已失效，援军停止');
+        close(a,'原夺守任务已失效，援军停止','stop','ended','parent-ended');
         return;
       }
       const intel=sim.siteIntel(a.siteId),known=intel?.mode==='live',now=sim.simTime;
@@ -108,7 +110,7 @@
       if(captured||(a.until==='timed'&&a.served+1e-9>=a.seconds)){
         if(!captured)a.served=a.seconds;
         const reason=(captured?'确认占领':'驻守到期')+'，援军就地警戒';
-        close(a,reason,'guard');
+        close(a,reason,'guard','completed',captured?'capture-confirmed':'duration-elapsed');
         notify(a.leader+'部增援'+a.site+'结束，'+reason+'。');
         return;
       }
@@ -180,10 +182,11 @@
       const task=record(id,r.acceptedIds,site,src,'DEFEND');
       const posts=r.posts.map(p=>({...p,type:unit(p.id).type,label:p.role==='support'?'援射':'外援',
         arrived:false,engaged:false,lastMove:sim.simTime}));
-      const a={id,key,task,posts,reportId:posts[0].orderId,excluded,leaderId:leader.id,leader:name(leader),group:leader.group,scope,
+      const a={id,key,task,posts,runtimeEligible:!parent.split&&!parent.bridge&&!parent.via&&!parent.ring&&!parent.pin,reportId:posts[0].orderId,excluded,leaderId:leader.id,leader:name(leader),group:leader.group,scope,
         missionId:parent.id,targetId:parent.leaderId,target:parent.leader,siteId:site.id,site:site.name,
         until:req.until,seconds:req.seconds,started:sim.simTime,served:0,clock:null,events:[]};
       aids.set(id,a);
+      bindCreation(r,a,'aid');
       update(a);
       return {id,siteId:a.siteId,acceptedIds:ids(a),plannedIds:planned.map(u=>u.id),posts:positions(a),
         status:excluded.length?'PARTIAL':'EXECUTED',feedback:summary(a),rejected:excluded};
@@ -205,7 +208,7 @@
       if(rows.length!==1)return fail(rows.length?'有多项增援，请指明将领、兵种与营地。':'没有符合条件的增援，其他军令不变。');
       const a=rows[0],posts=a.posts.filter(p=>selected(a,p)),part=posts.length<a.posts.length;
       const acceptedIds=part?continueOrder(posts.map(p=>p.id),()=>sim.endAid(a.id,posts,false)):
-        close(a,'玩家撤回增援');
+        close(a,'玩家撤回增援','stop','cancelled','player-cancelled');
       if(part){remove(a,acceptedIds,'已撤援');update(a);}
       return {id:a.id,status:'CANCELLED',acceptedIds,feedback:'已撤回'+a.leader+'部'+acceptedIds.length+
         '队对'+a.site+'的增援。'+(part?'其余援军继续执行。':'')};
@@ -217,10 +220,10 @@
       release(out){for(const a of aids.values())remove(a,out,'已另受令');},
       endParent(m,ended){
         for(const a of aids.values())if(a.missionId===m.id)
-          close(a,ended?'战斗结束':'原夺守任务结束，援军停止',ended?'done':'stop');
+          close(a,ended?'战斗结束':'原夺守任务结束，援军停止',ended?'done':'stop','ended',ended?'battle-ended':'parent-ended');
       },
       read:()=>all().map(view),
-      history:()=>recent.map(v=>({...v,combat:v.combat&&{...v.combat},posts:v.posts.map(p=>({...p})),
+      history:()=>recent.map(v=>({...v,execution:copyExecution(v.execution),combat:v.combat&&{...v.combat},posts:v.posts.map(p=>({...p})),
         excluded:v.excluded.map(e=>({...e})),events:v.events.map(e=>({...e}))})),
       inbound:m=>all().filter(a=>a.missionId===m.id).map(a=>({id:a.id,who:a.leader,count:a.posts.length,
         arrived:a.posts.filter(p=>p.arrived).length,phase:a.phase}))

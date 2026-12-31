@@ -11,7 +11,8 @@
       const p=post(m,r.incomingId);
       if(!matches(p,r.incomingId,r.orderId))return {why:'接防队已不受原令。'};
       const rotation={step,orderId:r.orderId,guardId:r.guardId,guardOrder:r.guardOrder};
-      const act=()=>deploy(m.site,[unit(p.id)],{rotation},step==='enter'?{goal:'rotation'}:null);
+      const act=()=>deploy(m.site,[unit(p.id)],{rotation},step==='enter'?{goal:'rotation'}:null,
+        {m,operation:step==='fill'?'takeover':'relief-'+step});
       return step==='enter'?act():continueOrder(step==='exchange'?[p.id,r.guardId]:[p.id],act);
     }
     function view(m){

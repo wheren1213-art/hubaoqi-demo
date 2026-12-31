@@ -10,7 +10,42 @@
   };
   const CHECK=0.25, STALL=12;
   function create({sim,enabled,record,claim,locked,assigned,queued,continueOrder,notify,splitUnits}){
-    const live=new Map(),recent=[];
+    const live=new Map(),recent=[],creationRows=new WeakMap(),executedResults=new WeakSet();
+    const ordinary=m=>!m.split&&!m.bridge&&!m.via&&!m.pin&&!m.ring;
+    function recoveryView(m){
+      const r=m.recovery||{},p=point(m),ended=m.phase==='ended';
+      const stage=ended?'ended':r.stage||'idle';
+      const actions=ended?[]:['cancel'];
+      if(!ended&&m.waiting){
+        if(p&&available(unit(p.id))&&sim.read.postActive(p.id,p.orderId)&&!queued(p.id)&&!locked(p.id))actions.unshift('resume');
+        const spare=m.scope!=='unit'&&!m.rotation&&sim.units.some(u=>u.group===m.group&&available(u)&&
+          !queued(u.id)&&!locked(u.id)&&!ids(m).includes(u.id));
+        if(spare){if(!p)actions.unshift('takeover');actions.unshift('return');}
+      }
+      return {policy:'same-unit-once',limit:1,attempts:r.attempts||0,stage,reasonCode:r.reasonCode||null,
+        nextRetryAt:stage==='waiting'?r.nextRetryAt:null,lastAttemptAt:r.lastAttemptAt??null,
+        lastDeploymentId:r.lastDeploymentId||null,unitId:stage==='idle'?(p?.id??null):(r.unitId??p?.id??null),
+        orderId:stage==='idle'?(p?.orderId??null):(r.orderId??p?.orderId??null),actions};
+    }
+    const recoveryState=m=>m.recovery??={stage:'idle',attempts:0};
+    function runtime(m){
+      const status=m.runtimeEnd?.status||({holding:'holding',station:'holding',blocked:'blocked',unknown:'unknown'})[m.phase]||'running';
+      const reasonCode=m.runtimeEnd?.reasonCode||({holding:'holding',station:'holding',blocked:'task-blocked',unknown:'intel-unconfirmed'})[m.phase]||'in-progress';
+      return {status,terminal:!!m.runtimeEnd,reasonCode,reason:m.reason,updatedAt:m.task.updatedAt??m.task.createdAt,finishedAt:m.runtimeEnd?.finishedAt??null};
+    }
+    const finishRuntime=(m,status,reasonCode)=>{m.runtimeEnd={status,reasonCode,finishedAt:sim.simTime};};
+    const copyDeployment=d=>({...d,acceptedAssignments:d.acceptedAssignments.map(p=>({...p})),relievedAssignments:d.relievedAssignments.map(p=>({...p}))});
+    const copyExecution=e=>e&&({...e,runtime:e.runtime&&{...e.runtime},...(e.recovery?{recovery:{...e.recovery,actions:e.recovery.actions.slice()}}:{}),originDecision:e.originDecision&&{...e.originDecision},assignments:e.assignments.map(p=>({...p})),
+      ...(e.deployments?{deployments:e.deployments.map(copyDeployment)}:{})});
+    function execution(m,kind){
+      const active=m.phase!=='ended'&&!['done','lost','superseded'].includes(m.task.phase);
+      return {schemaVersion:1,instanceId:m.id,taskId:m.task.id,kind,...(m.runtimeEligible===false?{}:{runtime:runtime(m)}),originDecision:m.originDecision?{...m.originDecision}:null,taskPhase:m.task.phase,
+        ...(kind==='secure'&&ordinary(m)?{recovery:recoveryView(m)}:{}),
+        ...(kind==='secure'?{deploymentCount:m.deploymentCount||0,deployments:(m.deployments||[]).map(copyDeployment)}:{}),
+        stage:m.phase,updatedAt:m.task.updatedAt??m.task.createdAt,active,reason:m.reason,
+        assignments:m.posts.map(p=>({unitId:p.id,orderId:p.orderId,role:p.role,
+          active:active&&sim.read.postActive(p.id,p.orderId)}))};
+    }
     let seq=0,nextCheck=0;
     const unit=id=>sim.units.find(u=>u.id===id);
     const available=u=>!!u&&u!==sim.commander&&u.hp>0&&!u.isRouted;
@@ -44,7 +79,7 @@
       m.task.updatedAt=sim.simTime;
     }
     function view(m){
-      return {id:m.id,taskId:m.task.id,leaderId:m.leaderId,leader:m.leader,group:m.group,siteId:m.site.id,
+      return {id:m.id,taskId:m.task.id,...(!m.split&&!m.bridge&&!m.ring&&!m.via&&!m.pin?{execution:execution(m,'secure')} : {}),leaderId:m.leaderId,leader:m.leader,group:m.group,siteId:m.site.id,
         site:m.site.name,intent:m.ring?'持续合围':m.pin?'桥头牵制':m.bridge?'驻守桥头':m.via?'经桥夺守':'夺取并守住',delegation:m.scope,phase:m.phase,label:label(m),
         ...(m.split?{split:division.view(m),bridge:!!m.bridge,arrived:m.arrived||0}:{}),
         ...(m.pin?{pin:pressure.view(m),bridge:true,arrived:m.arrived||0}:{}),
@@ -69,7 +104,7 @@
       return [m.leader+' · '+m.site.name+' · '+label(m)+pct,m.via&&way.view(m).label,posts,helpers,m.reason,adjustment(m),policy,ignored,peer]
         .filter(Boolean).map(x=>x.replace(/。$/,'')).join('。')+'。';
     }
-    function close(m,reason,end='superseded'){
+    function close(m,reason,end='superseded',status='ended',code='task-ended'){
       if(m.pin)pressure.sample(m);
       if(m.via)way.watch(m);
       aid.endParent(m,!!sim.result);
@@ -78,6 +113,7 @@
       m.phase='ended';m.since=sim.simTime;m.progress=null;m.rotation=null;m.marchWait='';
       note(m,reason);
       m.task.phase=end;m.task.updatedAt=sim.simTime;
+      finishRuntime(m,status,code);
       recent.unshift(view(m));if(recent.length>8)recent.pop();
     }
     function release(out,why){
@@ -93,7 +129,7 @@
           continue;
         }
         if(m.via)way.watch(m);
-        if(!m.posts.length){close(m,why);continue;}
+        if(!m.posts.length){close(m,why,'superseded','superseded','orders-reassigned');continue;}
         m.task.units=ids(m);
         if(lost.some(p=>p.role==='point')){
           m.waiting=null;m.progress=null;
@@ -108,7 +144,7 @@
       if(!commands(unit(m.leaderId))){
         const peer=division.view(m);
         stop(m,true);
-        close(m,'将领已失去指挥资格。','lost');
+        close(m,'将领已失去指挥资格。','lost','failed','commander-unavailable');
         if(!peer?.otherLive)notify(m.leader+'无法继续指挥，'+(peer?'分守':m.site.name)+'任务结束。');
         return;
       }
@@ -119,11 +155,30 @@
     // 旁观模式不向战场多询问一次路线，不额外签发任何命令。
     const planningMode=MISSION_PLANNER.mode(globalThis.location?.search,enabled);
     const decisions=[];
+    function bindCreation(result,instance,kind){
+      const row=creationRows.get(result);
+      if(!row||!instance?.task||!instance.posts?.length)return;
+      row.binding={instanceId:instance.id,taskId:instance.task.id,kind};
+      instance.originDecision={decisionId:row.id,mode:row.mode,source:row.source,at:row.at};
+    }
     let decisionSeq=0;
     const planning=()=>({mode:planningMode,decisions:JSON.parse(JSON.stringify(decisions))});
     function coordinate(site,list,deployment,request){
-      const execute=(actors,d)=>sim.groupAssign(actors,null,null,'MOVE',{captureSiteId:site.id,deployment:d});
-      if(planningMode==='fixed'||!request)return execute(list,deployment);
+      const execute=(actors,d)=>{const result=sim.groupAssign(actors,null,null,'MOVE',{captureSiteId:site.id,deployment:d});
+        executedResults.add(result);return result;};
+      const tracked=request&&['secure','aid'].includes(request.goal)&&!deployment.viaId;
+      if(planningMode==='fixed'||!request){
+        const result=execute(list,deployment);
+        if(tracked){
+          const row={id:++decisionSeq,at:sim.simTime,goal:request.goal,siteId:site.id,site:site.name,
+            group:list[0].group,eligible:list.map(u=>u.id),fixedFront:request.goal==='secure'?list[0].id:null,
+            attempts:[],mode:'fixed',source:'fixed',binding:null,acceptedAssignments:[],
+            accepted:(result.posts||[]).map(p=>({id:p.id,role:p.role,type:unit(p.id)?.type})),why:result.why||''};
+          row.acceptedAssignments=(result.posts||[]).map(p=>({unitId:p.id,orderId:p.orderId,role:p.role}));
+          decisions.unshift(row);if(decisions.length>24)decisions.pop();creationRows.set(result,row);
+        }
+        return result;
+      }
       const {goal,scope,until}=request,rotation=deployment.rotation;
       const intel=sim.siteIntel(site.id);
       const blocked=u=>goal==='aid'?assigned(u.id)||locked(u.id)||u.following||u.charge||!!(u.order&&u.order!=='DEFEND'):
@@ -153,15 +208,18 @@
         return plan.roles.filter(p=>p.role==='point').length===(goal==='secure'?1:0);
       }
       const row={id:++decisionSeq,at:sim.simTime,goal,siteId:site.id,site:site.name,group:list[0].group,
+        mode:planningMode,binding:null,acceptedAssignments:[],
         ...(deployment.viaId?{viaId:deployment.viaId}:{}),
         eligible:list.map(u=>u.id),fixedFront:goal==='secure'?list[0].id:null,attempts:[]};
       const versions=deployment.viaId&&list.map(u=>sim.read.orderRevision(u.id));
       function receipt(result,source){
         row.source=source;
+        row.acceptedAssignments=(result.posts||[]).map(p=>({unitId:p.id,orderId:p.orderId,role:p.role}));
         row.accepted=(result.posts||[]).map(p=>({id:p.id,role:p.role,type:unit(p.id)?.type}));
         row.why=result.why||'';
         decisions.unshift(row);
         if(decisions.length>24)decisions.pop();
+        creationRows.set(result,row);
         return result;
       }
       const authorized=()=>list.every((u,i)=>unit(u.id)===u&&available(u)&&!blocked(u)&&
@@ -202,12 +260,33 @@
       return receipt(execute(list,deployment),planningMode==='shadow'?'fixed':'fallback');
     }
     // 先按既有规则建立基线顺序。交战、寻路、占领计时与防区回位全归战场执行器。
-    function deploy(site,pool,opts={},request=null){
+    function deploy(site,pool,opts={},request=null,trace=null){
       const rank=u=>inSite(u,site)?0:u.type==='枪兵'?1:u.type==='弓兵'?3:2;
       const dist=u=>approach(u,site)?.distance??Infinity;
       const list=pool.slice().sort((a,b)=>rank(a)-rank(b)||dist(a)-dist(b)||a.id.localeCompare(b.id));
       const deployment={supportIds:list.filter(u=>u.type==='弓兵').map(u=>u.id),...opts};
       const result=coordinate(site,list,deployment,request);
+      if(trace&&executedResults.has(result)&&!trace.m.split&&!trace.m.bridge&&!trace.m.via&&!trace.m.ring&&!trace.m.pin){
+        const m=trace.m;
+        let row=creationRows.get(result);
+        if(!row){
+          row={id:++decisionSeq,at:sim.simTime,mode:planningMode,source:'fixed',goal:trace.operation,
+            siteId:site.id,site:site.name,attempts:[],binding:null};
+          decisions.unshift(row);if(decisions.length>24)decisions.pop();
+        }
+        const refs=ps=>(ps||[]).map(p=>({unitId:p.id,orderId:p.orderId,role:p.role}));
+        const acceptedAssignments=refs(result.posts),relievedAssignments=refs(result.relieved?[result.relieved]:[]);
+        row.acceptedAssignments=acceptedAssignments.map(p=>({...p}));
+        const count=acceptedAssignments.length+relievedAssignments.length;
+        const deploymentId='D'+row.id;
+        row.deploymentId=deploymentId;
+        if(count)row.binding={instanceId:m.id,taskId:m.task.id,kind:'secure'};
+        const entry={deploymentId,decisionId:row.id,instanceId:m.id,taskId:m.task.id,operation:trace.operation,
+          at:sim.simTime,mode:planningMode,source:row.source,outcome:count?(result.failed?'partial':'accepted'):'rejected',
+          reason:result.why||'',acceptedAssignments,relievedAssignments};
+        m.deploymentCount=(m.deploymentCount||0)+1;
+        (m.deployments??=[]).push(entry);if(m.deployments.length>16)m.deployments.shift();
+      }
       const accepted=(result.acceptedIds||[]).map(unit);
       if(accepted.length){
         sim.setRush(accepted,false,true);
@@ -217,7 +296,7 @@
     }
     const relief=MISSION_RELIEF.create({sim,unit,available,point,deploy,notify,change,note,queued,continueOrder,
       checkRoute:(m,id)=>way.access(m,id,'rotate')});
-    const aid=MISSION_AID.create({sim,unit,commands,name,live,record,deploy,notify,continueOrder,
+    const aid=MISSION_AID.create({sim,unit,commands,name,live,record,deploy,notify,continueOrder,execution,copyExecution,bindCreation,finishRuntime,
       busy:id=>locked(id)||assigned(id)||[...live.values()].some(m=>ids(m).includes(id))});
     const reserve=MISSION_RESERVE.create({sim,live,enabled,unit,aid});
     function stop(m,silent=false){
@@ -288,25 +367,53 @@
       for(const u of pool)if(!r.acceptedIds.includes(u.id))
         excluded.push({id:u.id,type:u.type,reason:'无可用支援位'});
       const m=open(leader,who.scope,site,r.posts,excluded,src),id=m.id;
+      if(!m.split&&!m.bridge&&!m.ring&&!m.via&&!m.pin)bindCreation(r,m,'secure');
       const roles=copyPosts(m).map(p=>p.type[0]+p.label).join('，');
       const skip=excluded.map(p=>p.type+p.reason).join('，');
       return {id,acceptedIds:ids(m),plannedIds:planned.map(u=>u.id),posts:copyPosts(m),rejected:excluded,
         status:excluded.length?'PARTIAL':'EXECUTED',feedback:m.leader+'夺守'+site.name+'。'+roles+'。'+(skip?skip+'。':'')};
     }
-    function blocked(m,why){
+    function blocked(m,why,cause='task-blocked'){
       if(m.waiting===why)return;
       m.waiting=why;m.progress=null;
+      if(ordinary(m)){
+        const r=recoveryState(m),p=point(m),eligible=['stalled','recapture-no-route'].includes(cause);
+        if(p)m.lastCell=approach(unit(p.id),m.site)?.cell;
+        r.reasonCode=cause;r.unitId=p?.id??null;r.orderId=p?.orderId??null;
+        r.stage=eligible?(r.attempts?'awaiting-player':'waiting'):'awaiting-player';
+        r.nextRetryAt=r.stage==='waiting'?sim.simTime+2:null;
+      }
       change(m,'blocked',why);
       notify(m.leader+' · '+m.site.name+'，'+why);
     }
+    function recover(m){
+      if(!ordinary(m))return;
+      const r=m.recovery;if(r?.stage!=='waiting'||sim.simTime<r.nextRetryAt)return;
+      r.nextRetryAt=null;r.stage='awaiting-player';
+      const p=point(m),u=p&&unit(p.id),intel=sim.siteIntel(m.site.id);
+      if(live.get(m.id)!==m||!commands(unit(m.leaderId))||!p||p.id!==r.unitId||p.orderId!==r.orderId||
+        !available(u)||u.following||u.order==='FOLLOW'||u.charge||queued(u.id)||locked(u.id)||m.rotation||
+        !sim.read.postActive(p.id,p.orderId)||approach(u,m.site)?.onCrossing||
+        ['交战','迎敌','接敌停步'].includes(u.state)||
+        (r.reasonCode==='recapture-no-route'&&(intel?.mode!=='live'||intel.owner==='blue')))return;
+      const count=m.deploymentCount||0;
+      const result=continueOrder([u.id],()=>deploy(m.site,[u],way.redeploy(m,u.id),null,{m,operation:'recover'}));
+      if((m.deploymentCount||0)>count){
+        r.attempts=1;r.lastAttemptAt=sim.simTime;r.lastDeploymentId=m.deployments.at(-1).deploymentId;
+      }
+      if(!result.posts?.length){notify(m.leader+'部'+m.site.name+'恢复未受理，保留原令，等待指示。');return;}
+      Object.assign(p,result.posts[0]);r.unitId=p.id;r.orderId=p.orderId;r.stage='observing';
+      m.waiting=null;m.lastMove=sim.simTime;m.lastCell=approach(u,m.site)?.cell;
+      notify(m.leader+'部'+m.site.name+'已受令沿原目标重试。');
+    }
     function replace(m){
       m.awaitQueue=null;
-      if(!m.loss||m.replacements>=1)return blocked(m,'自动换兵受限，请点名接替占营或撤令。');
+      if(!m.loss||m.replacements>=1)return blocked(m,'自动换兵受限，请点名接替占营或撤令。','replacement-limit');
       const candidates=m.posts.filter(p=>available(unit(p.id))&&!queued(p.id))
         .sort((a,b)=>Number(b.role==='reserve')-Number(a.role==='reserve'));
       for(const p of candidates){
         if(m.via&&approach(unit(p.id),m.site)?.onCrossing)continue;
-        const r=deploy(m.site,[unit(p.id)],way.redeploy(m,p.id));
+        const r=deploy(m.site,[unit(p.id)],way.redeploy(m,p.id),null,{m,operation:'replace'});
         if(!r.posts?.length)continue;
         Object.assign(p,r.posts[0]);
         m.replacements++;m.lastMove=sim.simTime;m.lastCell=null;
@@ -321,9 +428,9 @@
       }
       if(m.posts.some(p=>queued(p.id))){
         m.awaitQueue=ids(m).filter(queued);
-        return blocked(m,'留出候令分队，暂无可用替补。撤销队列后将重新核查。');
+        return blocked(m,'留出候令分队，暂无可用替补。撤销队列后将重新核查。','queued-units');
       }
-      blocked(m,'没有可达营内的替补，请调整军令。');
+      blocked(m,'没有可达营内的替补，请调整军令。','no-replacement-route');
     }
     function handOver(m,front){
       if(!m.loss||m.replacements||inSite(front,m.site)||
@@ -354,7 +461,7 @@
         m.marchWait='退路受阻，保留原分工并复查';
         return false;
       }
-      const r=deploy(m.site,[fresh],{relieveId:front.id,...way.redeploy(m,fresh.id)});
+      const r=deploy(m.site,[fresh],{relieveId:front.id,...way.redeploy(m,fresh.id)},null,{m,operation:'march-handover'});
       if(!r.relieved){
         const delay=m.retry?.key===key?Math.min(m.retry.delay*2,8):2;
         m.retry={key,delay,tried:sim.simTime,at:sim.simTime+delay};
@@ -384,7 +491,7 @@
         if(lost.some(p=>p.role==='point')){m.waiting=null;m.progress=null;}
         m.posts=m.posts.filter(p=>available(unit(p.id)));
         if(!m.posts.length){
-          close(m,'受托分队均已失能。','lost');
+          close(m,'受托分队均已失能。','lost','failed','units-unavailable');
           notify(m.leader+'的'+m.site.name+'任务已中止，原分队均已失能。');
           return;
         }
@@ -402,7 +509,8 @@
       // 堵路时不重发指令，原路线自行恢复就撤下停滞提示。缺人等待必须有玩家授权。
       if(m.waiting){
         const current=unit(point(m)?.id);
-        if(!current||approach(current,m.site)?.cell===m.lastCell)return;
+        if(!current||approach(current,m.site)?.cell===m.lastCell){recover(m);if(m.waiting)return;}
+        else if(ordinary(m)&&m.recovery){m.recovery.stage='idle';m.recovery.nextRetryAt=null;m.recovery.reasonCode=null;}
         m.waiting=null;
       }
       if(!point(m))replace(m);
@@ -414,6 +522,7 @@
       const fighting=m.posts.some(p=>inCombat(unit(p.id)));
       if(!m.rotation&&inCombat(front)&&!m.held&&!(known&&intel.owner==='blue')&&handOver(m,front))return;
       const cell=approach(front,m.site)?.cell;
+      if(ordinary(m)&&m.recovery?.stage==='observing'&&cell!==m.lastCell){m.recovery.stage='idle';m.recovery.reasonCode=null;}
       if(cell!==m.lastCell||fighting||m.progress!=null){
         m.lastCell=cell;m.lastMove=sim.simTime;
       }
@@ -425,8 +534,8 @@
         m.held=false;m.retakes++;
         // 只有本营真实失守才重新下发一次。已在赶回或仍在营内时沿用原动作。
         if(!inSite(front,m.site)&&!front.path.length&&!fighting){
-          const r=continueOrder([front.id],()=>deploy(m.site,[front],way.redeploy(m,front.id)));
-          if(!r.posts?.length)return blocked(m,'失守后无回营路线，请改令。');
+          const r=continueOrder([front.id],()=>deploy(m.site,[front],way.redeploy(m,front.id),null,{m,operation:'recapture'}));
+          if(!r.posts?.length)return blocked(m,'失守后无回营路线，请改令。','recapture-no-route');
           Object.assign(point(m),r.posts[0]);
         }
         m.lastMove=sim.simTime;
@@ -440,7 +549,7 @@
       if(m.held&&inSite(front,m.site))return change(m,'holding','留守原营，失守后由原部队再夺。');
       if(fighting)return change(m,'engaged','交战结束后沿原路线继续。');
       if(m.progress!=null)return change(m,'capturing','营内有我军，等候确认归属。');
-      if(sim.simTime-m.lastMove>=STALL)return blocked(m,'占营队长时间未推进，可下令继续或取消。');
+      if(sim.simTime-m.lastMove>=STALL)return blocked(m,'占营队长时间未推进，可下令继续或取消。','stalled');
       if(m.held)return change(m,'handing','已归我军，等待占营队进驻。');
       if(m.retakes)return change(m,'retaking','原任务仍有效，继续向营内推进。');
       change(m,'approach',known?'正在靠近营内落点。':'到场后核实营地情报。');
@@ -535,7 +644,7 @@
         if(req.who?.scope==='unit'&&(m.scope!=='unit'||!ids(m).includes(req.who.unitIds[0])))
           return fail('如需单独调离一队，请点名该队下达“停止”。');
         const released=stop(m);
-        close(m,'玩家已撤令。');
+        close(m,'玩家已撤令。','superseded','cancelled','player-cancelled');
         return {id:m.id,status:'CANCELLED',acceptedIds:released,
           feedback:'已取消'+m.leader+'的'+m.site.name+'任务，仍受托的分队停止。'};
       }
@@ -544,7 +653,7 @@
         if(m.rotation)return fail('接防队正在补位，请勿重复下令。');
         if(!m.waiting||point(m))return fail('当前仍有占营队，未重复派兵。');
         if(m.scope==='unit'||!available(u)||u.group!==m.group)return fail('该队不在可接替范围内。');
-        const r=deploy(m.site,[u],way.redeploy(m,u.id));
+        const r=deploy(m.site,[u],way.redeploy(m,u.id),null,{m,operation:'takeover'});
         if(!r.posts?.length)return fail(r.why||'暂时没有接替路线，保留原令。');
         const post=m.posts.find(p=>p.id===u.id);
         if(post)Object.assign(post,r.posts[0]);
@@ -578,9 +687,14 @@
         if(!f)return fail('缺少占营队，请点名接替占营或归建。');
         const u=unit(f.id);
         if(!available(u))return fail(inaccessible(req.who));
-        const r=deploy(m.site,[u],way.redeploy(m,u.id));
+        const count=m.deploymentCount||0;
+        const r=deploy(m.site,[u],way.redeploy(m,u.id),null,{m,operation:'resume'});
+        if(ordinary(m)&&(m.deploymentCount||0)>count){const state=recoveryState(m);
+          state.lastAttemptAt=sim.simTime;state.lastDeploymentId=m.deployments.at(-1).deploymentId;}
         if(!r.posts?.length)return fail(r.why||'路线仍受阻。');
-        Object.assign(f,r.posts[0]);m.waiting=null;m.lastMove=sim.simTime;update(m);
+        Object.assign(f,r.posts[0]);m.waiting=null;m.lastMove=sim.simTime;
+        if(ordinary(m)){const state=recoveryState(m);state.stage='observing';state.nextRetryAt=null;state.unitId=f.id;state.orderId=f.orderId;}
+        update(m);
         return {id:m.id,acceptedIds:[u.id],status:'EXECUTED',
           feedback:u.name+'已受令继续'+m.site.name+'占营。'};
       }
@@ -605,12 +719,12 @@
       },
       endBattle(){
         for(const m of live.values()){
-          if(m.ring&&encircle.sample(m)?.confirmed)close(m,'已确认击倒'+m.site.name+'本部，战斗结束。','done');
-          else close(m,'战斗已结束。');
+          if(m.ring&&encircle.sample(m)?.confirmed)close(m,'已确认击倒'+m.site.name+'本部，战斗结束。','done','ended','battle-ended');
+          else close(m,'战斗已结束。','superseded','ended','battle-ended');
         }
       },
       read(){return [...live.values()].map(view);},
-      history(){return recent.map(m=>({...m,...(m.split?{split:{...m.split}}:{}),
+      history(){return recent.map(m=>({...m,...(m.execution?{execution:copyExecution(m.execution)}:{}),...(m.split?{split:{...m.split}}:{}),
         ...(m.pin?{pin:{...m.pin}}:{}),
         ...(m.ring?{ring:encircle.clone(m.ring)}:{}),
         ...(m.via?{via:way.clone(m.via)}:{}),

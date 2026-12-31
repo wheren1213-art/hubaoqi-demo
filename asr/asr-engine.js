@@ -157,7 +157,8 @@
       })());
       loadPromise = boot.then((rec) => { recognizer = rec; return true; });
       loadPromise.catch((e) => {
-        setProgress({ state: 'error', error: String(e && e.message || e) });
+        setProgress({ state: 'error', error: String(e && e.message || e),
+          retryable: !!(e && e.asrDownloadRetry), requiresReload: !(e && e.asrDownloadRetry) });
         if (e && e.asrDownloadRetry) {
           loadPromise = null;
           if (globalThis.__ASR_BOOT__ === boot) globalThis.__ASR_BOOT__ = null;

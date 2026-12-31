@@ -61,6 +61,7 @@ globalThis.INTROWIRE = (function () {
     let blocked = false;        // 这台设备根本不能录音（不是慢，是没有）
     let prepDone = false;       // prep 这次跑完了（成功与否都算）
     let prepPromise = null;
+    let reloadRequired = false;
     const START_LABEL = '下一步：给部队起名';
     const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     const setLine = html => { if (lineEl) lineEl.innerHTML = html; };
@@ -90,7 +91,11 @@ globalThis.INTROWIRE = (function () {
       setLine('正在加载语音模型（约 94MB，只需第一次）…<br><span class="bad">请先别关页面</span>，进度会显示在这行。');
       prepPromise = (async () => {
         let ok = false;
+        let failure = null;
+        const unsubscribe = typeof VOICE !== 'undefined' && VOICE && VOICE.onProgress
+          ? VOICE.onProgress(p => { if (p && p.state === 'error') failure = p; }) : null;
         try { ok = !!(typeof VOICE !== 'undefined' && VOICE && VOICE.prewarm && await VOICE.prewarm()); } catch (_) { ok = false; }
+        if (typeof unsubscribe === 'function') unsubscribe();
         prepPromise = null; prepDone = true; ready = ok;
         if (micBtn) micBtn.disabled = !ok;
         if (ok) {
@@ -99,17 +104,24 @@ globalThis.INTROWIRE = (function () {
           setStart(START_LABEL, false);
           setLine('✓ <b>语音已就绪</b>。按住下面的 🎤 说一句「报告」，松开就能看到识别结果。');
         } else {
+          reloadRequired = !(failure && failure.retryable === true && !failure.requiresReload);
+          retryBtn.textContent = reloadRequired ? '重新加载页面' : '重试语音';
           retryBtn.hidden = false;
           setMic('error', '不可用');
           setStart('先不用语音，进局', false);
-          setLine('<span class="bad">语音模型没加载成功</span>（网络或浏览器存储受限）。<br>' +
-                  '可重试语音，也可直接进局，打字下令一样能玩。');
+          setLine(reloadRequired
+            ? '<span class="bad">语音初始化失败</span>。需重新加载页面才能再试语音，也可先不用语音进局。'
+            : '<span class="bad">语音模型下载失败</span>。可重试语音，也可先不用语音进局。');
         }
         return ok;
       })();
       return prepPromise;
     };
-    retryBtn.addEventListener('click', () => { prep().catch(() => {}); });
+    retryBtn.addEventListener('click', () => {
+      if (!open) return;
+      if (reloadRequired) { if (typeof location !== 'undefined') location.reload(); return; }
+      prep().catch(() => {});
+    });
 
     const close = () => {
       if (!open) return;
