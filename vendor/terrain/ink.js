@@ -56,14 +56,102 @@ function group(ctx,{u,d,drawn,B,ha,march,hit,clock,combat,routed,still,shot,now,
  ctx.restore();return true;
 }
 // 每支部队的牌框按屏幕像素排版，队形和名字在同一片坐标系下做避让。
-function tags(g,queue,positions,{scale,cam,chosen,flag,stamina,unitGlyph}){
+// 桌面：只读 UI 已筛出的可见兵簇。先安排全部牌和引线，再画牌，后到的线不会横穿别人的字。
+// 按当前行的禁放区向两侧找最近空位。上下移动的单位是牌高，横向位移只花实际需要的距离。
+function arrange(g,queue,previous,{cam,chosen,flag,reserve=[],ceiling,floor},px){
+ const z=cam.zoom,L=cam.x+3*px,R=cam.x+g.canvas.width/z-3*px;
+ const T=(ceiling??cam.y)+3*px,B=(floor??cam.y+g.canvas.height/z)-3*px;
+ const h=23*px,pitch=27*px,placed=new Map(),blocks=reserve.slice();
+ const visible=queue.filter(({bb})=>bb.x1>=L&&bb.x0<=R&&bb.y1>=T&&bb.y0<=B);
+ const rank=({u})=>u===flag?0:chosen.has(u.id)?1:u.leader?2:3;
+ visible.sort((a,b)=>rank(a)-rank(b));
+ for(const {ax,bb} of visible){
+  blocks.push({x:ax-10*px,y:(bb.y0+bb.y1)/2-12*px,w:20*px,h:24*px});
+ }
+ g.font='600 '+(11.6*px)+'px "Microsoft YaHei UI",sans-serif';
+ const dense=visible.length>=9&&z<2.8;
+ for(const t of visible){
+  const {u,ax,by,eng}=t,full=rank(t)<3||z>=2.8||eng&&!dense;
+  const old=previous.get(u.id);
+  let best=null;
+  for(const compact of full?[false,true]:[true]){
+   const w=compact?24*px:26*px+g.measureText(u.name).width;
+   if(w>R-L||h>B-T)continue;
+   const center=ax-w/2,base=by-h;
+   const clampX=x=>Math.min(R-w,Math.max(L,x));
+   const clampY=y=>Math.min(B-h,Math.max(T,y));
+   let cost=Infinity;
+   const sticky=old&&old.compact===compact&&Number.isFinite(old.dx)&&Number.isFinite(old.dy);
+   const consider=(x,y,keep)=>{
+    const dx=(x-center)/px,dy=(y-base)/px;
+    const delta=sticky?Math.hypot(dx-old.dx,dy-old.dy):0;
+    const score=Math.hypot(dx*1.12,dy)+(dy>1?22:0)+Math.min(85,delta*1.65)-(keep?10:0);
+    if(score>=cost||Math.abs(dx)>154||dy>155||dy< -152)return;
+    cost=score;best={b:{x,y,w,h},dx,dy,compact};
+   };
+   // 同一条直线上的禁放区间。每次把位置推到挡板的另一侧，至多跨过每块一次。
+   const scan=(x,y,keep,vertical=false)=>{
+    const pad=(keep?2:4)*px,start=vertical?y:x;
+    const lo=vertical?T:L,hi=vertical?B-h:R-w;
+    let a=start,b=start;
+    for(let i=0;i<blocks.length&&(a>=lo||b<=hi);i++){
+     let hit=false;
+     for(const box of blocks){
+      if(vertical?(x+w+pad<=box.x||x>=box.x+box.w+pad):(y+h+pad<=box.y||y>=box.y+box.h+pad))continue;
+      const l=(vertical?box.y-h:box.x-w)-pad,r=(vertical?box.y+box.h:box.x+box.w)+pad;
+      if(a>l&&a<r){a=l;hit=true;}
+      if(b>l&&b<r){b=r;hit=true;}
+     }
+     if(!hit)break;
+    }
+    if(a>=lo)consider(vertical?x:a,vertical?a:y,keep&&a===start);
+    if(b!==a&&b<=hi)consider(vertical?x:b,vertical?b:y,keep&&b===start);
+   };
+   if(sticky){
+    const x=clampX(center+old.dx*px),y=clampY(base+old.dy*px);
+    scan(x,y,true);
+    // 旧位置只差几像素时，优先沿原列滑动，避免整排横跳。
+    if(!best||Math.abs(best.dx-old.dx)>1)scan(x,y,true,true);
+   }
+   const x=clampX(center);
+   for(const line of [0,-1,-2,1,-3,2,-4,3,-5,4,5]){
+    const y=clampY(base+line*pitch);
+    if(Math.abs(y-base)/px>=cost)continue;
+    scan(x,y,false);
+   }
+   if(best)break;
+  }
+  if(!best)continue;
+  placed.set(u.id,best);blocks.push(best.b);
+ }
+ return placed;
+}
+
+function guideLines(g,queue,placed,flag,px){
+ for(const {u,ax,by} of queue){
+  const loc=placed.get(u.id);
+  if(!loc||Math.abs(loc.dx)+Math.abs(loc.dy)<3)continue;
+  const {x,y,w,h}=loc.b;
+  const ex=Math.min(x+w-3*px,Math.max(x+3*px,ax)),ey=Math.max(y,Math.min(by,y+h));
+  const main=u===flag;
+  g.beginPath();g.moveTo(ax,by+2*px);g.lineTo(ex,ey);
+  g.lineWidth=(main?2:1.6)*px;g.strokeStyle='rgba(18,22,15,.74)';g.stroke();
+  g.lineWidth=(main?1.1:.72)*px;
+  g.strokeStyle=main?'#ffdf91':u.team==='red'?'#ffb193ce':'#c0e1dbca';g.stroke();
+ }
+}
+
+function tags(g,queue,positions,options){
+ const {scale,cam,chosen,flag,stamina,unitGlyph,desktop}=options;
  const z=cam.zoom,L=cam.x,T=cam.y,R=L+g.canvas.width/z,B=T+g.canvas.height/z;
  const px=scale*Math.max(.93,Math.min(1.22,g.canvas.width/1600))/z;
  const step=25*px,boxes=[],next=new Map();
  const crowded=queue.length>10&&z<2.8;
- const fronts=queue.filter(o=>o.eng).map(o=>({x:o.ax,y:(o.bb.y0+o.bb.y1)/2}));
+ const fronts=desktop?null:queue.filter(o=>o.eng).map(o=>({x:o.ax,y:(o.bb.y0+o.bb.y1)/2}));
  const close=(a,b)=>a.x<b.x+b.w+2*px&&a.x+a.w+2*px>b.x&&a.y<b.y+b.h+2*px&&a.y+a.h+2*px>b.y;
  g.save();
+ const placed=desktop?arrange(g,queue,positions,options,px):null;
+ if(placed)guideLines(g,queue,placed,flag,px);
  g.textAlign='left';g.textBaseline='middle';
  for(const t of queue){
   const {u,report:d,by,ax,eng}=t;
@@ -72,26 +160,28 @@ function tags(g,queue,positions,{scale,cam,chosen,flag,stamina,unitGlyph}){
   const hp=Math.max(0,d.hp/d.maxHp),mo=Math.max(0,d.morale/100),sta=Math.max(0,d.stamina/stamina.MAX);
   const font='600 '+(11.6*px)+'px "Microsoft YaHei UI",sans-serif';
   g.font=font;
-  const fullWidth=26*px+g.measureText(u.name).width;
-  let found=null;
-  for(const compact of (full?[false,true]:[true])){
-   const w=compact?24*px:fullWidth,h=23*px,old=positions.get(u.id);
-   const attempts=[[0,0],[0,-1],[.54,-1],[-.54,-1],[0,-2],[-.6,-2],[.6,-2],[0,-3],[.5,-3],[-.5,-3]];
-   if(old&&old.compact===compact&&Number.isFinite(old.i)&&Number.isFinite(old.j))attempts.unshift([old.i,old.j]);
-   for(const [i,j] of attempts){
-    const b={x:ax-w/2+i*w,y:by-h+j*step,w,h};
-    if(b.x<L||b.x+w>R||b.y<T||b.y+h>B||boxes.some(o=>close(b,o)))continue;
-    if(crowded&&j>-2&&fronts.some(o=>Math.abs(o.x-b.x-w/2)<w/2+7*px&&Math.abs(o.y-b.y-h/2)<h/2+9*px))continue;
-    found={b,compact,i,j};break;
+  let found=placed?.get(u.id);
+  if(!placed){
+   const fullWidth=26*px+g.measureText(u.name).width;
+   for(const compact of (full?[false,true]:[true])){
+    const w=compact?24*px:fullWidth,h=23*px,old=positions.get(u.id);
+    const attempts=[[0,0],[0,-1],[.54,-1],[-.54,-1],[0,-2],[-.6,-2],[.6,-2],[0,-3],[.5,-3],[-.5,-3]];
+    if(old&&old.compact===compact&&Number.isFinite(old.i)&&Number.isFinite(old.j))attempts.unshift([old.i,old.j]);
+    for(const [i,j] of attempts){
+     const b={x:ax-w/2+i*w,y:by-h+j*step,w,h};
+     if(b.x<L||b.x+w>R||b.y<T||b.y+h>B||boxes.some(o=>close(b,o)))continue;
+     if(crowded&&j>-2&&fronts.some(o=>Math.abs(o.x-b.x-w/2)<w/2+7*px&&Math.abs(o.y-b.y-h/2)<h/2+9*px))continue;
+     found={b,compact,i,j};break;
+    }
+    if(found)break;
    }
-   if(found)break;
   }
   if(!found)continue;
   boxes.push(found.b);next.set(u.id,found);
   const {x,y,w,h}=found.b;
   const band=red?'#a7422b':main?'#97602b':'#285868';
   const rim=main?'#ffdf91':selected?'#b4f6e2':eng?'#fd996c':red?'#d49479':'#96b8af';
-  if(found.i||found.j){
+  if(!placed&&(found.i||found.j)){
    g.strokeStyle='rgba(39,31,18,.71)';g.lineWidth=1.7*px;g.beginPath();
    g.moveTo(ax,by+2*px);g.lineTo(x+w/2,y+h);g.stroke();g.strokeStyle=rim;g.lineWidth=.75*px;g.stroke();
   }

@@ -135,7 +135,9 @@
       const names = us.map(generalOf);
       const g = names[0];
       if (g && names.every(x => x === g)) {
-        if (n === 1 && us[0].role !== 'leader') return `${g}部的${typeOf(us[0])}`;
+        // 将领亲带的一队也只是一队，不能把点名撤走骑兵说成整部撤退。
+        if (n === 1) return `${g}部的${typeOf(us[0])}`;
+        if (S && S.units && n < S.units.filter(u => u.group === us[0].group).length) return `${g}部${cnNum(n)}支`;
         return `${g}部`;
       }
     }
@@ -196,7 +198,7 @@
 
   // ── 数值 → 人话 ──────────────────────────────────────────────
   // 分档而不是给数字：副将报的是"还能不能打"，不是血条。
-  const HP_BANDS = [[0.9, '齐整'], [0.65, '折了些人'], [0.4, '折损过半'], [0.2, '只剩三成'], [-1, '快打光了']];
+  const HP_BANDS = [[0.9, '齐整'], [0.65, '折了些人'], [0.4, '损兵不少'], [0.2, '折损过半'], [-1, '快打光了']];
   // 注意：这些词前面会被拼上"士气"，所以不能自带"气"字（曾出现"士气气很盛"）
   const MO_BANDS = [[80, '很盛'], [60, '还稳'], [50, '有些躁'], [35, '在动摇'], [-1, '快撑不住了']];
   const DIRS = ['东', '东南', '南', '西南', '西', '西北', '北', '东北'];
@@ -437,6 +439,18 @@
 
   function observe(dt) {
     if (!S) return;
+    // 结算优先于节流。停掉过时的侦察与掉血消息，语音层仍遵守静音和麦克风状态。
+    if (S.result) {
+      if (resultSeen === S.result) return;
+      resultSeen = S.result;
+      for (const u of q) dropLog.push({ id: u.id, kind: u.kind, text: u.text, why: 'ended' });
+      q.length = 0;
+      const win = S.result === 'WIN';
+      const why = S.resultWhy || (win ? '敌主将阵亡' : '主将阵亡');
+      pushInfo(utter('SYSTEM', win ? '这仗赢了。' : '这仗输了。',
+        `${why}，这仗${win ? '赢' : '输'}了。`, { key: 'system:result' }));
+      return;
+    }
     const d = dt > 0 ? Math.min(dt, 0.1) : 0;   // 掉帧时不让节流被一次性冲垮
     cool -= d;
     if (cool <= 0 && q.length) {
@@ -526,7 +540,7 @@
       }
       if (baselined) {
         if (hb > prev.hb) {
-          const pct = Math.round(u.hp / u.maxHp * 100);
+          const pct = Math.max(1, Math.round(u.hp / u.maxHp * 100));
           const word = bandWord(u.hp / u.maxHp, HP_BANDS);
           if (isCmdr) {
             // 主将版：单人一句、ALERT、并说清"这是主将"。语音仍守 ≤15 字（句长＝回执延迟）。
@@ -601,9 +615,18 @@
         if (!baselined) continue;
         const d = spanAt(st.x, st.y), bear = bearingAt(st.x, st.y);
         items.push({
-          make: () => utter('INTEL', `发现${e.name}。`,
-            `发现${e.name}，${bear}${d != null ? `，约 ${d} 格` : ''}。`,
-            { prio: 5, key: 'foe:' + e.id + ':live', firstSight: true }),
+          sig: 'sight:' + bear, unit: e, distance: d,
+          make: list => {
+            // 同次目击、同一方位才合并。距离来自目击记录，取最近一支，保留全名单。
+            const count = list.length, units = list.map(x => x.unit.id);
+            const dist = list.map(x => x.distance).filter(x => x != null);
+            const where = dist.length ? '，最近约 ' + Math.min(...dist) + ' 格' : '';
+            const names = list.map(x => x.unit.name).join('、');
+            return utter('INTEL', count > 1 ? bear + '发现' + cnNum(count) + '支敌军。' : `发现${e.name}。`,
+              count > 1 ? `${bear}发现 ${count} 支敌军${where}。${names}。` :
+              `发现${e.name}，${bear}${d != null ? `，约 ${d} 格` : ''}。`,
+              { prio: 5, key: 'foe:' + units.join(',') + ':live', units, firstSight: true });
+          },
         });
       }
     }
@@ -698,17 +721,6 @@
       }
     }
 
-    // 胜负：只说一次（㊺ 起胜负只由主将决定，所以话术直接说主将）
-    if (S.result && resultSeen !== S.result) {
-      resultSeen = S.result;
-      const win = S.result === 'WIN';
-      const why = S.resultWhy || (win ? '敌主将阵亡' : '主将阵亡');
-      items.push({
-        make: () => utter('SYSTEM', win ? '这仗赢了。' : '这仗输了。',
-          `${why}，这仗${win ? '赢' : '输'}了。`,
-          { key: 'system:result' }),
-      });
-    }
 
     // 一坏一好不合并（§4.4 五★）：编组只合并"同一类事"，坏消息与好消息天然不同 sig；
     //   排序交给 prio（队列取出时降序），坏消息自然排在前面。

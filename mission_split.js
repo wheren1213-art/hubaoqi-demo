@@ -157,7 +157,7 @@
         acceptedIds.push(...got);
         lane.authorized=got.slice();
         if(got.length){
-          const m=open(leader,got.length===1?'unit':'wing',site,posts,missing,src,{split,lane:i,bridge});
+          const m=open(leader,got.length===1?'unit':'wing',site,posts,missing,src,{split,lane:i,bridge},r);
           lane.missionId=m.id;
           if(row)for(const p of posts)row.accepted.push({id:p.id,type:unit(p.id).type,role:p.role,site:site.name,lane:i});
           details.push(site.name+'派'+got.map(id=>unit(id).type).join('、')+(got.length===1?'，单队无替补':'')+
@@ -182,7 +182,7 @@
         list.push(...released);
         parts.push({act:'STOP',missionId:m.id,ids:released,acceptedIds:released,
           plannedIds:released,at:{id:m.site.id}});
-        close(m,'玩家已撤销本路分守。');
+        close(m,'玩家已撤销本路分守。','superseded','cancelled','player-cancelled');
       }
       const order=matches[0].split,active=order.lanes.find(l=>live.has(l.missionId));
       return {id:order.id,status:'CANCELLED',parts,acceptedIds:list,

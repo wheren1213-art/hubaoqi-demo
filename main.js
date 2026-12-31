@@ -351,7 +351,7 @@
     const vw = (typeof VOICEWIRE !== 'undefined' && VOICEWIRE)
       ? VOICEWIRE.attach({
         VOICE: globalThis.VOICE, UI: globalThis.UI, SPEECH: globalThis.SPEECH,
-        CMD: globalThis.CMD, UNDERSTAND: globalThis.UNDERSTAND, SIM: globalThis.SIM, INTRO
+        CMD: globalThis.CMD, UNDERSTAND: globalThis.UNDERSTAND, SIM: globalThis.SIM, INTRO, setupPending: firstSetupPending
       }) : null;
     if (vw) {
       try { globalThis.PTT = { press: vw.press, release: vw.release }; } catch (_) {}

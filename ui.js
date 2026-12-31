@@ -519,8 +519,12 @@
   // 取走模拟层攒的播报：立即类（toast）最后一条获胜，批量类（logEvent）拼一句、优先显示——
   // 与拆分前"show() 即时覆盖 + 帧末 flushLog"的可见效果一致
   function flush(){
-    const toasts=S.drainToasts(),events=S.drainEvents();
-    if(events.length)show(events.join(' '));
+    const desk=typeof document.querySelector==='function'&&!!document.querySelector('body:not(.is-mobile) #missionBook');
+    const toasts=S.drainToasts({eventsOnly:desk}),events=S.drainEvents();
+    if(desk&&S.result){
+      const summary='战斗结束 · '+(S.resultWhy||'');
+      if(statusText.textContent!==summary)show(summary);
+    }else if(events.length)show([...new Set(events)].join(' '));
     else if(toasts.length)show(toasts[toasts.length-1]);
   }
   function lastToast(){return S.peekLastToast();}
@@ -1672,7 +1676,30 @@
     g.closePath();
   }
   // 牌子挂在生命/士气条**上面**（条在簇顶内 6.6 像素处），所以 y 从条顶再往上让一格。
-  const tagQueue=[], tagPositions=new Map();
+  const tagQueue=[],tagSites=[],tagPositions=new Map();
+  // 只在桌面立绘模式把已获知的据点文字留到最后画。用现有 siteView 和本营口径，不另查归属。
+  function objectiveLabel(label,x,y,line){
+    const z=cam.zoom;
+    if(!ink?.ready||labelScale!==1||document.body?.classList?.contains('is-mobile')){
+      ctx.fillText(label,x,y);return;
+    }
+    if(y<cam.y-5/z||y>cam.y+(canvas.height+16)/z||x>cam.x+canvas.width/z)return;
+    ctx.font=`600 ${11/z}px "Microsoft YaHei UI",sans-serif`;
+    const w=textWidth(ctx,label)+12/z;
+    if(x+w<cam.x)return;
+    tagSites.push({x:x-2/z,y:y-13/z,w,h:17/z,label,line,color:ctx.fillStyle});
+  }
+  function paintObjectives(z){
+    if(!tagSites.length)return;
+    ctx.save();ctx.textAlign='left';ctx.textBaseline='alphabetic';
+    ctx.font=`600 ${11/z}px "Microsoft YaHei UI",sans-serif`;
+    for(const {x,y,w,h,label,line,color} of tagSites){
+      ctx.fillStyle='rgba(16,30,26,.88)';ctx.fillRect(x,y,w,h);
+      ctx.fillStyle=line;ctx.fillRect(x,y,2/z,h);
+      ctx.fillStyle=color;ctx.fillText(label,x+6/z,y+12.5/z);
+    }
+    ctx.restore();
+  }
   function queueUnitTag(u,bb,ax,by,eng,report){
     if(u.name)tagQueue.push({u,bb,ax,by,eng,report});
   }
@@ -1716,7 +1743,16 @@
     const targets=new Set(selection.map(u=>u.targetId).filter(Boolean));
     const priority=u=>chosen.has(u.id)?0:u===S.commander?1:targets.has(u.id)&&S.isEngaged(u)?2:3;
     tagQueue.sort((a,b)=>priority(a.u)-priority(b.u)||String(a.u.id).localeCompare(String(b.u.id)));
-    if(ink?.ready){ink.tags(ctx,tagQueue,tagPositions,{scale,cam,chosen,flag:S.commander,stamina:S.STAMINA,unitGlyph});return;}
+    if(ink?.ready){
+      const body=document.body,desktop=scale===1&&!body?.classList?.contains('is-mobile');
+      // fit 写入的 CSS 值与底栏使用同一缩放。每帧不做测量或强制页面布局。
+      const court=desktop&&body?.classList?.contains('has-court');
+      const top=court?77*parseFloat(body.style.getPropertyValue('--cq-s'))||0:0;
+      const bottom=court&&!body.classList.contains('cq-fold')?parseFloat(body.style.getPropertyValue('--cq-h'))||0:0;
+      ink.tags(ctx,tagQueue,tagPositions,{scale,cam,chosen,flag:S.commander,stamina:S.STAMINA,unitGlyph,
+        desktop,reserve:tagSites,ceiling:cam.y+top/z,floor:cam.y+(canvas.height-bottom)/z});
+      paintObjectives(z);return;
+    }
     const boxes=[], next=new Map();
     ctx.font=`600 ${9.5*scale/z}px "Microsoft YaHei UI",sans-serif`;
     const offsets=[[0,0],[0,-1],[1,-1],[-1,-1],[0,-2],[1,-2],[-1,-2],[0,-3]];
@@ -1776,7 +1812,7 @@
   function draw(){
     if(mapOpen&&!document.hidden&&S.simTime-mapBaseAt>=0.25)paintMap();
     pickPainted.clear();
-    tagQueue.length=0;
+    tagQueue.length=0;tagSites.length=0;
     withdrawalMarks = [];
     arrowDraws = [];
     const fxT = fxNow();   // 122：特效时钟（呼吸框与飘字用），逻辑一律不看它
@@ -1793,7 +1829,7 @@
     fxPrevT = fxT;
     {
       const k = `${S.COLS}x${S.ROWS}@${S.TILE}#${S.SEED || ''}`;
-      if (k !== sceneKey) { sceneKey = k; drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); visibleEnemies.clear(); bowRelease.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
+      if (k !== sceneKey) { sceneKey = k; tagPositions.clear(); drawnAt.clear(); menPrev.clear(); routSeen.clear(); blowSeen.clear(); hitSeen.clear(); rushSeen.clear(); contactMotions.clear(); motionHits.clear(); visibleEnemies.clear(); bowRelease.clear(); blows.length = 0; corpses.length = 0; arrows.length = 0; }
     }
     // 157：先清掉过期的命中（210ms），再把还活着的交给后面统一画。
     //   统一画的原因没变：两队同格叠在一起时，后画的那簇会把火花盖掉。
@@ -1915,7 +1951,7 @@
         // 显式左对齐：画布上别处（问号/终局大字）会把 textAlign 改成 center，
         //   靠"后面那行会改回来"是运气，不是约定。营地靠边时标签会被裁掉前半截（实测只剩 "91%"）。
         ctx.textAlign='left';
-        ctx.fillText(label,Math.max(2,sx-1),Math.max(11,sy-3));
+        objectiveLabel(label,Math.max(2,sx-1),Math.max(11,sy-3),col.line);
       }
       // 进度条：已知才画；未持有最多 99%（不提前画满），满了（=1，已持有）才整条。
       if(v.known&&v.progress>0.02&&!S.result){
@@ -1942,7 +1978,7 @@
       ctx.beginPath();ctx.moveTo(fx+0.7,fy-9);ctx.lineTo(fx+9,fy-6);ctx.lineTo(fx+0.7,fy-3);ctx.closePath();ctx.fill();
       ctx.font=`${10/cam.zoom}px sans-serif`;
       ctx.fillStyle=lost?'#ffd0c2':col;
-      ctx.fillText(lost?`${base.name}（失守）`:base.name,Math.max(2,bx-1),Math.max(11,by-4));
+      objectiveLabel(lost?`${base.name}（失守）`:base.name,Math.max(2,bx-1),Math.max(11,by-4),col);
       if(base.progress>0&&!S.result){
         ctx.fillStyle='#2a3128';ctx.fillRect(bx+3,by+bh-6,bw-6,3.5);
         ctx.fillStyle=col;ctx.fillRect(bx+3,by+bh-6,(bw-6)*Math.min(1,base.progress),3.5);
@@ -2372,13 +2408,21 @@
     if(S.result){
       ctx.fillStyle='rgba(15,20,18,.78)';ctx.fillRect(0,canvas.height/2-46,canvas.width,92);
       ctx.fillStyle=S.result==='WIN'?'#b6dd8c':'#e19a86';ctx.font='600 22px "Microsoft YaHei UI",sans-serif';ctx.textAlign='center';
-      ctx.fillText(`${S.resultWhy||''} · ${S.result==='WIN'?'我方胜利':'战斗失败'}`,canvas.width/2,canvas.height/2-2);
+      // 结算时军令簿可以保持只读展开。窄桌面给文字留出不被遮挡的安全区。
+      let mid=canvas.width/2,span=canvas.width-16;
+      const book=document.querySelector?.('body:not(.is-mobile) #missionBook:not([hidden])');
+      if(book&&canvas.getBoundingClientRect){
+        const area=canvas.getBoundingClientRect(),free=(book.getBoundingClientRect().left-area.left)*canvas.width/area.width;
+        const width=ctx.measureText?.(String(S.resultWhy||'')+' · 我方胜利')?.width||380;
+        if(free>220&&free<mid+width/2+12){span=free-24;mid=free/2;}
+      }
+      ctx.fillText(`${S.resultWhy||''} · ${S.result==='WIN'?'我方胜利':'战斗失败'}`,mid,canvas.height/2-2,span);
       // 119：结算后要能继续玩。提示与右侧按钮同步，别让玩家只能去刷地址栏。
       ctx.fillStyle='rgba(230,236,228,.82)';ctx.font='13px "Microsoft YaHei UI",sans-serif';
-      ctx.fillText(replayHint(),canvas.width/2,canvas.height/2+26);
+      ctx.fillText(replayHint(),mid,canvas.height/2+23,span);
       const damaged=S.units.filter(u=>u.name&&u.maxHp>0&&u.hp<u.maxHp)
         .sort((a,b)=>(b.maxHp-b.hp)-(a.maxHp-a.hp)||String(a.id).localeCompare(String(b.id)))[0];
-      if(damaged)ctx.fillText(`本方受损：${damaged.name}`,canvas.width/2,canvas.height/2+43);
+      if(damaged)ctx.fillText(`本方受损：${damaged.name}`,mid,canvas.height/2+40,span);
       ctx.textAlign='left';
     }
     drawMinimap();
@@ -3402,16 +3446,22 @@
           : `你是${commander}：鼠标直接指挥主将本部，其它部队要点名下令。`)
       : `鼠标只直接指挥主将本部（点地移动、点敌攻击）；其它部队点了只能看，请用文字或语音点名下令。`;
     const mapName=(()=>{const info=mapInfoNow();return (info&&info.name)||(scn&&scn.name)||'程序生成的随机图';})();
-    return {ex,cmd2,alt,boundary,mapName,named:named.length>0,hasScenario:!!(scn&&scn.id),dest};
+    const target=gen&&sites.length?nearest(sites,deputies.find(g=>g.person===gen)):null;
+    const secure=target?gen+'夺守'+target.name:null;
+    return {ex,cmd2,alt,boundary,mapName,named:named.length>0,hasScenario:!!(scn&&scn.id),dest,secure};
   }
   function wireCopy(){
     const ex=introExample();
     // 开屏列表示例（桌面/手机同一句，按当前地图填）
     const setT=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t;};
     setT('introExDesk',ex.ex);
+    setT('introPlanVerb',ex.secure?'夺守':'戒备');
+    setT('introPlanEx',ex.secure||'全军戒备');
+    setT('introPlanHint',ex.secure?'委派将领夺取营地，得手后留守':'受令各队就地戒备');
     if(S.commander){
       const others=S.units.filter(u=>u!==S.commander&&u.hp>0).length;
-      setT('introAuthority',`鼠标直接指挥${S.commander.name}本部；其余 ${others} 支分队可文字或语音点名下令。`);
+      setT('introOwner',S.commander.name);
+      setT('introAuthority','其余 '+others+' 支分队');
     }
     setT('introExMob',ex.ex);
     // 开屏同屏简报（U1b）：地图身份（生成图没有本局任务块，这里补上）+ 示例 + 手控边界。

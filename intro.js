@@ -78,8 +78,7 @@ globalThis.INTROWIRE = (function () {
       if (micLabel && label) micLabel.textContent = label;
     };
 
-    // 下载/初始化模型。**只跑一趟**：两次并发会让 ensureLocal 的 localTried 提前置位，
-    //   第二趟拿到 null 直接掉到本机 HTTP 兜底上（线上必然失败），看起来像"语音坏了"。
+    // 开屏只跑一趟，避免重复更新按钮。进局抢先按键也会与这里共享尚在加载的语音引擎。
     //   返回 true＝就绪；false＝失败但已把按钮改成"先不用语音，进局"，再点一次就放行。
     const prep = () => {
       if (ready) return Promise.resolve(true);
@@ -195,7 +194,10 @@ globalThis.INTROWIRE = (function () {
     document.addEventListener('keydown', ev => {
       if (!open) return;
       if (ev.key === 'Escape') close();            // 救急出口：键盘用户想跳过就跳，不拦
-      if (ev.key === 'Enter') { if (startBtn && startBtn.click) startBtn.click(); }
+      // “按住说”自身支持 Enter。不要让同一次试麦按键顺带点击下一步或重试。
+      if (ev.key === 'Enter' && ev.target !== micBtn && ev.target !== retryBtn && ev.target !== startBtn) {
+        if (startBtn && startBtn.click) startBtn.click();
+      }
     });
 
     // 130：开屏里的 🎤 接到**同一个** PTT（wireVoice 里的 press/release）。

@@ -12,36 +12,80 @@
   function create({sim,enabled,record,claim,locked,assigned,queued,continueOrder,notify,splitUnits}){
     const live=new Map(),recent=[],creationRows=new WeakMap(),executedResults=new WeakSet();
     const ordinary=m=>!m.split&&!m.bridge&&!m.via&&!m.pin&&!m.ring;
+    const contact=u=>!!u&&['交战','迎敌','接敌停步'].includes(u.state);
+    // 原队恢复只依据同一任务、同一岗位的仍有效授权。读快照、自动复核、手动继续共用。
+    // 玩家点名下达全新命令另走原入口，这里不会用“继续”顶掉已排好的命令。
+    function resumeBarrier(m,p){
+      const u=p&&unit(p.id);
+      if(!p||!available(u)||!commands(unit(m.leaderId))||live.get(m.id)!==m||
+        !sim.read.postActive(p.id,p.orderId)||sim.result)return 'order-changed';
+      if(queued(p.id))return 'queued';
+      if(locked(p.id)||u.following||u.order==='FOLLOW'||u.charge||m.rotation)return 'busy';
+      if(contact(u))return 'contact';
+      if(ordinary(m)&&approach(u,m.site)?.onCrossing)return 'crossing';
+      if(ordinary(m)&&m.recovery?.reasonCode==='recapture-no-route'){
+        const intel=sim.siteIntel(m.site.id);
+        if(intel?.mode!=='live')return 'intel-unconfirmed';
+        if(intel.owner==='blue')return 'owned';
+      }
+      return null;
+    }
+    const barrierText={
+      'order-changed':'原占营队已改令或失能，未派新队。',queued:'占营队另有候令。请先处理队列，再继续任务。',
+      busy:'原队已有其他行动，保留原令。',contact:'正与敌军接战，暂不重签路线。',
+      crossing:'占营队正在过河，暂不重签路线。','intel-unconfirmed':'失守情报需要重新目视确认。',
+      owned:'已确认营地归我方，无须重夺。'
+    };
+    function clearWait(m){
+      m.waiting=null;
+      // 只清掉这次阻碍，保留整项任务的尝试次数和上次部署依据。
+      if(m.recovery)Object.assign(m.recovery,{stage:'idle',reasonCode:null,nextRetryAt:null,unitId:null,orderId:null});
+    }
     function recoveryView(m){
       const r=m.recovery||{},p=point(m),ended=m.phase==='ended';
       const stage=ended?'ended':r.stage||'idle';
       const actions=ended?[]:['cancel'];
-      if(!ended&&m.waiting){
-        if(p&&available(unit(p.id))&&sim.read.postActive(p.id,p.orderId)&&!queued(p.id)&&!locked(p.id))actions.unshift('resume');
-        const spare=m.scope!=='unit'&&!m.rotation&&sim.units.some(u=>u.group===m.group&&available(u)&&
-          !queued(u.id)&&!locked(u.id)&&!ids(m).includes(u.id));
-        if(spare){if(!p)actions.unshift('takeover');actions.unshift('return');}
+      const barrier=!ended&&m.waiting&&p?resumeBarrier(m,p):null;
+      if(!ended&&m.waiting&&commands(unit(m.leaderId))&&!sim.result){
+        if(p&&!barrier)actions.unshift('resume');
+        if(m.scope!=='unit'&&!m.rotation){
+          const candidates=sim.units.filter(u=>u.group===m.group&&available(u)&&!queued(u.id)&&!locked(u.id)&&
+            !u.following&&!u.charge&&(m.scope!=='others'||u.id!==m.leaderId));
+          if(!p&&candidates.length)actions.unshift('takeover');
+          if(candidates.some(u=>!ids(m).includes(u.id)))actions.unshift('return');
+        }
       }
       return {policy:'same-unit-once',limit:1,attempts:r.attempts||0,stage,reasonCode:r.reasonCode||null,
+        barrier,barrierReason:barrierText[barrier]||'',
         nextRetryAt:stage==='waiting'?r.nextRetryAt:null,lastAttemptAt:r.lastAttemptAt??null,
         lastDeploymentId:r.lastDeploymentId||null,unitId:stage==='idle'?(p?.id??null):(r.unitId??p?.id??null),
         orderId:stage==='idle'?(p?.orderId??null):(r.orderId??p?.orderId??null),actions};
     }
     const recoveryState=m=>m.recovery??={stage:'idle',attempts:0};
     function runtime(m){
-      const status=m.runtimeEnd?.status||({holding:'holding',station:'holding',blocked:'blocked',unknown:'unknown'})[m.phase]||'running';
-      const reasonCode=m.runtimeEnd?.reasonCode||({holding:'holding',station:'holding',blocked:'task-blocked',unknown:'intel-unconfirmed'})[m.phase]||'in-progress';
+      const blocked=m.rotation?.stage==='blocked';
+      const status=m.runtimeEnd?.status||(blocked?'blocked':null)||({holding:'holding',station:'holding',blocked:'blocked',unknown:'unknown'})[m.phase]||'running';
+      const reasonCode=m.runtimeEnd?.reasonCode||(blocked?'relief-blocked':null)||({holding:'holding',station:'holding',blocked:'task-blocked',unknown:'intel-unconfirmed'})[m.phase]||'in-progress';
       return {status,terminal:!!m.runtimeEnd,reasonCode,reason:m.reason,updatedAt:m.task.updatedAt??m.task.createdAt,finishedAt:m.runtimeEnd?.finishedAt??null};
     }
     const finishRuntime=(m,status,reasonCode)=>{m.runtimeEnd={status,reasonCode,finishedAt:sim.simTime};};
+    const kindOf=m=>m.ring?'ring':m.pin?(m.pin.from?'fallback':'pin'):
+      m.split?(m.bridge?'split-bridge':'split'):m.via?'via':'secure';
+    const assignmentRefs=posts=>(posts||[]).map(p=>({unitId:p.id,orderId:p.orderId,role:p.role}));
     const copyDeployment=d=>({...d,acceptedAssignments:d.acceptedAssignments.map(p=>({...p})),relievedAssignments:d.relievedAssignments.map(p=>({...p}))});
-    const copyExecution=e=>e&&({...e,runtime:e.runtime&&{...e.runtime},...(e.recovery?{recovery:{...e.recovery,actions:e.recovery.actions.slice()}}:{}),originDecision:e.originDecision&&{...e.originDecision},assignments:e.assignments.map(p=>({...p})),
+    const copyExecution=e=>e&&({...e,runtime:{...e.runtime},
+      initialAssignments:e.initialAssignments.map(p=>({...p})),...(e.recovery?{recovery:{...e.recovery,actions:e.recovery.actions.slice()}}:{}),originDecision:e.originDecision&&{...e.originDecision},assignments:e.assignments.map(p=>({...p})),
       ...(e.deployments?{deployments:e.deployments.map(copyDeployment)}:{})});
     function execution(m,kind){
       const active=m.phase!=='ended'&&!['done','lost','superseded'].includes(m.task.phase);
-      return {schemaVersion:1,instanceId:m.id,taskId:m.task.id,kind,...(m.runtimeEligible===false?{}:{runtime:runtime(m)}),originDecision:m.originDecision?{...m.originDecision}:null,taskPhase:m.task.phase,
+      return {schemaVersion:1,instanceId:m.id,taskId:m.task.id,kind,runtime:runtime(m),
+        ...(m.split?{splitId:m.split.id,lane:m.lane+1}:{}),
+        ...(kind==='aid'?{parentInstanceId:m.missionId}:{}),
+        ...(m.previousId?{previousInstanceId:m.previousId}:{}),
+        initialAssignments:m.initialAssignments.map(p=>({...p})),
+        originDecision:m.originDecision?{...m.originDecision}:null,taskPhase:m.task.phase,
         ...(kind==='secure'&&ordinary(m)?{recovery:recoveryView(m)}:{}),
-        ...(kind==='secure'?{deploymentCount:m.deploymentCount||0,deployments:(m.deployments||[]).map(copyDeployment)}:{}),
+        ...(kind!=='aid'||m.deploymentCount?{deploymentCount:m.deploymentCount||0,deployments:(m.deployments||[]).map(copyDeployment)}:{}),
         stage:m.phase,updatedAt:m.task.updatedAt??m.task.createdAt,active,reason:m.reason,
         assignments:m.posts.map(p=>({unitId:p.id,orderId:p.orderId,role:p.role,
           active:active&&sim.read.postActive(p.id,p.orderId)}))};
@@ -79,7 +123,7 @@
       m.task.updatedAt=sim.simTime;
     }
     function view(m){
-      return {id:m.id,taskId:m.task.id,...(!m.split&&!m.bridge&&!m.ring&&!m.via&&!m.pin?{execution:execution(m,'secure')} : {}),leaderId:m.leaderId,leader:m.leader,group:m.group,siteId:m.site.id,
+      return {id:m.id,taskId:m.task.id,execution:execution(m,kindOf(m)),leaderId:m.leaderId,leader:m.leader,group:m.group,siteId:m.site.id,
         site:m.site.name,intent:m.ring?'持续合围':m.pin?'桥头牵制':m.bridge?'驻守桥头':m.via?'经桥夺守':'夺取并守住',delegation:m.scope,phase:m.phase,label:label(m),
         ...(m.split?{split:division.view(m),bridge:!!m.bridge,arrived:m.arrived||0}:{}),
         ...(m.pin?{pin:pressure.view(m),bridge:true,arrived:m.arrived||0}:{}),
@@ -87,7 +131,7 @@
         ...(m.via?{via:way.view(m)}:{}),
         reason:m.reason,started:m.started,since:m.since,progress:m.progress,retakes:m.retakes,
         replacements:m.replacements,limit:m.scope==='unit'||m.bridge||m.ring?0:1,loss:m.loss,posts:copyPosts(m),
-        rotation:relief.view(m),rotations:m.rotations,aid:aid.inbound(m),adjustment:adjustment(m),waiting:!!m.waiting,
+        rotation:relief.view(m),handover:relief.handover(m),rotations:m.rotations,aid:aid.inbound(m),adjustment:adjustment(m),waiting:!!m.waiting,
         excluded:m.excluded.map(x=>({...x})),events:m.events.map(e=>({...e}))};
     }
     function summary(m){
@@ -125,14 +169,14 @@
         m.posts=m.posts.filter(p=>!out.includes(p.id));
         if(m.ring){
           m.task.units=ids(m);
-          encircle.finish(m,'分队已改派，合围解除，其余原队就地警戒。');
+          encircle.finish(m,'分队已改派，合围解除，其余原队就地警戒。','superseded','superseded','orders-reassigned');
           continue;
         }
         if(m.via)way.watch(m);
         if(!m.posts.length){close(m,why,'superseded','superseded','orders-reassigned');continue;}
         m.task.units=ids(m);
         if(lost.some(p=>p.role==='point')){
-          m.waiting=null;m.progress=null;
+          clearWait(m);m.progress=null;
           change(m,'blocked','占营队已撤出，核查剩余授权。');
         }
       }
@@ -156,8 +200,11 @@
     const planningMode=MISSION_PLANNER.mode(globalThis.location?.search,enabled);
     const decisions=[];
     function bindCreation(result,instance,kind){
+      if(!instance?.task||!instance.posts?.length)return;
+      // 原始分工在受理时冻结。经桥、两路分守分别绑定自己的回执，纯执行动作不造规划记录。
+      instance.initialAssignments=assignmentRefs(instance.posts);
       const row=creationRows.get(result);
-      if(!row||!instance?.task||!instance.posts?.length)return;
+      if(!row)return;
       row.binding={instanceId:instance.id,taskId:instance.task.id,kind};
       instance.originDecision={decisionId:row.id,mode:row.mode,source:row.source,at:row.at};
     }
@@ -166,13 +213,14 @@
     function coordinate(site,list,deployment,request){
       const execute=(actors,d)=>{const result=sim.groupAssign(actors,null,null,'MOVE',{captureSiteId:site.id,deployment:d});
         executedResults.add(result);return result;};
-      const tracked=request&&['secure','aid'].includes(request.goal)&&!deployment.viaId;
+      const tracked=request&&['secure','aid'].includes(request.goal);
       if(planningMode==='fixed'||!request){
         const result=execute(list,deployment);
         if(tracked){
           const row={id:++decisionSeq,at:sim.simTime,goal:request.goal,siteId:site.id,site:site.name,
             group:list[0].group,eligible:list.map(u=>u.id),fixedFront:request.goal==='secure'?list[0].id:null,
             attempts:[],mode:'fixed',source:'fixed',binding:null,acceptedAssignments:[],
+            ...(deployment.viaId?{viaId:deployment.viaId}:{}),
             accepted:(result.posts||[]).map(p=>({id:p.id,role:p.role,type:unit(p.id)?.type})),why:result.why||''};
           row.acceptedAssignments=(result.posts||[]).map(p=>({unitId:p.id,orderId:p.orderId,role:p.role}));
           decisions.unshift(row);if(decisions.length>24)decisions.pop();creationRows.set(result,row);
@@ -266,7 +314,7 @@
       const list=pool.slice().sort((a,b)=>rank(a)-rank(b)||dist(a)-dist(b)||a.id.localeCompare(b.id));
       const deployment={supportIds:list.filter(u=>u.type==='弓兵').map(u=>u.id),...opts};
       const result=coordinate(site,list,deployment,request);
-      if(trace&&executedResults.has(result)&&!trace.m.split&&!trace.m.bridge&&!trace.m.via&&!trace.m.ring&&!trace.m.pin){
+      if(trace&&executedResults.has(result)){
         const m=trace.m;
         let row=creationRows.get(result);
         if(!row){
@@ -274,16 +322,24 @@
             siteId:site.id,site:site.name,attempts:[],binding:null};
           decisions.unshift(row);if(decisions.length>24)decisions.pop();
         }
-        const refs=ps=>(ps||[]).map(p=>({unitId:p.id,orderId:p.orderId,role:p.role}));
-        const acceptedAssignments=refs(result.posts),relievedAssignments=refs(result.relieved?[result.relieved]:[]);
+        const acceptedAssignments=assignmentRefs(result.posts),relievedAssignments=assignmentRefs(result.relieved?[result.relieved]:[]);
+        // 战报沿用首次决策的展示字段。新撤回令单列，不把离岗的原守军算入新阵位。
+        const display=p=>({id:p.unitId,role:p.role,type:unit(p.unitId)?.type});
+        row.operation=trace.operation;
+        row.group=m.group;
+        row.eligible??=list.map(u=>u.id);
         row.acceptedAssignments=acceptedAssignments.map(p=>({...p}));
+        row.accepted=acceptedAssignments.map(display);
+        row.relieved=relievedAssignments.map(display);
+        row.why=result.why||'';
         const count=acceptedAssignments.length+relievedAssignments.length;
         const deploymentId='D'+row.id;
         row.deploymentId=deploymentId;
-        if(count)row.binding={instanceId:m.id,taskId:m.task.id,kind:'secure'};
+        if(count)row.binding={instanceId:m.id,taskId:m.task.id,kind:kindOf(m)};
         const entry={deploymentId,decisionId:row.id,instanceId:m.id,taskId:m.task.id,operation:trace.operation,
           at:sim.simTime,mode:planningMode,source:row.source,outcome:count?(result.failed?'partial':'accepted'):'rejected',
           reason:result.why||'',acceptedAssignments,relievedAssignments};
+        row.outcome=entry.outcome;
         m.deploymentCount=(m.deploymentCount||0)+1;
         (m.deployments??=[]).push(entry);if(m.deployments.length>16)m.deployments.shift();
       }
@@ -296,7 +352,7 @@
     }
     const relief=MISSION_RELIEF.create({sim,unit,available,point,deploy,notify,change,note,queued,continueOrder,
       checkRoute:(m,id)=>way.access(m,id,'rotate')});
-    const aid=MISSION_AID.create({sim,unit,commands,name,live,record,deploy,notify,continueOrder,execution,copyExecution,bindCreation,finishRuntime,
+    const aid=MISSION_AID.create({sim,unit,commands,name,live,record,deploy,notify,queued,continueOrder,execution,copyExecution,bindCreation,finishRuntime,
       busy:id=>locked(id)||assigned(id)||[...live.values()].some(m=>ids(m).includes(id))});
     const reserve=MISSION_RESERVE.create({sim,live,enabled,unit,aid});
     function stop(m,silent=false){
@@ -305,13 +361,14 @@
       if(us.length)continueOrder(out,()=>sim.stopUnits(us,silent));
       return out;
     }
-    function open(leader,scope,site,posts,excluded,src,extra={}){
+    function open(leader,scope,site,posts,excluded,src,extra={},receipt=null){
       const id='M'+(++seq);
       const task=record(id,posts.map(p=>p.id),site,src,extra.ring?'ATTACK':extra.bridge?'DEFEND':'CAPTURE');
       const m={id,leaderId:leader.id,leader:name(leader),group:leader.group,scope,...extra,
         task,site,posts,excluded:excluded.slice(),started:sim.simTime,events:[],progress:null,
-        replacements:0,retakes:0,rotations:0,rotation:null,rotationRetry:0,
+        replacements:0,retakes:0,rotations:0,rotation:null,handover:null,
         held:false,lastMove:sim.simTime,lastCell:null,loss:scope==='unit'||extra.bridge||extra.ring?0:5};
+      bindCreation(receipt,m,kindOf(m));
       live.set(id,m);
       update(m);
       return m;
@@ -324,6 +381,34 @@
     const way=MISSION_VIA.create({sim,live,enabled,unit,commands,division,deploy,open,summary,queued,close,defend:pressure.defend});
     const encircle=MISSION_RING.create({sim,enabled,live,recent,unit,name,commands,available,locked,assigned,
       queued,open,close,stop,change});
+    // 拟令只读这一刻“将领夺守”会考虑的分队。手写的点名/全员改派仍走 start 的原权限。
+    function secureCrew(who,leader){
+      const group=sim.units.filter(u=>u.group&&u.group===leader.group);
+      const planned=who.scope==='unit'?group.filter(u=>who.unitIds.includes(u.id)):
+        group.filter(u=>who.scope!=='others'||u!==leader);
+      const excluded=[],pool=[];
+      for(const u of planned){
+        const reason=u===sim.commander?'仅可手控':u.hp<=0?'已阵亡':u.isRouted?'溃退中':
+          !['unit','whole'].includes(who.scope)&&(locked(u.id)||aid.owns(u.id))?'另有点名、增援或排队任务':'';
+        if(reason)excluded.push({id:u.id,type:u.type,reason});
+        else pool.push(u);
+      }
+      return {planned,excluded,pool};
+    }
+    function secureOptions(){
+      if(sim.result)return [];
+      const rows=[];
+      for(const leader of sim.units){
+        if(!leader.leader||!commands(leader)||[...live.values()].some(m=>m.leaderId===leader.id))continue;
+        const scope=leader===sim.commander?'others':'group';
+        const {planned,pool}=secureCrew({scope},leader);
+        if(!pool.length)continue;
+        rows.push({leaderId:leader.id,scope,total:planned.length,posts:pool.map(u=>({
+          id:u.id,type:u.type,revision:sim.read.orderRevision(u.id),following:!!u.following,charging:!!u.charge
+        }))});
+      }
+      return rows;
+    }
     function start(who,site,src){
       const leader=unit(who.leaderId);
       if(!commands(leader))return fail('将领已无法指挥，不能受托。');
@@ -341,16 +426,7 @@
           return {status:'EXECUTED',feedback:'此令仍在执行。'+summary(prior),id:prior.id};
         return fail(name(leader)+'正在夺守'+prior.site.name+'。可单调分队，或先取消原任务再改目标。');
       }
-      const group=sim.units.filter(u=>u.group&&u.group===leader.group);
-      const planned=who.scope==='unit'?group.filter(u=>who.unitIds.includes(u.id)):
-        group.filter(u=>who.scope!=='others'||u!==leader);
-      const excluded=[],pool=[];
-      for(const u of planned){
-        const reason=u===sim.commander?'仅可手控':u.hp<=0?'已阵亡':u.isRouted?'溃退中':
-          !['unit','whole'].includes(who.scope)&&(locked(u.id)||aid.owns(u.id))?'另有点名、增援或排队任务':'';
-        if(reason)excluded.push({id:u.id,type:u.type,reason});
-        else pool.push(u);
-      }
+      const {planned,excluded,pool}=secureCrew(who,leader);
       if(!pool.length)return fail(excluded.length?excluded.map(x=>x.type+x.reason).join('，')+'。':inaccessible(who),excluded);
       if(!enabled){
         // 兼容模式只占一次。正常行军到位会由原执行器就地驻守。
@@ -366,8 +442,7 @@
         [...excluded,...pool.map(u=>({id:u.id,reason:r.why||'无法到达'}))]);
       for(const u of pool)if(!r.acceptedIds.includes(u.id))
         excluded.push({id:u.id,type:u.type,reason:'无可用支援位'});
-      const m=open(leader,who.scope,site,r.posts,excluded,src),id=m.id;
-      if(!m.split&&!m.bridge&&!m.ring&&!m.via&&!m.pin)bindCreation(r,m,'secure');
+      const m=open(leader,who.scope,site,r.posts,excluded,src,{},r),id=m.id;
       const roles=copyPosts(m).map(p=>p.type[0]+p.label).join('，');
       const skip=excluded.map(p=>p.type+p.reason).join('，');
       return {id,acceptedIds:ids(m),plannedIds:planned.map(u=>u.id),posts:copyPosts(m),rejected:excluded,
@@ -390,12 +465,9 @@
       if(!ordinary(m))return;
       const r=m.recovery;if(r?.stage!=='waiting'||sim.simTime<r.nextRetryAt)return;
       r.nextRetryAt=null;r.stage='awaiting-player';
-      const p=point(m),u=p&&unit(p.id),intel=sim.siteIntel(m.site.id);
-      if(live.get(m.id)!==m||!commands(unit(m.leaderId))||!p||p.id!==r.unitId||p.orderId!==r.orderId||
-        !available(u)||u.following||u.order==='FOLLOW'||u.charge||queued(u.id)||locked(u.id)||m.rotation||
-        !sim.read.postActive(p.id,p.orderId)||approach(u,m.site)?.onCrossing||
-        ['交战','迎敌','接敌停步'].includes(u.state)||
-        (r.reasonCode==='recapture-no-route'&&(intel?.mode!=='live'||intel.owner==='blue')))return;
+      const p=point(m);
+      if(!p||p.id!==r.unitId||p.orderId!==r.orderId||resumeBarrier(m,p))return;
+      const u=unit(p.id);
       const count=m.deploymentCount||0;
       const result=continueOrder([u.id],()=>deploy(m.site,[u],way.redeploy(m,u.id),null,{m,operation:'recover'}));
       if((m.deploymentCount||0)>count){
@@ -432,7 +504,7 @@
       }
       blocked(m,'没有可达营内的替补，请调整军令。','no-replacement-route');
     }
-    function handOver(m,front){
+    function handOver(m,front,manual=false){
       if(!m.loss||m.replacements||inSite(front,m.site)||
          front.hp>front.maxHp*(10-m.loss)/10)return false;
       const reserve=m.posts.find(p=>p.role==='reserve');
@@ -450,30 +522,20 @@
       }
       if(from?.onCrossing||to?.onCrossing){
         m.marchWait='正在过河，到岸后再查换防条件';
-        m.retry=null;
         return false;
       }
-      // 跨岸或堵路时试单可能较贵。重试间隔 2→4→8 秒，换格后恢复短间隔。
-      // 只在军令簿显示阻碍，避免因状态往复或每次试单重复播报。
-      const key=[point(m).orderId,reserve.orderId,from?.cell,to?.cell].join('/');
-      if(m.retry&&sim.simTime<m.retry.at&&
-         (m.retry.key===key||sim.simTime<m.retry.tried+2)){
-        m.marchWait='退路受阻，保留原分工并复查';
-        return false;
-      }
+      if(!relief.canTry(m,'march',manual))return false;
       const r=deploy(m.site,[fresh],{relieveId:front.id,...way.redeploy(m,fresh.id)},null,{m,operation:'march-handover'});
       if(!r.relieved){
-        const delay=m.retry?.key===key?Math.min(m.retry.delay*2,8):2;
-        m.retry={key,delay,tried:sim.simTime,at:sim.simTime+delay};
-        m.marchWait='退路受阻，保留原分工并复查';
+        relief.refused(m,'march',point(m),reserve,r.why,manual);
         return false;
       }
-      m.retry=null;
+      m.handover=null;m.marchWait='';
       Object.assign(point(m),r.relieved);
       Object.assign(reserve,r.posts[0]);
       m.replacements++;m.lastMove=sim.simTime;m.lastCell=null;
       m.adjustment=front.type+'损兵'+m.loss+'成，退回休整，'+fresh.type+'接替';
-      notify(m.leader+'部'+m.adjustment+'。');
+      if(!manual)notify(m.leader+'部'+m.adjustment+'。');
       note(m,m.adjustment);
       return true;
     }
@@ -488,7 +550,7 @@
           const u=unit(p.id);
           m.excluded.push({id:p.id,type:u?.type,reason:u?.isRouted?'溃退中':'已阵亡'});
         }
-        if(lost.some(p=>p.role==='point')){m.waiting=null;m.progress=null;}
+        if(lost.some(p=>p.role==='point')){clearWait(m);m.progress=null;}
         m.posts=m.posts.filter(p=>available(unit(p.id)));
         if(!m.posts.length){
           close(m,'受托分队均已失能。','lost','failed','units-unavailable');
@@ -504,25 +566,30 @@
       relief.reconcile(m);
       if(m.awaitQueue&&(point(m)||!m.waiting||m.awaitQueue.some(id=>!queued(id)))){
         m.awaitQueue=null;
-        m.waiting=null;
+        clearWait(m);
       }
       // 堵路时不重发指令，原路线自行恢复就撤下停滞提示。缺人等待必须有玩家授权。
       if(m.waiting){
         const current=unit(point(m)?.id);
-        if(!current||approach(current,m.site)?.cell===m.lastCell){recover(m);if(m.waiting)return;}
-        else if(ordinary(m)&&m.recovery){m.recovery.stage='idle';m.recovery.nextRetryAt=null;m.recovery.reasonCode=null;}
-        m.waiting=null;
+        if(!current)return;
+        const position=approach(current,m.site);
+        const intel=position?.inside&&sim.siteIntel(m.site.id);
+        const working=intel?.mode==='live'&&(intel.owner==='blue'||intel.contested||intel.captureSide==='blue');
+        if(position?.cell===m.lastCell&&!working&&!contact(current)){
+          recover(m);
+          if(m.waiting)return;
+        }else clearWait(m);
       }
       if(!point(m))replace(m);
       const front=unit(point(m)?.id);
       if(!front)return;
       const intel=sim.siteIntel(m.site.id),known=intel?.mode==='live';
       m.progress=known&&intel.captureSide==='blue'?intel.progress:null;
-      const inCombat=u=>u.state==='接敌停步'||u.state==='交战'||u.state==='迎敌';
-      const fighting=m.posts.some(p=>inCombat(unit(p.id)));
-      if(!m.rotation&&inCombat(front)&&!m.held&&!(known&&intel.owner==='blue')&&handOver(m,front))return;
+      const fighting=m.posts.some(p=>contact(unit(p.id)));
+      if(!m.rotation&&contact(front)&&!m.held&&!(known&&intel.owner==='blue')&&handOver(m,front))return;
       const cell=approach(front,m.site)?.cell;
-      if(ordinary(m)&&m.recovery?.stage==='observing'&&cell!==m.lastCell){m.recovery.stage='idle';m.recovery.reasonCode=null;}
+      if(ordinary(m)&&m.recovery?.stage==='observing'&&(cell!==m.lastCell||contact(front)||
+        known&&inSite(front,m.site)&&(intel.owner==='blue'||intel.contested||m.progress!=null)))clearWait(m);
       if(cell!==m.lastCell||fighting||m.progress!=null){
         m.lastCell=cell;m.lastMove=sim.simTime;
       }
@@ -555,7 +622,7 @@
       change(m,'approach',known?'正在靠近营内落点。':'到场后核实营地情报。');
     }
     function operate(req,src){
-      if(['aid','aidStatus','cancelAid'].includes(req.kind)){
+      if(['aid','aidStatus','cancelAid','resumeAid'].includes(req.kind)){
         if(!enabled)return fail('委派已关闭，无法使用任务增援。');
         if(req.kind==='aidStatus')return aid.operate(req);
         for(const old of live.values())reconcile(old);
@@ -569,8 +636,9 @@
       if(req.kind==='fallBackVia')return way.abort(req,src);
       if(['pin','pinStatus','cancelPin','resumePin'].includes(req.kind))return pressure.operate(req,src);
       const splitOnly=['splitStatus','cancelSplit','resumeSplit'].includes(req.kind);
-      const campOnly=['threshold','rotate','cancelRotation','takeOver','return'].includes(req.kind);
-      let matches=[...live.values()].filter(m=>(!req.who||req.who.leaderId===m.leaderId)
+      const campOnly=['threshold','rotate','resumeRotation','cancelRotation','takeOver','return'].includes(req.kind);
+      let matches=[...live.values()].filter(m=>(!req.instanceId||m.id===req.instanceId)&&(!req.splitId||m.split?.id===req.splitId)
+        &&(!req.who||req.who.leaderId===m.leaderId)
         &&(!req.place||req.place===m.site.name)&&(!splitOnly||m.split)&&(!campOnly||!m.bridge&&!m.ring));
       if(reading){
         if(matches.length)return {status:'EXECUTED',feedback:matches.map(summary).join('\n')};
@@ -594,7 +662,13 @@
       if(m.ring&&req.kind!=='cancel')return fail('合围由本部目视维持。只能撤销或明确改派分队。');
       if(m.pin&&['resume','cancel'].includes(req.kind))
         return pressure.operate({...req,kind:req.kind==='resume'?'resumePin':'cancelPin'},src);
-      if(m.bridge&&req.kind==='resume')return division.resume(m);
+      if(req.who?.scope==='others'&&['cancel','resumeRotation','cancelRotation','threshold'].includes(req.kind)&&ids(m).includes(m.leaderId))
+        return fail('本任务包含将领本部。请点明原任务，未改动军令。');
+      if(m.bridge&&req.kind==='resume'){
+        if(req.who?.scope==='unit'&&(m.posts.length!==1||!ids(m).includes(req.who.unitIds[0])))
+          return fail('继续守桥需与原受托范围相符。');
+        return division.resume(m);
+      }
       if(m.via&&['return','takeOver','rotate'].includes(req.kind)){
         const id=req.who?.unitIds?.[0],reason=way.access(m,id,req.kind);
         if(reason)return fail(reason);
@@ -606,6 +680,23 @@
         if(!m.split.lanes[m.lane].authorized.includes(id)||
            !ids(m).includes(id)&&(assigned(id)||locked(id)||unit(id)?.following||unit(id)?.charge))
           return fail('该队未获本路授权或另有军令，不能从别处调入。');
+      }
+      if(req.kind==='resumeRotation'){
+        const pending=m.rotation||relief.handover(m);
+        if(!pending||req.who.scope==='unit'&&
+          (req.who.unitIds.length!==1||req.who.unitIds[0]!==pending.incomingId))
+          return fail('请指定原换防任务或正在接防的分队，未调动其他部队。');
+        if(m.rotation)return relief.resume(m);
+        if(!pending.actions.includes('resumeRotation'))
+          return fail(pending.barrierReason||'自动换防尚在复核，保留原令。');
+        const front=unit(pending.guardId),march=pending.kind==='march';
+        const accepted=march?handOver(m,front,true):relief.automatic(m,front,true);
+        if(!accepted)return fail(m.marchWait||'原换防条件已变，保留原令。');
+        const parts=[{act:'DEFEND',missionId:m.id,ids:[pending.incomingId]}];
+        if(march)parts.push({act:'RETREAT',missionId:m.id,ids:[pending.guardId]});
+        for(const part of parts)part.posts=m.posts.filter(p=>part.ids.includes(p.id)).map(p=>({...p}));
+        return {id:m.id,parts,status:'EXECUTED',acceptedIds:parts.flatMap(p=>p.ids),
+          feedback:m.leader+'部'+(march?m.adjustment+'。':m.reason)};
       }
       if(req.kind==='cancelRotation'){
         if(!m.rotation)return fail('没有正在进行的驻营换防，夺守任务不变。');
@@ -633,10 +724,10 @@
             const out=relief.cancel(m,'换防授权已变更。');
             if(out.status!=='CANCELLED')return out;
           }
-          m.retry=null;m.marchWait='';m.rotationRetry=0;
+          m.handover=null;m.marchWait='';
         }
         m.loss=req.loss;
-        if(m.waiting&&!point(m)&&m.loss)m.waiting=null;
+        if(m.waiting&&!point(m)&&m.loss)clearWait(m);
         if(m.phase==='relieving'&&!m.rotation)update(m);
         return {id:m.id,status:'EXECUTED',feedback:m.leader+'部'+(m.loss?'前队损兵'+m.loss+'成可换防，限一次。':'关闭自动换防。')};
       }
@@ -659,7 +750,7 @@
         if(post)Object.assign(post,r.posts[0]);
         else {claim([u.id]);m.posts.push(r.posts[0]);m.task.units=ids(m);}
         m.excluded=m.excluded.filter(x=>x.id!==u.id);
-        m.adjustment='点名'+u.type+'接替占营';m.waiting=null;m.lastMove=sim.simTime;
+        m.adjustment='点名'+u.type+'接替占营';clearWait(m);m.lastMove=sim.simTime;
         update(m);
         return {id:m.id,status:'EXECUTED',acceptedIds:[u.id],posts:copyPosts(m),
           feedback:u.name+'已受令接替'+m.site.name+'占营。'};
@@ -676,7 +767,7 @@
         m.posts.push(r.posts[0]);m.task.units=ids(m);
         if(m.via)m.via.items.find(i=>i.id===u.id).active=true;
         m.excluded=m.excluded.filter(x=>x.id!==u.id);
-        if(r.posts[0].role==='point'){m.waiting=null;m.lastMove=sim.simTime;}
+        if(r.posts[0].role==='point'){clearWait(m);m.lastMove=sim.simTime;}
         update(m);
         return {id:m.id,status:'EXECUTED',acceptedIds:[u.id],posts:copyPosts(m),
           feedback:u.name+'已受令归建'+m.leader+'的'+m.site.name+'任务，担任'+ROLE[r.posts[0].role]+'。'};
@@ -685,8 +776,12 @@
         if(!m.waiting)return fail('任务未暂停，无须重复下令。');
         const f=point(m);
         if(!f)return fail('缺少占营队，请点名接替占营或归建。');
+        if(req.who?.scope==='unit'&&!req.who.unitIds.includes(f.id)||
+            req.who?.scope==='others'&&f.id===m.leaderId)
+          return fail('指定范围不含当前占营队，保留原分工。');
+        const denied=resumeBarrier(m,f);
+        if(denied)return fail(barrierText[denied]);
         const u=unit(f.id);
-        if(!available(u))return fail(inaccessible(req.who));
         const count=m.deploymentCount||0;
         const r=deploy(m.site,[u],way.redeploy(m,u.id),null,{m,operation:'resume'});
         if(ordinary(m)&&(m.deploymentCount||0)>count){const state=recoveryState(m);
@@ -701,7 +796,7 @@
       return fail('未识别任务操作。');
     }
     return {
-      start,operate,release,enabled,planning,
+      start,operate,release,enabled,planning,secureOptions,
       splitOptions:division.options,splitPreview:division.preview,
       pinOptions:pressure.options,ringOptions:encircle.options,
       viaOptions:way.options,viaPreview:way.preview,
@@ -719,9 +814,13 @@
       },
       endBattle(){
         for(const m of live.values()){
-          if(m.ring&&encircle.sample(m)?.confirmed)close(m,'已确认击倒'+m.site.name+'本部，战斗结束。','done','ended','battle-ended');
+          if(m.ring&&encircle.sample(m)?.confirmed)close(m,'已确认击倒'+m.site.name+'本部，战斗结束。','done','completed','target-confirmed');
           else close(m,'战斗已结束。','superseded','ended','battle-ended');
         }
+      },
+      activeMember(taskId,id){
+        const m=live.get(taskId);
+        return m?m.posts.some(p=>p.id===id&&sim.read.postActive(id,p.orderId)):aid.owns(id,taskId);
       },
       read(){return [...live.values()].map(view);},
       history(){return recent.map(m=>({...m,...(m.execution?{execution:copyExecution(m.execution)}:{}),...(m.split?{split:{...m.split}}:{}),

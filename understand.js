@@ -464,12 +464,23 @@
     const spans=raw.filter(s=>exactIds.has(s.id)||/^E_(INF|ARC|CAV)$/.test(s.id));
     const groups=raw.filter(s=>s.id.indexOf('G:')===0);
     const synthetic=[];
-    const re=/[\u4e00-\u9fa5]{1,4}部·(枪兵|弓兵|骑兵)/g;
+    // 语音转写不含中点。将名后紧邻的兵种属于目标，不能丢掉再从整部里就近选人。
+    for(const g of groups){
+      const L=REG.leaders.find(l=>l.side==='red'&&'G:'+(l.group||l.name)===g.id);
+      if(!L)continue;
+      const rest=text.slice(g.end),tail=branchName(rest);
+      const arm=armPrefix(tail),word=arm?.word||unknownArm.exec(tail)?.[0];
+      if(!word)continue;
+      const end=text.length-tail.length+word.length,w=text.slice(g.start,end);
+      const exact=arm&&REG.enemies.find(e=>e.name===L.name+'部·'+arm.type);
+      synthetic.push({id:exact?exact.id:'RAW:'+w,w,start:g.start,end,branch:arm?.type||word});
+    }
+    const re=/[\u4e00-\u9fa5]{1,4}(部[·的]?)(枪兵|弓兵|骑兵)/g;
     let m;
     while((m=re.exec(text))){
       // 正则可能把前面的动词一起吞进来（「攻击胡轸部·枪兵」→「攻击胡轸」），
       //   把动作词与引导虚字从人名前缀剥掉，再圈「胡轸部·枪兵」这一段。
-      const tail='部·'+m[1];
+      const tail=m[1]+m[2];
       let name=m[0].slice(0,m[0].length-tail.length),start=m.index;
       // 正则最多回看 4 字，可能把「攻击」「击」切进前缀；反复剥动作词与虚字，
       //   再按人名的常见长度（≤3 字，如「夏侯惇」）取末段，保证精确 span 不被拉长。
@@ -486,8 +497,14 @@
       if(!name)continue;
       const w=name+tail;
       // 我方默认名也是「赵云部·骑兵」这种形状，不能当敌军
-      if(REG.units.some(u=>u.name===w))continue;
-      const s={id:'RAW:'+w,w,start,end:start+w.length,branch:m[1]};
+      if(REG.units.some(u=>u.name===w)||(REG.leaders||[]).some(l=>l.side!=='red'&&
+        [l.name,l.courtesy,l.rank,l.title].some(phrase=>phrase&&name.endsWith(phrase))))continue;
+      if(m[1]!=='部·'){
+        // 无中点的陌生目标仅在明确攻击宾语位兜底，避免“全部骑兵”或我方称谓成为敌人。
+        if(name.length<2||!/(?:攻|打|击|围|捉|敌|对|向|追|歼灭|拦截)$/.test(text.slice(0,start)))continue;
+        if((REG.leaders||[]).some(l=>l.name===name||l.courtesy===name))continue;
+      }
+      const s={id:'RAW:'+w,w,start,end:start+w.length,branch:m[2]};
       if(spans.some(x=>x.start<=s.start&&x.end>=s.end))continue;
       synthetic.push(s);
     }
@@ -1578,6 +1595,9 @@
       // 154：加词会带来同音近邻，这两条是加完立刻测出来的（语句表原文被改）：
       //   「长驱直入」的「驱直」与「取之」完全同音、「就地征粮」的「地征」与「敌阵」只差前后鼻音。
       '长驱直入', '征粮'];
+    // 不跨过“部”换词。差一个字就会把“张飞部骑兵”读作“步骑兵”，退回整部。
+    // 否定字暂时保留，不能由通用近音表决定是否发兵。这里仅登记保护词，不增加纠音目标。
+    if(REG.leaders?.length)v.push('部骑兵','部其余','部弓兵','部枪兵','不骑兵','不弓兵','不枪兵','不要让');
     for (const row of TXT_ACTIONS) for (const w of (row[1] || [])) v.push(w);
     for (const row of DIR_TOKENS) v.push(row[0]);
     for (const row of TACTICS) { if (row[1] && row[1].source) for (const w of row[1].source.split('|')) if (w.length >= 2) v.push(w); }
@@ -1706,6 +1726,60 @@
     if(!military)return t;
     return '一队'+rest;
   }
+  // 纠音不跨越登记将名和表字的边界，如「和」加「翼德」。同句别处的阵名仍可纠正。
+  function correctTerm(text,wrong){
+    if(!text.includes(wrong))return text;
+    const leaders=REG.leaders||[];
+    if(!leaders.length)return text.split(wrong).join(CORRECTIONS[wrong]);
+    return text.replaceAll(wrong,(match,start)=>{
+      const end=start+match.length;
+      for(const l of leaders)for(const name of [l.name,l.courtesy]){
+        if(!name)continue;
+        const at=text.indexOf(name,Math.max(0,start-name.length+1));
+        if(at>=0&&at<end)return match;
+      }
+      return CORRECTIONS[wrong];
+    });
+  }
+  // 上游是无标点的裸转写。只把本图明确的人和完整的分队名单搬到否定词前面。
+  // “不要让张飞部弓兵去”按“张飞部弓兵不要去”处理。敌方宾语、改令和无主语短句仍走原有规则。
+  const BAN_HEAD=/^(?:(?:我们|我|请|麻烦|给我|现在|千万|一定|暂时|先|务必|切记)){0,3}(?:不要|禁止|别|不准|不许|不得|不能|不可|不让|不必|不用|勿|莫)(?:再)?(?:命令|让|叫|派|令)?/;
+  const BAN_AFTER=/^(?:先|暂时|都)?(?:不要|禁止|别|不准|不许|不得|不能|不可|勿|莫|不(?=去|到|前往|前进|撤|退|进攻|攻击|追|过河|过桥|渡河|渡江|打|守|动))/;
+  function namedBan(text){
+    if(!/(?:不|别|禁止|勿|莫)/.test(text)||!(REG.leaders||[]).length)return null;
+    const head=BAN_HEAD.exec(text)?.[0];
+    const t=head?text.slice(head.length):text.replace(/^(?:让|命令|请|派|由)/,'');
+    if(!t)return null;
+    const lead=leaderPrefix(t),all=COLLECTIVE_WORDS.find(w=>t.startsWith(w));
+    const scoped=scopedActors(t,true);
+    if(!lead&&!scoped&&!all)return null;
+    const reject={error:'未改令。请明确点名一部和一个动作，例如“张飞部骑兵停止”。'};
+    if(scoped?.error)return head?reject:null;
+    const who=scoped?.raw||(lead?lead.name+(/^(?:将军|所部|的部队|部队|部|队)/.exec(lead.tail)?.[0]||''):all);
+    const tail=t.slice(who.length);
+    const no=head||BAN_AFTER.exec(tail)?.[0];
+    if(!no)return null;
+    const act=head?tail:tail.slice(no.length);
+    // “不用全军，某队去”是旧的缩小范围改令。不能把第二个主语当成动作。
+    if(head&&all&&!scoped&&/^(?:不用|不要|别)$/.test(head)&&
+      (leaderPrefix(act)||armPrefix(act)))return null;
+    if(/(?:吗|呢|怎么办)$/.test(act))return reject;
+    if(!act||/(?:再去|然后|之后|接着|如果|一旦|等到|看到|改成|改为|还是|或者)/.test(act))
+      return head||no==='不'?reject:null;
+    // 复杂任务各自有撤令入口。不能把“不要夺守”等降为普通驻守，更不能把多队读成整部。
+    if(/(?:夺守|增援|换防|掩护|接防|分守|牵制|合围|任务|等.+秒|继续)/.test(act))return head?reject:null;
+    const opposite=negationAt('不要'+act,{w:'不要',p:0});
+    if(!opposite||!['STOP','DEFEND','RIVER_ON','FORCED_OFF','STANCE_OFF'].includes(opposite.to))
+      return head?reject:null;
+    if(!head&&/^(?:不要|不准|禁止|不许|不得|别|勿|莫)$/.test(no))return {text};
+    return {text:who+'不要'+act};
+  }
+  function orderWarning(raw,text=cmdNorm(raw)){
+    const ban=namedBan(text);
+    if(ban?.error)return ban.error;
+    if(ban&&/[?？]/.test(raw))return '这是一句询问，原令不变。';
+    return '';
+  }
   function cmdNorm(s){
     let t=stripSpoken(String(s||'').toLowerCase());   // 口水词归一：b 层唯一漏斗的第一道工序
     // fillerPrefixOf 要标点分句，此刻 stripSpoken 只剥了虚字、标点还在。
@@ -1713,7 +1787,7 @@
     if(dropped)t=t.slice(t.indexOf(dropped)+dropped.length).replace(/^[，,。！？!？;；:：、\s]+/,'');
     t=t.replace(/[，,。！？!？;；:：、\s]+/g,'');
     t=dedupStutter(t);
-    for(const wrong in CORRECTIONS)t=t.split(wrong).join(CORRECTIONS[wrong]);
+    for(const wrong in CORRECTIONS)t=correctTerm(t,wrong);
     t=militarySubjectFix(t);
     for(const [from,to] of RUSH_NORM)t=t.split(from).join(to);
     // 170：说法覆盖（工单点名的口语说法）。只收**整词/整句**的口语变体，不做模糊匹配：
@@ -1734,6 +1808,7 @@
     t=t.replace(/跟(?!着|紧|上|住|来|进|入|前|随|同)([^]{1,4}?)走/g,'跟着$1');
     // 144：地名先收，再收兵种词（两者不重叠，顺序只为可读）
     t=unitSoundFix(placeSoundFix(t));
+    t=namedBan(t)?.text||t;
     // 只补齐确指本图营地的「占」。保留问句、定语和其他地点的原意。
     if(t.includes('占')&&!/(?:谁|敌军|敌方|我方|被)占/.test(t)){
       for(const l of REG.landmarks||[]){
@@ -1745,9 +1820,8 @@
   }
   // 是否发生了错字纠正（用于回显提示"已把 X 理解为 Y"）
   function cmdCorrected(raw){
-    const t=cmdNorm(raw);
     const notes=[];
-    for(const wrong in CORRECTIONS)if(raw&&raw.indexOf(wrong)>=0)notes.push(`${wrong}→${CORRECTIONS[wrong]}`);
+    for(const wrong in CORRECTIONS)if(raw&&correctTerm(raw,wrong)!==raw)notes.push(`${wrong}→${CORRECTIONS[wrong]}`);
     return notes;
   }
   // 在文本里圈出实体：长词优先，被更长词覆盖的短词丢弃
@@ -2067,7 +2141,7 @@
   //   判据与 parseCommand 剔 leaderSpans 同口径（重叠敌方实体的不算主语），不另造词表。
   function dropFoeSpans(text,spans){
     const t=String(text||'');
-    const foeSpans=cmdFindSpans(t,foeWords());
+    const foeSpans=namedFoeSpans(t).spans;
     return spans.filter(sp=>t[sp.start-1]!=='敌'
       &&!foeSpans.some(f=>sp.start<f.end&&f.start<sp.end));
   }
@@ -2742,6 +2816,11 @@
   // 还原目标 → 能被下文的动作识别重新吃进去的动词（必须出自 TXT_ACTIONS 的词）
   const ELL_VERB={MOVE:'前往',DEFEND:'驻守',CAPTURE:'占领',RALLY:'集结于',ATTACK:'攻击',
     STANCE_ON:'转入戒备',STANCE_OFF:'转为常行',RETREAT:'撤退',STOP:'停止',FOLLOW:'领军'};
+  function wholeContinuation(text){
+    const bare=text.replace(/^(?:全军|全体|所有人|大家|各位|弟兄们|兄弟们|各队|众将)/,'');
+    return ELL_CONT.some(w=>bare===w||bare===w+'吧'||bare===w+'了')||
+      /^(?:让|叫)?(?:他们|这几支|那几支|该部)?(?:继续|接着)(?:走|执行|行动|行军)?(?:吧|了)?$/.test(bare);
+  }
   function ellFinal(ph){return ELL_DONE.indexOf(ph)>=0;}
   // 部队展开成文本：覆盖全部队时写"全军"，否则逐个点名（不能写 ALL，那次解析会漏掉"哪支"）
   function ellUnits(ids){
@@ -3336,7 +3415,7 @@
       person=L?L.name:null;
       candidates=foeGroupIds(person||groupKey);
     }else if(sp.id.indexOf('RAW:')===0){
-      const m=/^([\u4e00-\u9fa5]+?)部·(枪兵|弓兵|骑兵)$/.exec(sp.w);
+      const m=/^([\u4e00-\u9fa5]+?)部[·的]?(枪兵|弓兵|骑兵)$/.exec(sp.w);
       person=m?m[1]:null;
       group=person||null;
       candidates=foeGroupIds(person);
@@ -3412,13 +3491,19 @@
     // 军情查询不继承上一道令的执行者。「全军戒备」之后问「报告」也只读。
     const standaloneReport=TXT_ACTIONS.some(([act,ws])=>act==='REPORT'&&ws.includes(cmdNorm(raw)));
     if(ctxReader&&!unknownSubject&&!standaloneReport&&!foeShort){
-      const ell=resolveEllipsis(raw,ctxSnapshot());
+      const view=ctxSnapshot(),ell=resolveEllipsis(raw,view);
       if(ell&&ell.refuse)
         return {cmd:{action:null,unitIds:[],foeId:null,locId:null,unsupported:[],tactics:[],
           explicitNamed:null,explicitCollective:null,completedSubject:null,
           explicitFoe:null,foeNeedsBranch:false,pronounResolution:pronounOf(spokenText,null)},
           clarification_required:true,missing:'ctx',assistantQuestion:ell.refuse};
-      if(ell&&ell.text){raw=ell.text;ellInfo=ell;}
+      if(ell&&ell.text){
+        raw=ell.text;ellInfo=ell;
+        if(view?.focus?.exactCrew&&ell.from===view.focus.id&&view.focus.units.length&&
+           !['generic','ordinal','subj','cont-subj'].includes(ell.kind)){
+          ell.crew=view.focus.units.slice();ell.pinned=!!view.focus.pinned;
+        }
+      }
     }
     if(curProvenance)curProvenance.ellInfo=ellInfo;
     let text=cmdNorm(raw);
@@ -3932,6 +4017,8 @@
     //   位置在 isHerePhrase 之后：说了"原地"就是原地，没说地点才是脚下。
     //   不给这条兜底，c 层就只回一句"要驻守哪里？"——玩家说了"守"，却被告知没说守哪儿。
     //   出现多个地标时（"全军守桥"）不进这里：那是真歧义，b 层照旧带编号追问。
+    // 否定撤令沿用就地驻守。不把被否定的本营、营地或桥头作为新的驻守目的地。
+    if(neg?.base==='RETREAT'&&cmd.action==='DEFEND')cmd.locId=HERE;
     if(cmd.action==='DEFEND'&&!lmIds.length&&!cmd.locId&&!cmd.placeMissing&&!cmd.pronounMissing)cmd.locId=HERE;
     // 方向解析：MOVE=方向推进（"向东走/向前3格"），ATTACK=方向性攻击（"向北进攻"→朝北找敌军），
     //   RETREAT=往哪个方向退（"后退三格""往北边跑"）。
@@ -4167,7 +4254,13 @@
     }
     if(cmd.explicitNamed||cmd.explicitCollective)cmd.completedSubject=null;
     else if(ell&&ell.text){
-      const addedIds=[...new Set(cmdFindSpans(ell.text,subjectWords())
+      // 将领名会把“张飞部·弓兵”再读成整组。上下文借用的是上一令实际名单，
+      // 不得用渲染出的称谓重新推断范围，也不把整组续令算成新点名。
+      if(ell.crew){
+        cmd.unitIds=ell.crew.slice();cmd.leaderId=null;cmd.armSubject=null;
+        cmd.scopedSubject={source:'ctx',pinned:ell.pinned,unitIds:cmd.unitIds.slice()};
+      }
+      const addedIds=ell.crew?.slice()||[...new Set(cmdFindSpans(ell.text,subjectWords())
         .filter(s=>!namedFoeSpans(ell.text).spans.some(f=>s.start<f.end&&f.start<s.end))
         .map(s=>s.id))];
       cmd.completedSubject={source:'ctx',kind:ell.kind,from:ell.from||null,
@@ -4186,39 +4279,74 @@
        &&(cmd.action==='FOLLOW'||/掩护|护卫|保护|跟着|跟随|领军/.test(spoken)))
       cmd.pronounResolution.ask=`掩护谁？「${cmd.pronounResolution.pronoun}」没有可沿用的上文目标，请说个部队名或地名。`;
   }
-  // 明确的武将兵种组合只解析到本局对应分队。
-  function scopedArmSubject(raw){
-    const t=cmdNorm(raw).trim().replace(/^(?:让|命令|请)/,'');
-    for(const L of (REG.leaders||[])){
-      if(L.side==='red'||!L.name)continue;
-      for(const [type,words] of Object.entries(TYPE_WORDS)){
-        for(const word of words){
-          for(const join of ['部的','部','的']){
-            const prefix=L.name+join+word;
-            if(!t.startsWith(prefix))continue;
-            const head=REG.units.find(u=>u.id===L.id);
-            const ids=REG.units.filter(u=>u.type===type&&
-              (u.id===L.id||u.person===L.name)).map(u=>u.id);
-            return {raw:prefix,leaderId:L.id,type,unitIds:ids,rest:t.slice(prefix.length)};
-          }
-        }
-      }
-    }
-    for(const [type,words] of Object.entries(TYPE_WORDS)){
-      for(const word of words){
-        const prefix='我的'+word;
-        if(t.startsWith(prefix))return {raw:prefix,leaderId:null,type,context:true,
-          unitIds:REG.units.filter(u=>u.type===type).map(u=>u.id),rest:t.slice(prefix.length)};
-      }
-    }
-    for(const [type,words] of Object.entries(TYPE_WORDS)){
-      for(const word of words){
-        const prefix='所有'+word;
-        if(t.startsWith(prefix))return {raw:prefix,leaderId:null,type,all:true,
-          unitIds:REG.units.filter(u=>u.type===type).sort((a,b)=>Number(a.role==='commander')-Number(b.role==='commander')).map(u=>u.id),rest:t.slice(prefix.length)};
+  // 兵种限定必须先与受令人归属相交。表字和姓名指向同一张名册，不能退回整组。
+  const branchName=t=>t.replace(/^(?:(?:所部|部|队)(?:的|·|•)?|的)/,'');
+  const unknownArm=/^(?:步骑|不[骑枪弓]|布[骑枪弓]|长刀|大刀|刀盾|盾牌|长矛|步弓|重骑|轻骑|弩|刀|盾|剑|矛|步|炮|戟|斧|车|水|工|象|藤甲)兵/;
+  function leaderPrefix(t){
+    for(const L of REG.leaders||[]){
+      if(!L.name||L.side==='red')continue;
+      for(const name of [L.name,L.courtesy,L.rank,L.title]){
+        if(name&&t.startsWith(name))return {L,name,tail:t.slice(name.length)};
       }
     }
     return null;
+  }
+  function armPrefix(t){
+    for(const [type,words] of Object.entries(TYPE_WORDS)){
+      for(const word of words)if(t.startsWith(word))return {type,word};
+    }
+    return null;
+  }
+  function armIds(type,L){
+    const units=REG.units.filter(u=>u.type===type&&(!L||u.id===L.id||u.person===L.name));
+    if(!L)units.sort((a,b)=>Number(a.role==='commander')-Number(b.role==='commander'));
+    return units.map(u=>u.id);
+  }
+  // 上游给出一段无标点的转写。仅对实测的两组歧义提出完整候选，不替玩家选择。
+  // 姓名、表字、营地、桥都要在当前图中唯一命中。未知实体和疑问不能降为普通驻守。
+  function heardChoice(raw,t=cmdNorm(raw)){
+    if(!/(?:[不布][骑枪弓]兵|[左多][手守])/.test(t))return null;
+    const lead=leaderPrefix(t.replace(/^(?:请|命令|让|派)/,''));
+    if(!lead||![lead.L.name,lead.L.courtesy].includes(lead.name))return null;
+    const {L,tail}=lead,arm=/^[不布](骑兵|枪兵|弓兵)(去|到|前往|驻守|守住)(.+)$/.exec(tail);
+    const post=/^(?:[经京](.+?桥))?[左多][手守](.+)$/.exec(tail);
+    if(!arm&&!post)return null;
+    const reject={error:'没有调兵。请重说将领、兵种、动作和地名。'};
+    const known=(place,kinds)=>REG.landmarks.filter(l=>l.name===place&&kinds.includes(l.kind)).length===1;
+    if(/[?？]/.test(raw)||(REG.leaders||[]).filter(l=>l.side!=='red'&&
+      (l.name===lead.name||l.courtesy===lead.name)).length!==1)return reject;
+    if(arm){
+      const ids=armIds(arm[1],L);
+      if(ids.length!==1||!known(arm[3],['camp','bridge','base']))return reject;
+      return {leaderId:L.id,unitIds:ids,text:L.name+'部'+arm[1]+arm[2]+arm[3]};
+    }
+    if(!known(post[2],['camp'])||post[1]&&!known(post[1],['bridge']))return reject;
+    const ids=REG.units.filter(u=>u.id===L.id||u.person===L.name).map(u=>u.id);
+    return {leaderId:L.id,unitIds:ids,text:L.name+(post[1]?'经'+post[1]:'')+'夺守'+post[2]};
+  }
+  // 确认必须独立成句。不能因归一剥掉语气词、问号或否定而接受一条新命令。
+  function heardReply(raw){
+    if(/^(?:确认|确认执行|确认下令)[。.!！\s]*$/.test(raw))return 'yes';
+    if(/^(?:取消|取消确认|算了|放弃|不用了|不要了|不确认|撤销)[。.!！\s]*$/.test(raw))return 'no';
+    return /确认|^取消[？?]/.test(raw)?'unclear':null;
+  }
+  function scopedArmSubject(raw,normalized=false){
+    const t=normalized?raw:cmdNorm(raw).trim().replace(/^(?:让|命令|请|派|由)/,'');
+    const lead=leaderPrefix(t);
+    if(lead){
+      const rest=branchName(lead.tail);
+      const arm=armPrefix(rest);
+      if(!arm)return null;
+      const len=t.length-rest.length+arm.word.length;
+      return {raw:t.slice(0,len),leaderId:lead.L.id,type:arm.type,
+        unitIds:armIds(arm.type,lead.L),rest:t.slice(len)};
+    }
+    const quant=((REG.leaders||[]).length?/^(我的|所有的?|全体|全部的?)/:/^(我的|所有)/).exec(t)?.[0];
+    const arm=quant&&armPrefix(t.slice(quant.length));
+    if(!arm)return null;
+    const prefix=quant+arm.word,context=quant==='我的';
+    const unitIds=context?REG.units.filter(u=>u.type===arm.type).map(u=>u.id):armIds(arm.type);
+    return {raw:prefix,leaderId:null,type:arm.type,context,all:!context,unitIds,rest:t.slice(prefix.length)};
   }
   // 将领任务只在完整的复合谓语上成立。词法层保留意图和明示范围，
   // 不代填上一句的人、不选战术、不在这里判断存亡或地图可达性。
@@ -4240,6 +4368,61 @@
       }
     }
     return null;
+  }
+
+  // 语音只须给出人名或原有的整段兵种称谓。命中一段将名不代表余下的限定词可以丢掉。
+  // 这里仅解析候选。谁仍可以受令、谁在执行、是否完成，在指挥与战场层核对。
+  function coverParty(raw){
+    const text=cmdNorm(raw).replace(/^(?:请|派|命令|让)/,'');
+    if(!text)return null;
+    const who=missionSubject(text);
+    if(who)return who;
+    // 保留序号、已登记的部队称谓、全军及全兵种说法。整段匹配，拒绝错拼兵种后退化为全组。
+    const c=parseCommand(text).cmd,n=c.explicitNamed;
+    if(c.scopeQuestion||c.scopedSubject?.listed)return null;
+    if(n?.unitIds?.length&&(n.raw===text||c.explicitCollective?.raw+n.raw===text))
+      return {scope:'unit',raw:text,unitIds:n.unitIds.slice()};
+    if(!n&&c.explicitCollective?.raw===text)return {scope:'all',raw:text,unitIds:['ALL']};
+    return null;
+  }
+  function coverIntent(raw){
+    if(!raw.includes('掩护'))return null;
+    const t=cmdNorm(raw),reject=message=>({kind:'reject',message});
+    // 中文问号会被 cmdNorm 去掉，先看原话。查状态不能顺便执行前半句。
+    if(/[?？]/.test(raw)||Q_FORM.test(t)||/查询|查看|汇报|报告|情况$|状态$|进度$/.test(t))
+      return {kind:'coverStatus'};
+    if(/不|别|禁|勿|莫|暂停|暂缓|停止攻击|不要|若|先等|等到|一旦|假如|如果|时候|之后|再说|改为|改成|取消了/.test(t))
+      return reject('未下达掩护令。请将否定、条件和改令分开说。');
+    // 有被护方时保留两端。不能把“停止掩护张飞”误当成撤所有人，也不能把“对张飞”丢掉。
+    const pair=t.match(/^(.+?)(?:取消|撤销|解除|中止|停止)掩护(.+)$/)||
+      t.match(/^(?:取消|撤销|解除|中止|停止)(.+?)(?:的)?掩护(.+)$/)||
+      t.match(/^(.+?)(?:取消|撤销|解除|中止|停止)对(.+?)的掩护$/)||
+      t.match(/^(?:取消|撤销|解除|中止|停止)(.+?)对(.+?)的掩护$/)||
+      // 整句纠音会把“骑兵对张飞”改成“骑兵队张飞”。仅此句式按原介词切分，两端再各自 cmdNorm。
+      raw.match(/^\s*(?:取消|撤销|解除|中止|停止)(.+?兵)对(.+?)的掩护[。！!\s]*$/);
+    if(pair){
+      const who=coverParty(pair[1]),protectedParty=coverParty(pair[2]);
+      return who&&protectedParty&&protectedParty.scope!=='all'?{kind:'cancelCover',who,protectedParty}:
+        reject('请点明执行掩护的分队和被护对象，未解除任何掩护。');
+    }
+    if(/^(?:取消|撤销|解除|中止|停止)掩护.+/.test(t))
+      return reject('请先说哪支部队停止掩护，未解除任何掩护。');
+    const undo=t.match(/^(?:取消|撤销|解除|中止|停止)(.*?)(?:的)?掩护$/)||
+      t.match(/^(.+?)(?:取消|撤销|解除|中止|停止)掩护$/);
+    if(undo){
+      if(!undo[1]||undo[1]==='全部')return {kind:'cancelCover'};
+      const who=coverParty(undo[1]);
+      return who?{kind:'cancelCover',who}:reject('请点明要解除掩护的将领或分队。');
+    }
+    if(/^(?:火力)?掩护我$/.test(t))return null;  // 既有护卫主将语法
+    const halves=raw.split('掩护');
+    if(halves.length!==2)return reject('一次请说明一组掩护关系。');
+    const clauses=halves[0].split(/[，,；;]/).map(x=>x.trim()).filter(Boolean);
+    const actor=clauses.pop()||'',who=coverParty(actor),target=cmdNorm(halves[1]);
+    if(!who)return reject('请点明由哪位将领或哪支分队掩护。');
+    if(target&&!/^(?:他|他们|他们俩|该部)$/.test(target)&&!coverParty(target))
+      return reject('没认清要掩护的友军，未派兵。请说本军将领或具体分队。');
+    return {kind:'cover',actor,target,prior:clauses.join('，')};
   }
   // 上游只给一段裸文本。明确说出受援将领和营地才建立持续关联。
   // 单说“支援某人”“增援某地”仍交给原有动词处理。期限有歧义则整句拒绝。
@@ -4267,6 +4450,24 @@
       .map(l=>l.name).sort((a,b)=>b.length-a.length);
     const endCamp=s=>camps.find(name=>s.endsWith(name))||'';
     const v=t.replace(/(?:了吗|没有|吗|呢|吧)$/,'');
+    // “继续”只恢复受阻援令。不得落到泛化的前往/停止，更不能把单个兵种扩成整个将领编组。
+    if(/继续|复查|重试|恢复/.test(v)){
+      const invalid=()=>reject('请按“继续＋原援军分队＋营地＋增援”下令，未调动其他部队。');
+      if(/别|不|勿|禁止|取消|停止|撤|如果|一旦|先|然后|等到|再去|之后|同时|或者/.test(v))return invalid();
+      const head=v.match(/^(?:继续|复查|重试|恢复)(.+)$/);
+      const body=head?.[1]||v.replace(/^(.+?)(?:继续|复查|重试|恢复)(?=增援|驰援)/,'$1');
+      if(body===v)return invalid();
+      const out=body.match(/^(.+?)(?:的)?(?:增援|驰援)(?:任务)?$/);
+      const ask=body.match(/^(.+?)(?:增援|驰援)(.+)$/);
+      const dest=out?.[1]||ask?.[2]||'',place=endCamp(dest);
+      if(!place)return invalid();
+      const before=dest.slice(0,-place.length).replace(/的$/,'');
+      const who=missionSubject(out?before:ask[1]);
+      const other=!out&&before?missionSubject(before):null;
+      if(!who||who.scope!=='unit'||who.unitIds.length!==1||(!out&&before&&other?.scope!=='group'))
+        return invalid();
+      return {kind:question||Q_FORM.test(t)?'aidStatus':'resumeAid',who,other,place};
+    }
     const op=v.match(/^(取消|撤销|停止|中止|查询|查看|报告|汇报)?(.*?)(?:的)?(?:增援|驰援)(任务)?(如何|进度|情况|怎么样|到哪了|状态|详情)?$/);
     if(op&&(op[1]||op[3]||op[4]||question)){
       const kind=!question&&/^(取消|撤销|停止|中止)$/.test(op[1])?'cancelAid':'aidStatus';
@@ -4278,7 +4479,7 @@
       return {kind,who,place};
     }
     // “别取消”“如果……再停止”等不完整撤令不得落回普通停止，否则会停下整部。
-    if(/取消|撤销|中止|停止|撤回|解除|撤掉/.test(v))
+    if(/取消|撤销|中止|停止|撤回|解除|撤掉|别|不要|不可|暂缓|禁止|勿|莫/.test(v))
       return reject('未撤回增援。请将撤援、条件和其他命令分开说。');
     const m=v.match(/^(.*?)(?:增援|驰援)(.+)$/);
     if(!m)return null;
@@ -4527,6 +4728,14 @@
     // 先识别“取消换防”，防止通用的“取消”停止整部。没说清或有附加条件时不调兵。
     if(/接防|接替守营|换防/.test(t)){
       const v=t.replace(/(?:了吗|没有|如何|情况|吗|呢|吧)$/,'');
+      const resume=v.match(/^(?:继续|复查|重试)(.+?)(?:的)?(?:本次)?(?:换防|接防)$/);
+      if(resume){
+        const place=camp(resume[1]);
+        const raw=(place?resume[1].slice(0,-place.length):resume[1]).replace(/的$/,'');
+        const who=missionSubject(raw);
+        if(!who||who.scope==='unit'&&who.unitIds.length!==1)return reject('请点明原换防将领或接防队。');
+        return {kind:question?'status':'resumeRotation',who,place};
+      }
       const stop=v.match(/^(?:取消|撤销|中止|停止)(.+?)(?:的)?(?:本次)?(?:换防|接防)$/);
       if(stop){
         const place=camp(stop[1]);
@@ -4572,6 +4781,7 @@
     if(!cover&&!direct&&!suffix)return null;
     if(/(?:不要|不能|不准|不许|不可|禁止|别|暂缓|取消|撤销|停下|不对|改成|改为|如果|假如|一旦|等到|再说|先别)/.test(t))
       return reject('未下达夺守令。请将否定、条件或改令单独说明。');
+    if(cover&&question)return {kind:'coverStatus'};
     if(question)return {kind:'status',who:subject((cover||direct||suffix)[1])};
     if(cover)return {kind:'escort',who:subject(cover[1]),protected:subject(cover[2]),place:cover[3]};
     const s=direct||suffix;
@@ -4603,8 +4813,7 @@
     }
     return compound?{error:'未派兵。请核对前后两句的将领和营地，或分两次下令。'}:null;
   }
-  function scopedDetachment(raw){
-    const t=cmdNorm(raw).replace(/^(?:请|让|命令|派|由)/,'');
+  function scopedDetachment(t){
     for(const L of REG.leaders||[]){
       if(L.side==='red')continue;
       for(const name of [L.name,L.courtesy]){
@@ -4619,8 +4828,51 @@
     }
     return null;
   }
+  // 只读动词前的并列名单。后接「攻击/跟随」时，其后的兵种归目标。
+  // 一句两将依旧问清；分两道完整命令的情形由既有分句器处理。
+  function scopedActors(raw,normalized=false){
+    const t=normalized?raw:cmdNorm(raw).replace(/^(?:请|命令|让|派|由)/,'');
+    const s=scopedArmSubject(t,true)||scopedDetachment(t);
+    if(!(REG.leaders||[]).length)return s;
+    const lead=leaderPrefix(t),unknown='未认清兵种。请用本部、枪兵、弓兵或骑兵点名。';
+    if(!s){
+      if(lead&&unknownArm.test(branchName(lead.tail)))return {error:unknown};
+      return null;
+    }
+    let left=s.rest;
+    const ids=new Set(s.unitIds);
+    while(left){
+      if(/^(?:或是|或者|或|还是|与其)/.test(left))return {error:'请明确要调哪支分队。要一起行动请用“和”。'};
+      const next=left.replace(/^(?:以及|还有|加上|和|与|及)/,'');
+      const owner=leaderPrefix(next);
+      const l=owner?branchName(owner.tail):next;
+      const arm=armPrefix(l);
+      if(owner&&owner.L.id!==s.leaderId&&(left!==next||arm)){
+        return {error:'一次明确一位将领。两部同去也请分两道完整军令。'};
+      }
+      if(!arm){
+        if(next!==left||unknownArm.test(l))return {error:unknown};
+        break;
+      }
+      if(!s.type||s.context||(!s.all&&!lead))return {error:'请逐队说明将领和兵种。'};
+      const more=armIds(arm.type,s.all?null:lead?.L);
+      if(!more.length||!s.unitIds.length)return {error:unknown};
+      for(const id of more)ids.add(id);
+      left=l.slice(arm.word.length);
+    }
+    if(left===s.rest)return s;
+    return {...s,raw:s.raw+s.rest.slice(0,s.rest.length-left.length),unitIds:[...ids],rest:left,listed:true};
+  }
   function parseCommand(raw,opt){
-    const scoped=scopedArmSubject(raw)||scopedDetachment(raw);
+    const scoped=scopedActors(raw);
+    if(scoped?.error){
+      curProvenance=null;
+      const r=parseCommandCore(raw,opt);
+      curProvenance=null;
+      Object.assign(r.cmd,{action:null,op:null,unitIds:[],leaderId:null,explicitNamed:null,
+        explicitCollective:null,scopedSubject:null,completedSubject:null,scopeQuestion:scoped.error});
+      return {...r,clarification_required:true,missing:'leader',assistantQuestion:scoped.error,options:null};
+    }
     if(scoped){
       curProvenance=null;
       const res=parseCommandCore('全军'+scoped.rest,opt);
@@ -4631,7 +4883,8 @@
         c.explicitCollective=scoped.all?{source:'spoken',kind:'arm',raw:scoped.raw,type:scoped.type,unitIds:scoped.unitIds.slice()}:null;c.completedSubject=null;
         c.explicitNamed={source:'spoken',kind:'unit',raw:scoped.raw,
           leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice(),spans:[]};
-        c.scopedSubject={source:'spoken',type:scoped.type,leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice()};
+        c.scopedSubject={source:'spoken',type:scoped.listed?null:scoped.type,leaderId:scoped.leaderId,unitIds:scoped.unitIds.slice()};
+        if(scoped.listed)c.scopedSubject.listed=true;
         if(scoped.context){
           const chosen=Array.isArray(opt&&opt.selectedUnitIds)?scoped.unitIds.filter(id=>opt.selectedUnitIds.includes(id)):[];
           const ids=chosen.length===1?chosen:scoped.unitIds;
@@ -4727,6 +4980,19 @@
   function extractAnswer(raw,kind,aliveEnemyIds){
     const t=cmdNorm(raw);
     if(kind==='unit'){
+      // 与整句共用点名规则。裸兵种在分将编制下不能映射到第一支同类队伍。
+      if((REG.leaders||[]).length){
+        if(namedFoeSpans(t).spans.length)return null;
+        const scoped=scopedActors(t);
+        if(scoped){
+          if(scoped.error||scoped.rest||scoped.context||!scoped.unitIds.length)return null;
+          return {ok:true,value:scoped.unitIds.slice(),scope:{leaderId:scoped.leaderId,
+            raw:scoped.raw,type:scoped.listed?null:scoped.type,listed:!!scoped.listed}};
+        }
+        const lead=leaderPrefix(t);
+        if(lead&&/^(?:队|部|所部|将军)?$/.test(lead.tail))return {ok:true,value:[lead.L.id]};
+        return null;
+      }
       const foe=cmdFindSpans(t,foeWords());
       const named=cmdFindSpans(t,leaderWords()).filter(s=>!foe.some(f=>s.start<f.end&&f.start<s.end)&&t[s.start-1]!=='敌');
       if(named.length>1)return null;
@@ -4747,9 +5013,9 @@
       }
       return null;
     }
-    const exactIds=new Set(REG.enemies.map(e=>e.id));
-    const spans=cmdFindSpans(t,foeWords()).filter(s=>exactIds.has(s.id)||/^E_(INF|ARC|CAV)$/.test(s.id));
-    if(spans.length)return {ok:true,value:spans[0].id};
+    const spans=namedFoeSpans(t).exactSpans;
+    if(spans.length===1)return {ok:true,value:spans[0].id};
+    if((REG.leaders||[]).length)return null;
     const uid=typeCharHit(t);
     if(uid){
       const id='E_'+uid;
@@ -4851,7 +5117,7 @@
   }
 
   globalThis.UNDERSTAND={
-    missionIntent,missionSubject,missionPair,queueIntent,splitIntent,pinIntent,viaIntent,ringIntent,
+    missionIntent,missionSubject,missionPair,coverIntent,coverParty,queueIntent,splitIntent,pinIntent,viaIntent,ringIntent,
     // 解析与理解（纯逻辑，不依赖 wire，可注入任意注册表独立测试）
     // parse 走 guardOut：绑定了 c 层能力表之后，b 层不会交出 c 层不认识的 action。
     // 155：补全放在 guardOut 之前——补出的 action 同样要过能力表闸。
@@ -4865,6 +5131,7 @@
       // 点名加单独方向的省略动作沿用移动。
       if(/(?:向|往)[东西南北]$/.test(input))input=String(input)+'走';
       const r=parseCommand(input,opt);
+      if(r.cmd.scopeQuestion)return r;
       if(conflict&&!correction){
         r.cmd.action=null;r.cmd.op=null;r.cmd.unitIds=[];
         r.clarification_required=true;r.missing='direction';
@@ -4921,7 +5188,7 @@
     parseCommand:parseCommand,guard:guardOut,
     bindCaps:bindCaps,declaredActions:declaredActions,
     declaredTactics:declaredTactics,TACTICS:TACTICS,
-    initRegistry:initRegistry,cmdNorm:cmdNorm,cmdFindSpans:cmdFindSpans,
+    initRegistry:initRegistry,cmdNorm:cmdNorm,cmdFindSpans:cmdFindSpans,orderWarning,heardChoice,heardReply,
     // 121：改名闸。界面只显示 reason，规则只此一份。
     checkUnitRename:checkUnitRename,
     cmdCorrected:cmdCorrected,isQuestion:isQuestion,hasActionWord:hasActionWord,
@@ -4937,7 +5204,7 @@
     applySemantic:applySemantic,wireSemantic:wireSemantic,semanticReady:semanticReady,semanticMatch:semanticMatch,
     // 84：上下文（CTX）只读视图的注入口。与 initRegistry 同一个哲学：b 层不读战场，只读被注入的事实。
     //   **传函数不传快照** —— 任务列表每 tick 都在变（phase），快照会在下一句话时过期。
-    wireCtx:wireCtx,resolveEllipsis:resolveEllipsis,
+    wireCtx:wireCtx,resolveEllipsis:resolveEllipsis,wholeContinuation,
     // 86：BattleContext 通道。battleContext() 只给界面/测试读，**parse 不调用**（87 才消费）。
     wireBattleContext:wireBattleContext,battleContext:battleContext,
     battleCtxReady:()=>!!battleCtxReader,

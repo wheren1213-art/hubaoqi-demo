@@ -33,7 +33,7 @@
   //   echo 里只有句子，要判"执行没执行"得反过来从话里猜，那正是这套日志当初想消灭的事。
   //   唯一的例外是「没听清」这类压根没进日志的提示，由 main.js 调 voiceNote 递进来。
   //
-  // 桌面端不显示（CSS 里 #mVoice 默认 display:none），所以这里的写入对桌面端无副作用。
+  // 桌面另有回执和军令簿。保留语音、故障、待答提示，避免重复堆叠文字成功回执。
   const mVoiceEl = $('mVoice');
   const mVoiceStateEl = $('mVoiceState');
   let mVoiceList = null, mVoiceHideT = 0, mVoicePin = false, mVoiceSeen = 0;
@@ -140,7 +140,11 @@
       if (!e || !(e.n > mVoiceSeen)) continue;
       mVoiceSeen = e.n;
       // 任何一条**有结论**的命令都意味着"上一句追问已经被接住了"，这时才解除钉住
+      const wasPinned = mVoicePin;
       if (e.status !== 'CLARIFY') mVoicePin = false;
+      // 真实桌面文字成功回执已有 #cmdEcho 和日志。跟进追问、收起底栏或语音回执仍显示。
+      if (!wasPinned && e.source === 'text' && e.status === 'EXECUTED' &&
+          mVoiceEl.ownerDocument?.querySelector?.('body:not(.is-mobile):not(.cq-fold) #missionBook')) continue;
       const body = String(e.feedback || e.interp || '').trim();
       voiceRow(MV_LOG_KIND[e.status] || 'sys', MV_LOG_LABEL[e.status] || '系统', body);
       if (e.status === 'CLARIFY') { mVoicePin = true; voiceShow(); }

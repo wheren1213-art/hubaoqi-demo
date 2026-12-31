@@ -80,6 +80,22 @@ for (const [j,g] of roster.entries()){
  }
  q('.cq-roster').appendChild(block);
 }
+// 按友军军报判兵力。只提示玩家，不碰命令、寻路和战斗结算。
+// 已撤、已到本营的队伍保留色标，但不挤占正在受压的部队提示。
+function strengthWatch(reports){
+  if(S.result||concept)return [];
+  const rows=[],home=S.baseOf?.('blue');
+  for(const {u} of tiles){
+    const v=reports?reports.get(u.id):S.reported(u);
+    if(!v||!(v.hp>0&&v.maxHp>0&&v.hp<=v.maxHp*.4))continue;
+    const ratio=v.hp/v.maxHp,stale=v.stale>0;
+    const status=stale?'旧报':v.isRouted?'溃退中':v.state==='撤退'?'撤退中':
+      home&&S.inRect(v,home)&&v.state==='驻守'?'在本营':'';
+    const name=v.name.replace('·',''),level=ratio<=.2?'危急':'兵少';
+    rows.push({id:u.id,name,ratio,level,status,pct:Math.ceil(ratio*100)});
+  }
+  return rows.sort((a,b)=>Number(!!a.status)-Number(!!b.status)||a.ratio-b.ratio);
+}
 const meters=[...main.querySelectorAll('.cq-stat')];
 function update(){
  if(!enabled)return;
@@ -88,6 +104,7 @@ function update(){
 const aids=globalThis.CMD?.reinforcements?.()||[],queues=globalThis.CMD?.queues?.()||[];
 const pendingBy=new Map();
 for(const order of queues)if(order.cancellable)for(const id of order.ids)pendingBy.set(id,order);
+ const warnings=strengthWatch(reports),pressing=warnings.filter(w=>!w.status);
  const active=U.selected?.id, command=U.commander?.id;
  // 阵亡时保留本部档案，无法操作时明确去掉直控资格。另立将旗则迁移唯一按钮。
  const flagship=command||S.commander?.id||flagId||roster[0].leaderUnit;
@@ -150,15 +167,17 @@ text(bar.lastChild,message?'':sum+' 兵');
         bar.title=[name+'部共 '+ids.length+' 支，'+sum+' 兵'+(own?'（含左侧主将本部）':''),
           ...lines,...Array.from(waiting,q=>q.number+'号 · '+q.waiting)].filter(Boolean).join('　');
    }
+   const weak=warnings.find(w=>w.id===u.id),risk=weak?.level||'';
    const hp=num(v.hp),mo=num(v.morale),en=num(v.stamina);
    const info=stale?'旧报 '+v.stale.toFixed(1)+' 秒':status+' · '+stance(v);
    const support=!stale&&hp>0&&(pinned||selected)&&typeof S.friendlyCampSupport==='function'?S.friendlyCampSupport(u):0;
    const bonus=support?' · 营地士气 +'+support:'';
-const sig=[hp,mo,en,info,selected,direct,pinned,hurt,u.name,v.maxHp,bonus,duty,suffix].join('/');
+const sig=[hp,mo,en,info,selected,direct,pinned,hurt,u.name,v.maxHp,bonus,duty,suffix,risk].join('/');
    if(sig!==a.last){
      a.last=sig;
      el.dataset.authority=direct?'direct':pinned?'unavailable':'report';
      el.dataset.duty=duty;
+     el.dataset.strength=risk;
 el.classList.toggle('has-queue',!!queue);
 el.querySelector('.cq-img').dataset.queue=queue?String(queue.number):'';
      text(el.querySelector('i'),duty?u.type[0]+' · '+duty:u.type[0]);
@@ -167,7 +186,7 @@ el.querySelector('.cq-img').dataset.queue=queue?String(queue.number):'';
      el.disabled=v.hp<=0;
      el.setAttribute('aria-pressed',String(selected));
      el.title=(direct?'主将本部 · 鼠标直控':pinned?'主将本部 · 暂不能操作':'查看军情 · 请点名下令')+
- '　'+u.name+(duty?' · '+duty:'')+suffix+'　'+info+'　兵力 '+hp+'/'+num(v.maxHp)+'　士气 '+mo+'　精力 '+en+bonus;
+ '　'+u.name+(duty?' · '+duty:'')+suffix+'　'+info+(risk?' · '+risk:'')+'　兵力 '+hp+'/'+num(v.maxHp)+'　士气 '+mo+'　精力 '+en+bonus;
      el.setAttribute('aria-label',el.title);
      text(el.querySelector('strong'),pinned?u.type+'本部':status);
      text(el.querySelector('.cq-label span'),hp);
@@ -175,20 +194,23 @@ el.querySelector('.cq-img').dataset.queue=queue?String(queue.number):'';
      if(pinned){
        text(q('.cq-authority'),direct?'主将本部 · 鼠标直控':'本部暂不可操作');
        text(q('.cq-name'),name);text(q('.cq-role'),v.leader?.trait||u.type);
-       text(q('.cq-state'),info+bonus);
+       text(q('.cq-state'),(risk?risk+' · ':'')+info+bonus);
        const values=[hp,mo,en],cap=[v.maxHp,100,S.STAMINA?.MAX||100];
        meters.forEach((row,i)=>{text(row.children[1],values[i]+(i===0?' / '+num(cap[i]):''));put(row.lastChild,values[i]/cap[i])});
      }
    }
+   if(hp>0)alive++;
+   total+=hp;
    if(!pinned){
-     if(hp>0)alive++;
-     total+=hp;
 if(selected)detail=u.name+(duty?' · '+duty:'')+suffix+'　'+info+'　士气 '+mo+'　精力 '+en+bonus;
    }
  }
  const pending=tasks.find(m=>m.waiting)||tasks.find(m=>m.phase==='contested')||tasks[0];
- text(brief,detail||(pending?pending.leader+' · '+pending.reason:'全军存活 '+S.units.filter(u=>u.hp>0).length+' 支　共 '+S.units.reduce((n,u)=>n+num(reports.get(u.id)?.hp),0)+' 兵'));
- brief.title=brief.textContent;intel.classList.toggle('is-reading',!!detail);
+ const compact=innerWidth<1500;
+ const summary=compact?'全军 '+alive+' 队 · '+total+' 兵':'全军存活 '+alive+' 支　共 '+total+' 兵';
+ const state=compact&&pending?pending.leader+' · '+pending.site+' '+pending.label:pending?.leader+' · '+pending?.reason;
+ text(brief,detail||(pending?state:summary));
+ brief.title=detail||(pending?pending.leader+' · '+pending.reason:summary);intel.classList.toggle('is-reading',!!detail);
  const follow=typeof S.followState==='function'?S.followState():null;
  text(q('.cq-direct'),command?(follow?.on?'领军中 · 跟随 '+num(follow.count)+' 支':'E 召集本屏友军'):'暂无直控');
  text(q('.cq-clock span'),stamp(S.simTime));
@@ -207,6 +229,12 @@ if(selected)detail=u.name+(duty?' · '+duty:'')+suffix+'　'+info+'　士气 '+m
    const unknown=sites.filter(s=>s.state==='unknown').map(s=>s.name);
    detail='已确认 '+mine.length+' 营'+(mine.length?' · '+mine.join('、'):'')+(unknown.length?' · 未探明 '+unknown.join('、'):'');
  }
+ const first=pressing[0],tip=q('.cq-goal small');
+ if(first){
+   detail=first.level+' · '+first.name+' 剩 '+first.pct+'%'+(pressing.length>1?' 等 '+pressing.length+' 队':'');
+ }
+ tip.dataset.strength=first?.level||'';
+ tip.title=pressing.map(w=>w.name+' '+w.pct+'%').join('　');
  if(S.result)detail='战斗结束 · '+(S.resultWhy||'');
  text(q('.cq-goal small'),detail);
 }
@@ -231,5 +259,5 @@ function fit(){
 }
 fit();window.addEventListener('resize',fit);
 if(!concept)window.setInterval(update,120);
-globalThis.HBQ_COURT={update,fit};
+globalThis.HBQ_COURT={update,fit,strengthWatch};
 })();

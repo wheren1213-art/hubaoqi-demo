@@ -102,7 +102,7 @@
         const result=p.returning?'已归位'+p.returned+'队。':'到期转入警戒。';
         const report='按令在岗'+p.served+'秒，'+evidence(p)+'。'+(p.extraSeconds?extra(view(m))+'。':'')+result;
         p.completed=true;
-        close(m,report,'done');
+        close(m,report,'done','completed',p.returning?'return-confirmed':'duration-elapsed');
         notify(m.leader+' · '+m.site.name+'，'+report);
       }
       return r;
@@ -181,7 +181,7 @@
         return fail('原牵制的分队范围不同，未改动原令。可点名将领和桥头调整整路。');
       if(req.kind==='cancelPin'){
         const released=stop(m,true);
-        close(m,'玩家已撤销牵制。');
+        close(m,'玩家已撤销牵制。','superseded','cancelled','player-cancelled');
         return {id:m.id,status:'CANCELLED',acceptedIds:released,
           feedback:'已撤销'+m.leader+'的'+m.site.name+'牵制，仍受托的分队停止。'};
       }
@@ -200,10 +200,10 @@
         posts:m.posts.filter(q=>r.acceptedIds.includes(q.id)).map(q=>({...q})),
         feedback:'已重查路线。'+(live.has(m.id)?summary(m):m.reason)};
     }
-    function defend(leader,scope,bridge,posts,src,from){
+    function defend(leader,scope,bridge,posts,src,from,previousId){
       const pin={seconds:null,withdraw:false,sent:posts.length,served:0,started:null,expired:null,returning:false,
         returned:0,strikes:0,hits:0,loss:0,first:null,last:null,extraSeconds:0,reportId:posts[0].orderId,from};
-      const m=open(leader,scope,bridge,posts,[],src,{bridge:true,pin});
+      const m=open(leader,scope,bridge,posts,[],src,{bridge:true,pin,previousId});
       return {id:m.id,status:'EXECUTED',siteId:bridge.id,bridge:true,returning:true,acceptedIds:ids(m),
         posts:m.posts.map(p=>({...p})),feedback:m.leader+'放弃夺守'+from+'，'+posts.length+'队退守'+bridge.name+'本岸。到岗后守至撤令。'};
     }

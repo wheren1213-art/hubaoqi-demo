@@ -73,9 +73,9 @@
       return {id:next.id,status:'EXECUTED',acceptedIds:r.acceptedIds,foeId,posts:r.posts.map(p=>({...p})),
         feedback:name(leader)+'部三队合围'+target.name+'，最多'+LIFE+'秒。仅在同岸行动，失视停追。'};
     }
-    function finish(m,reason,end='superseded'){
+    function finish(m,reason,end='superseded',status='failed',code='formation-invalid'){
       sim.endRing(m.site.id,m.posts);
-      close(m,reason,end);
+      close(m,reason,end,status,code);
     }
     function operate(req,src){
       if(!enabled)return fail('委派已关闭。');
@@ -89,7 +89,7 @@
       }
       if(!m)return fail('该将领没有正在执行的合围。');
       const released=stop(m,true);
-      close(m,'玩家撤销合围。');
+      close(m,'玩家撤销合围。','superseded','cancelled','player-cancelled');
       return {id:m.id,status:'CANCELLED',acceptedIds:released,feedback:'已取消'+m.leader+'的合围，仍受令的队伍停止。'};
     }
     function sample(m){
@@ -107,21 +107,21 @@
     function update(m){
       const a=m.ring,now=sim.simTime;
       const p=sample(m);
-      if(!p)return finish(m,'原三队已不齐或另有命令，余队就地警戒。','lost');
-      if(a.confirmed)return finish(m,'已确认击倒'+m.site.name+'本部，结束合围。','done');
-      if(now+1e-9>=a.until)return finish(m,'合围到时，原队就地警戒。','done');
+      if(!p)return finish(m,'原三队已不齐或另有命令，余队就地警戒。','lost','failed','units-unavailable');
+      if(a.confirmed)return finish(m,'已确认击倒'+m.site.name+'本部，结束合围。','done','completed','target-confirmed');
+      if(now+1e-9>=a.until)return finish(m,'合围到时，原队就地警戒。','done','completed','duration-elapsed');
       if(!p.seen){
         if(a.pausedAt==null){
           a.pausedAt=now;
           sim.updateRing(a.foeId,m.posts,'wait');
         }
-        if(now-a.pausedAt+1e-9>=WAIT)return finish(m,'持续失视，未确认战果，原队就地警戒。','lost');
+        if(now-a.pausedAt+1e-9>=WAIT)return finish(m,'持续失视，未确认战果，原队就地警戒。','lost','failed','target-lost');
         return change(m,'unknown','本部已失视，停止追击。短时重见原目标才继续。');
       }
       if(p.why)return finish(m,p.why+'原队就地警戒。');
       if(p.due){
         const out=sim.updateRing(a.foeId,m.posts,'adjust');
-        if(!out.ok)return finish(m,out.why+'原队就地警戒。');
+        if(!out.ok)return finish(m,out.why+'原队就地警戒。','superseded','failed','formation-blocked');
         a.replans++;
         a.pausedAt=null;
       }else if(p.paused)return change(m,'unknown','已重见原目标，等待核实围位。');

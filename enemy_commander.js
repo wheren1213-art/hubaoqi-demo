@@ -1501,13 +1501,8 @@
           //   本方主将（red → rivalCommander），不需要在 c′ 里写坐标或另造一套选点。
           //   老 d 契约 / commander_test 假 S 没有这个导出时，回退 orderRetreat(e, true)。
           if (typeof S.retreatDisengage === 'function') {
-            // 敌军撤退不该在玩家屏幕上弹提示：执行器的回执 toast 吞掉，之前排队的提示原样放回。
-            const prior = typeof S.drainToasts === 'function' ? S.drainToasts() : null;
-            S.retreatDisengage([e], visible);
-            if (prior && typeof S.toast === 'function') {
-              S.drainToasts();                         // 吞掉这条撤退回执
-              for (const m of prior) S.toast(m);       // 别的提示不能一起丢
-            }
+            // 不搬空玩家的战报再重塞。保留各条原本的种类和次序。
+            S.retreatDisengage([e], visible, {silent:true});
           } else {
             S.orderRetreat(e, true);                            // 静默：敌军撤退不该在玩家屏幕上弹提示
           }

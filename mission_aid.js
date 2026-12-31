@@ -5,15 +5,50 @@
   const PHASE={march:'驰援中',contact:'途中接敌',partial:'部分到位',station:'援守中',
     blocked:'受阻',unknown:'待核实',ended:'已结束'};
   const limitText=a=>a.until==='timed'?'到岗后守'+a.seconds+'秒':a.until==='capture'?'至确认占领':'守到撤令';
-  function create({sim,unit,commands,name,live,record,deploy,busy,notify,continueOrder,execution,copyExecution,bindCreation,finishRuntime}){
+  function create({sim,unit,commands,name,live,record,deploy,busy,queued,notify,continueOrder,execution,copyExecution,bindCreation,finishRuntime}){
     const aids=new Map(),recent=[];
     let seq=0;
     const all=()=>[...aids.values()];
     const ids=a=>a.posts.map(p=>p.id);
     const active=p=>sim.read.postActive(p.id,p.orderId);
     const fail=(feedback,rejected=[])=>({status:'FAILED',feedback,rejected});
-    const positions=a=>a.posts.map(p=>({id:p.id,type:p.type,role:p.role,label:p.label,
-      orderId:p.orderId,arrived:p.arrived,engaged:p.engaged}));
+    const STALL=12;
+    function barrier(a,p){
+      if(!p||!p.stalled)return '该队没有停滞，保留原援令。';
+      const u=unit(p.id),parent=live.get(a.missionId);
+      if(sim.result||aids.get(a.id)!==a||!commands(unit(a.leaderId))||!parent||
+        !commands(unit(parent.leaderId))||!parent.posts.some(active))return '原增援或受援任务已经失效。';
+      if(!active(p)||!u||u===sim.commander||u.charge||u.following||u.order!=='DEFEND')
+        return '原分队已改令或失能，未调动别队。';
+      if(queued(p.id))return '援军另有候令，请先处理候令。';
+      if(u.targetId!=null||['交战','迎敌','接敌停步'].includes(u.state))return '正在接敌，保留原援令。';
+      const near=sim.read.siteApproach(p.id,a.siteId);
+      if(near?.onCrossing)return '援军正在过河，暂不重签路线。';
+      if(near?.stationed||near?.cell!==p.cell)return '该队已到位或自行恢复行军。';
+      const intel=sim.siteIntel(a.siteId);
+      if(a.until==='capture'&&intel?.mode==='live'&&intel.owner==='blue')return '已确认占领，无须重签路线。';
+      return '';
+    }
+    const positions=a=>a.posts.map(p=>{
+      const stalled=a.phase!=='ended'&&!!p.stalled;
+      const barrierReason=stalled?barrier(a,p):'';
+      return {id:p.id,type:p.type,role:p.role,label:p.label,
+        orderId:p.orderId,arrived:p.arrived,engaged:p.engaged,stalled,barrierReason,
+        canResume:stalled&&!barrierReason,attempts:p.attempts||0};
+    });
+    function resume(a,p){
+      const why=barrier(a,p);
+      if(why)return fail(why);
+      const result=sim.retryAid(a.id,a.siteId,p);
+      p.attempts=(p.attempts||0)+1;
+      a.lastRetry={unitId:p.id,orderId:p.orderId,at:sim.simTime,accepted:result.acceptedIds.includes(p.id)};
+      a.attempts=(a.attempts||0)+1;
+      if(!a.lastRetry.accepted)return fail(result.why||'援位仍受阻，保留原令。');
+      p.lastMove=sim.simTime;p.stalled=false;
+      update(a);
+      return {id:a.id,siteId:a.siteId,status:'EXECUTED',acceptedIds:[p.id],posts:positions(a).filter(x=>x.id===p.id),
+        feedback:unit(p.id).name+'继续前往'+a.site+'原援位，抵达后再计在岗时间。'};
+    }
     function change(a,phase,reason){
       if(a.phase===phase&&a.reason===reason)return;
       a.phase=phase;a.reason=reason;a.since=sim.simTime;
@@ -32,12 +67,19 @@
     function view(a){
       const combat=sim.read.aidAction(a.reportId);
       const combatText=a.phase==='ended'&&combat&&!combat.strikes&&!combat.hits?'援令期间未交手':evidence(combat);
-      return {id:a.id,execution:execution(a,'aid'),combat,combatText,taskId:a.task.id,missionId:a.missionId,leader:a.leader,leaderId:a.leaderId,group:a.group,
+      const posts=positions(a),e=execution(a,'aid');
+      const ended=a.phase==='ended',stalled=posts.some(p=>p.stalled),retry=a.lastRetry;
+      e.recovery={policy:'explicit-aid',limit:0,attempts:a.attempts||0,
+        stage:ended?'ended':stalled?'awaiting-player':'idle',reasonCode:stalled?'stalled':null,
+        unitId:retry?.unitId??null,orderId:retry?.orderId??null,lastAttemptAt:retry?.at??null,
+        accepted:retry?.accepted??null,nextRetryAt:null,
+        actions:ended?[]:posts.some(p=>p.canResume)?['resumeAid','cancelAid']:['cancelAid']};
+      return {id:a.id,execution:e,combat,combatText,taskId:a.task.id,missionId:a.missionId,leader:a.leader,leaderId:a.leaderId,group:a.group,
         target:a.target,targetId:a.targetId,site:a.site,siteId:a.siteId,delegation:a.scope,
         until:a.until,seconds:a.seconds,limit:limitText(a),served:a.served,
         remaining:a.seconds?Math.max(0,Math.ceil(a.seconds-a.served-1e-9)):null,
         phase:a.phase,label:PHASE[a.phase],reason:a.reason,started:a.started,since:a.since,
-        posts:positions(a),arrived:a.posts.filter(p=>p.arrived).length,
+        posts,arrived:a.posts.filter(p=>p.arrived).length,
         excluded:a.excluded.map(e=>({...e})),events:a.events.map(e=>({...e}))};
     }
     function summary(a){
@@ -97,7 +139,8 @@
         if(near?.cell!==p.cell||p.arrived||p.engaged){
           p.cell=near?.cell;p.lastMove=now;
         }
-        if(now-p.lastMove>=12)stalled=true;
+        p.stalled=now-p.lastMove+1e-9>=STALL;
+        if(p.stalled)stalled=true;
       }
       const allHere=arrived===a.posts.length;
       if(a.until==='timed'){
@@ -114,7 +157,7 @@
         notify(a.leader+'部增援'+a.site+'结束，'+reason+'。');
         return;
       }
-      if(stalled)return change(a,'blocked','有援军长时间未推进，保留原令，可撤援或单独改派');
+      if(stalled)return change(a,'blocked','有援军长时间未推进，保留原令，可点名继续或撤援');
       if(!allHere&&contact)return change(a,'contact','接敌后沿援军原路线继续');
       if(!allHere&&arrived)return change(a,'partial','其余分队到岗后再统一计时或驻守');
       if(!allHere)return change(a,'march','前往营外阵位，不替受援方占营');
@@ -182,7 +225,7 @@
       const task=record(id,r.acceptedIds,site,src,'DEFEND');
       const posts=r.posts.map(p=>({...p,type:unit(p.id).type,label:p.role==='support'?'援射':'外援',
         arrived:false,engaged:false,lastMove:sim.simTime}));
-      const a={id,key,task,posts,runtimeEligible:!parent.split&&!parent.bridge&&!parent.via&&!parent.ring&&!parent.pin,reportId:posts[0].orderId,excluded,leaderId:leader.id,leader:name(leader),group:leader.group,scope,
+      const a={id,key,task,posts,reportId:posts[0].orderId,excluded,leaderId:leader.id,leader:name(leader),group:leader.group,scope,
         missionId:parent.id,targetId:parent.leaderId,target:parent.leader,siteId:site.id,site:site.name,
         until:req.until,seconds:req.seconds,started:sim.simTime,served:0,clock:null,events:[]};
       aids.set(id,a);
@@ -194,7 +237,8 @@
     function operate(req){
       const selected=(a,p)=>req.who?.scope==='unit'?req.who.unitIds.includes(p.id):
         req.who?.scope!=='others'||p.id!==a.leaderId;
-      const matches=a=>(!req.who||a.leaderId===req.who.leaderId)&&(!req.other||a.targetId===req.other.leaderId)&&
+      const matches=a=>(!req.instanceId||a.id===req.instanceId)&&
+        (!req.who||a.leaderId===req.who.leaderId)&&(!req.other||a.targetId===req.other.leaderId)&&
         (!req.place||req.place===a.site)&&(a.posts.some(p=>selected(a,p))||
           (a.phase==='ended'&&a.excluded.some(p=>selected(a,p))));
       if(req.kind==='aidStatus'){
@@ -207,13 +251,19 @@
       const rows=all().filter(matches);
       if(rows.length!==1)return fail(rows.length?'有多项增援，请指明将领、兵种与营地。':'没有符合条件的增援，其他军令不变。');
       const a=rows[0],posts=a.posts.filter(p=>selected(a,p)),part=posts.length<a.posts.length;
+      if(req.kind==='resumeAid'){
+        if(req.who?.scope!=='unit'||req.who.unitIds.length!==1||posts.length!==1||!req.place)
+          return fail('请点明一支原援军分队和营地，未改动援令。');
+        return resume(a,posts[0]);
+      }
+      if(req.kind!=='cancelAid')return fail('未识别增援操作，原令不变。');
       const acceptedIds=part?continueOrder(posts.map(p=>p.id),()=>sim.endAid(a.id,posts,false)):
         close(a,'玩家撤回增援','stop','cancelled','player-cancelled');
       if(part){remove(a,acceptedIds,'已撤援');update(a);}
       return {id:a.id,status:'CANCELLED',acceptedIds,feedback:'已撤回'+a.leader+'部'+acceptedIds.length+
         '队对'+a.site+'的增援。'+(part?'其余援军继续执行。':'')};
     }
-    const owns=id=>all().some(a=>a.posts.some(p=>p.id===id&&active(p)));
+    const owns=(id,instanceId)=>all().some(a=>(!instanceId||a.id===instanceId)&&a.posts.some(p=>p.id===id&&active(p)));
     return {
       start,operate,owns,options,
       tick(){for(const a of aids.values())update(a);},

@@ -134,7 +134,7 @@
         const proof=sim.read.siteApproach(p.id,site.id).via;
         return {id:p.id,type:unit(p.id).type,route:proof.route,passed:[],on:'',entered:null,cleared:null,active:true};
       });
-      const m=open(leader,who.scope,site,r.posts,excluded,src,{via:{id:bridge.id,name:bridge.name,items}});
+      const m=open(leader,who.scope,site,r.posts,excluded,src,{via:{id:bridge.id,name:bridge.name,items}},r);
       const routes=[...new Set(items.map(p=>p.route.join('→')))].join('、');
       return {id:m.id,siteId:site.id,status:excluded.length?'PARTIAL':'EXECUTED',acceptedIds:r.acceptedIds,
         plannedIds:r.acceptedIds.concat(excluded.map(p=>p.id)),rejected:excluded,posts:r.posts.map(p=>({...p})),
@@ -155,8 +155,8 @@
       const r=sim.fallBackVia(m.site.id,v.id,m.posts);
       if(r.n!==m.posts.length)return fail(r.why||'退路未核实，原令不变。');
       m.via.stoodDown=true;
-      close(m,'放弃夺守'+m.site.name+'，已改令退守'+bridge.name+'本岸。');
-      return defend(unit(m.leaderId),m.scope,bridge,r.posts,src,m.site.name);
+      close(m,'放弃夺守'+m.site.name+'，已改令退守'+bridge.name+'本岸。','superseded','superseded','bridge-fallback');
+      return defend(unit(m.leaderId),m.scope,bridge,r.posts,src,m.site.name,m.id);
     }
     return {preview,options,watch,start,abort,pending,access,redeploy,view,clone};
   }

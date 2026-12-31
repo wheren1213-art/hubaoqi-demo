@@ -471,3 +471,99 @@ body.is-mobile .mb-option .mb-example,body.is-mobile .mb-compare-now{min-height:
 .mb-compact>.mb-detail:not([open]){display:inline-block;vertical-align:top;margin:3px 14px 0 0;padding:0;border:0}
 .mb-compact>.mb-detail>summary{min-height:22px;padding:2px 0}
 .mb-compact>.mb-detail[open]{display:block;margin-top:5px}
+
+/* 桌面处置提示。倒计时用战场时钟，状态来自军令本身。 */
+.mb-check{display:flex;align-items:baseline;gap:8px;font-size:13px;border-left:2px solid #7fbda7;padding:5px 8px;background:#4267554f;margin:4px 0 7px;color:#def2de;line-height:1.5}
+.mb-check b,.mb-check time{white-space:nowrap;color:#b6dec7;font-variant-numeric:tabular-nums}
+.mb-check time{margin-left:auto}
+.mb-check.is-waiting,.mb-aid.needs-order{background:#66402752;border-color:#cf8f57}
+.mb-check.is-waiting b,.mb-aid.needs-order .mb-pair,.mb-aid.needs-order .mb-note{color:#ffcd8b}
+body:not(.is-mobile) .mission-book button.mb-resume{border-color:#efd090;color:#201e17;background:#e6c07c;font-weight:600}
+body:not(.is-mobile) .mission-book button.mb-resume:hover{background:#f6da9d}
+
+/* 桌面军令簿的两侧留出日志、录音反馈和本地对局导出。沿用原按钮、滚动及键盘事件。 */
+body:not(.is-mobile){--desk-top:max(54px,calc(var(--cq-s,1) * 82px));--desk-log-w:clamp(302px,27vw,392px)}
+body:not(.is-mobile) #recBox{z-index:27!important}
+body:not(.is-mobile):has(#missionBook:not([hidden])) #recBox{
+ right:16px!important;top:var(--desk-top)!important;bottom:auto!important;
+ background:#142523f2!important;border-color:#847458!important;border-radius:2px!important;color:#e5dabd!important
+}
+body:not(.is-mobile):has(#recBox) #missionBook{
+ --bottom:18px;max-height:calc(100% - var(--bottom) - var(--desk-top) - 45px)
+}
+body.has-court:not(.is-mobile):not(.cq-fold):has(#recBox) #missionBook{--bottom:calc(var(--cq-h) + 12px)}
+body:not(.is-mobile):has(#missionBook:not([hidden])) .cmdlog,
+body:not(.is-mobile):not(.has-court) .cmdlog{
+ left:15px;right:auto;bottom:auto;top:calc(var(--desk-top) + 82px);
+ width:var(--desk-log-w);margin:0;padding:7px 10px;max-height:clamp(115px,calc(54vh - 205px),234px);
+ display:flex;flex-direction:column;overflow:auto;scrollbar-width:thin;background:#142523ee;border:1px solid #8a7856;border-radius:2px
+}
+body:not(.is-mobile):has(#missionBook:not([hidden])) .cmdlog.collapsed,
+body:not(.is-mobile):not(.has-court) .cmdlog.collapsed{width:126px}
+body:not(.is-mobile) .cmdlog.collapsed :is(#cmdLogStats,#cmdLogExport,#cmdLogClear){display:none}
+body:not(.is-mobile):has(#missionBook:not([hidden])) #mVoice{
+ right:440px;top:var(--desk-top)!important;width:clamp(206px,calc(100vw - var(--desk-log-w) - 465px),338px);
+ max-height:116px;background:#142523ef;border-color:#8a7856;border-radius:2px
+}
+body.has-court:not(.is-mobile):has(#missionBook:not([hidden])) #statusText{
+ display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;line-height:1.4
+}
+@media (min-width:820px) {
+ body:not(.is-mobile):not(.has-court) .panel{
+  display:flex;flex-direction:column-reverse;position:fixed;left:10px;bottom:12px;
+  width:min(349px,calc(50vw - 182px));gap:6px;pointer-events:none;padding:0;background:none;border:0
+ }
+ body:not(.is-mobile):not(.has-court) .panel :is(.textcmd,#echoCard){
+  position:static;margin:0;width:100%;pointer-events:auto;max-height:18vh
+ }
+ body:not(.is-mobile):not(.has-court) .panel .actions{pointer-events:auto}
+ body:not(.is-mobile):not(.has-court):has(#missionBook:not([hidden])) .panel{
+  bottom:79px;width:min(370px,calc(100vw - 464px))
+ }
+ body:not(.is-mobile):not(.has-court):has(#missionBook:not([hidden])) .panel .actions{
+  left:10px;transform:none;bottom:10px;gap:5px
+ }
+}
+body:not(.is-mobile) #cmdLogList{min-height:0;scrollbar-width:thin}
+body:not(.is-mobile) #cmdLogBox .cmdlog-head{flex:none}
+
+/* 按将领直接查看任一路，保留原先的任务卡和输入焦点约束。 */
+body:not(.is-mobile) .mb-locate{display:flex;flex:none;gap:4px;padding:6px 0;border-bottom:1px solid #627163}
+body:not(.is-mobile) .mb-locate[hidden]{display:none}
+.mb-locate .mb-hop{
+ display:flex;align-items:center;justify-content:space-between;gap:4px;flex:1;min-width:0;
+ text-align:left;font-size:13px;line-height:1.45;color:#f3e5c1;border-color:#697e6e;background:#223c35;padding:4px 6px
+}
+.mb-hop span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mb-hop b{flex:none;font-weight:500;font-size:12px;color:#afe2cd}
+.mb-hop.is-urgent{background:#533626;border-color:#cc975b}
+.mb-hop.is-urgent b{color:#ffd597}
+.mb-locate .mb-find{width:100%;font-size:13px;min-height:30px}
+body:not(.is-mobile) .mission-book :is(.mb-order,.mb-aid)[tabindex="-1"]:focus{
+ outline:1px solid #e9c47e;outline-offset:-1px;background-color:#79634029
+}
+
+/* 低兵力沿用原姓名与兵力格，不在军情卡上放动作。 */
+.cq-card[data-strength="兵少"] .cq-label,.cq-card[data-strength="危急"] .cq-label{background:#6b4024}
+.cq-card[data-strength="危急"] .cq-label{background:#8b2821}
+.cq-card:is([data-strength="兵少"],[data-strength="危急"]) .cq-label span{color:#fff2c9}
+.cq-card:is([data-strength="兵少"],[data-strength="危急"]) .cq-hp::after{background:#ff9c68}
+.cq-goal small[data-strength="兵少"]{color:#ffd181}
+.cq-goal small[data-strength="危急"]{color:#ff9a79;font-weight:bold}
+.mb-weak{display:flex;gap:5px;align-items:center;padding:6px 0;border-bottom:1px solid #917050;flex:none}
+.mb-weak b{font-size:13px;color:#ffca85}
+.mb-weak[data-level="危急"] b{color:#ff9a79}
+.mb-weak .mb-weak-unit{flex:1;min-width:90px;color:#ffedc4;font-size:13px}
+.mission-book .mb-weak-draft{padding:5px 7px;background:#563c2b;color:#ffe2ad;font-size:13px;white-space:nowrap}
+.mb-weak small{color:#e6d2b8;font-size:13px}
+@media(max-width:1499px){
+ .has-court .cq-legend{gap:9px}
+ .has-court .cq-brief{padding:0 6px}
+}
+
+/* 展开军令簿时左侧保留最近两条，完整命令仍在日志中。结算后不拿旧军情遮挡结果。 */
+body:not(.is-mobile):has(#missionBook:not([hidden])) #cmdEcho>div:nth-last-child(n+3){display:none}
+body:not(.is-mobile).hbq-concluded #echoCard,
+body:not(.is-mobile).hbq-concluded #mVoice:not(:has(.live)):not(:has(#mVoiceState:not(:empty))),
+body:not(.is-mobile).hbq-concluded #statusText{display:none}
+body:not(.is-mobile).hbq-concluded .mb-receipt{padding-top:8px;border-top:1px solid #776849;color:#ffe0a0}

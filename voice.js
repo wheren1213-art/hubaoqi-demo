@@ -139,7 +139,9 @@
     };
     function setState(s, detail) {
       state = s;
-      emit('status', { state: s, detail: detail || null });
+      const event = { state: s, detail: detail || null };
+      if (s === 'recording') { event.session = gen; event.resultIndex = resultIndex; }
+      emit('status', event);
     }
 
     // 录音期间每帧回调里的样本；ptt 模式只受"按住"控制，auto 模式靠能量断句
@@ -360,7 +362,7 @@
 
     // 页面内识别引擎（asr/asr-engine.js）只在第一次说话时才下载，约 94MB（wasm 11.7 + 模型 81.9）。
     // 拿不到就返回 null，退回本机 HTTP 服务——两条路都不通才是真的没语音。
-    let localEngine = null, localTried = false, progressHooked = false;
+    let localEngine = null, localInit = null, warming = null, progressHooked = false;
     let enginePhase = 'uninitialized', pendingWords = false, builtWords = null;
 
     // 下载进度只从引擎转出来一次：这里是 a 层，不认识界面，谁订阅谁自己画。
@@ -374,10 +376,10 @@
     function ensureLocal() {
       if (!opt.preferLocal) return Promise.resolve(null);
       if (localEngine) return Promise.resolve(localEngine);
-      if (localTried) return Promise.resolve(null);
-      localTried = true;
+      // 自动预热、按住说话和整段转写共用同一次注入。加载中不等于缺文件。
+      if (localInit) return localInit;
       if (!env.document || typeof env.document.createElement !== 'function') return Promise.resolve(null);
-      return new Promise((resolve) => {
+      localInit = new Promise((resolve) => {
         // 141：自己建实例，而不是用 asr-engine.js 末尾那个 ASR_LOCAL 单例——
         //   那个实例的热词是空的，而热词只在**建识别器的时候**读一次，事后再给就等于没有。
         //   首次点麦克风（或开屏预热）时才走到这里，那时热词已经由 setHotwords 灌好了。
@@ -392,12 +394,14 @@
         };
         if (globalThis.ASR_LOCAL) return build();
         const s = env.document.createElement('script');
-        s.src = opt.localEngine;
+        s.src = opt.localEngine === DEFAULTS.localEngine && globalThis.BUILD
+          ? opt.localEngine + '?v=' + encodeURIComponent(globalThis.BUILD) : opt.localEngine;
         s.async = true;
-        s.onload = build;
-        s.onerror = () => resolve(null);     // 缺文件不算错误，回退即可
+        s.onload = () => { try { build(); } catch (_) { resolve(null); } };
+        s.onerror = () => resolve(null);     // 缺文件不重复注入，按既有路径降级
         env.document.head.appendChild(s);
-      });
+      }).catch(() => null);
+      return localInit;
     }
 
     function deliver(text, meta, myGen, turn) {
@@ -414,6 +418,7 @@
       setState('transcribing');
 
       const local = await ensureLocal();
+      if (myGen !== gen) return;   // 等脚本时已关闭麦克风，不再发起旧一轮识别。
       if (local) {
         try {
           if (!local.isReady()) setState('transcribing', { loading: true });   // 首次加载，界面要说明
@@ -426,6 +431,7 @@
         }
       }
 
+      if (myGen !== gen) return;
       const wav = encodeWav(samples, rate);
       const ctl = typeof env.AbortController === 'function' ? new env.AbortController() : null;
       const timer = ctl ? setTimeout(() => ctl.abort(), opt.requestTimeoutMs) : null;
@@ -530,23 +536,25 @@
       // 提前把引擎与模型拉下来（120b：开屏关掉后在空闲时调）。
       //   不开麦克风、不建 AudioContext，只下载与初始化——玩家第一次按 Ctrl 时就不用干等 6 秒。
       //   失败只记一笔，不改状态：预加载没成，照着按住说话的老路走一样能识别。
-      async prewarm() {
-        try {
+      prewarm() {
+        if (warming) return warming;
+        warming = (async () => {
           enginePhase = 'loading';
-          const eng = await ensureLocal();
-          if (!eng || typeof eng.load !== 'function') { enginePhase = 'failed'; return false; }
-          await eng.load();
-          if (typeof eng.isReady !== 'function' || !eng.isReady()) {
+          try {
+            const eng = await ensureLocal();
+            if (!eng || typeof eng.load !== 'function') throw new Error('引擎脚本未就绪');
+            await eng.load();
+            if (typeof eng.isReady !== 'function' || !eng.isReady()) throw new Error('引擎尚未就绪');
+            enginePhase = 'ready';
+            if (lastError?.preload) lastError = null;
+            return true;
+          } catch (e) {
             enginePhase = 'failed';
+            lastError = { preload: true, message: '语音模型预加载失败：' + String(e && e.message || e) };
             return false;
           }
-          enginePhase = 'ready';
-          return true;
-        } catch (e) {
-          enginePhase = 'failed';
-          lastError = { message: '语音模型预加载失败：' + String(e && e.message || e) };
-          return false;
-        }
+        })().finally(() => { warming = null; });
+        return warming;
       },
 
       // 探测后端是否可用（不阻塞界面；失败只记状态，不影响打字下令）

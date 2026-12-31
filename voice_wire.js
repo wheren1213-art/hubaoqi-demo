@@ -261,6 +261,14 @@
 
     // 同次录音的最终结果只提交一次，两次真正的同一句军令仍可执行两次。
     const delivered = new Set();
+    // 看按下和开始录音的时刻。开屏试麦、选图和首次起名期间开始的声音，晚到也不发令。
+    const beforeBattle = () => !!(d.setupPending?.() || INTRO?.isOpen());
+    const previews = new Set();
+    let previewPress = false, previewRecording = false;
+    function trialResult(session, resultIndex) {
+      return session != null && resultIndex != null
+        ? previews.has(session + '/' + resultIndex) : previewRecording;
+    }
     VOICE.onText(({ text, empty, session, resultIndex, isFinal }) => {
       if (isFinal === false) return;
       if (session != null && resultIndex != null) {
@@ -289,6 +297,10 @@
       // 开屏里的语音自检：结果只显示在开屏上，**不进命令层**——玩家还没开始玩，
       //   一句"报告"不该变成一条已执行的军令。
       if (INTRO && INTRO.isOpen()) { INTRO.speech(said, empty || !said); return; }
+      if (trialResult(session, resultIndex) || beforeBattle()) {
+        trace('preview-only', { session, resultIndex });
+        return;
+      }
       if (empty || !said) { UI.voiceNote('没听清，再说一次（或直接打字）。'); UI.echo('没听清，再说一次（或直接打字）。'); return; }
       // 144：兵种词同音收紧（工兵→弓兵、枪柄堆→枪兵队）。放在显示和执行**之前**，
       //   玩家看到的原话和他要说的那一队一致；b 层的 cmdNorm 里同一套还会再走一遍（幂等）。
@@ -304,9 +316,17 @@
         trace('partial', { session, resultIndex, isFinal: false });
       }
       if (INTRO && INTRO.isOpen()) { INTRO.hearing(text); return; }
+      if (trialResult(session, resultIndex) || beforeBattle()) return;
       UI.voiceHearing(text);
     });
-    VOICE.onStatus(({ state, detail }) => {
+    VOICE.onStatus(({ state, detail, session, resultIndex }) => {
+      if (state === 'recording') {
+        previewRecording = previewPress || beforeBattle();
+        if (previewRecording && session != null && resultIndex != null) {
+          previews.add(session + '/' + resultIndex);
+          if (previews.size > 128) previews.delete(previews.values().next().value);
+        }
+      }
       // 162 V1：录音窗口就在这里划分——麦克风开（listening/recording）到识别返回（transcribing）。
       //   它和播报窗口的重叠毫秒是这单唯一的判据，所以起止必须记在状态变化上，不能靠猜。
       const open = state === 'listening' || state === 'recording';
@@ -360,6 +380,12 @@
       } catch (_) { }
       try { if (SPEECH) SPEECH.setMic(true); } catch (_) { }
       if (starting) return;
+      const preview = beforeBattle();
+      if (!preview && previewRecording && VOICE.status() === 'recording') {
+        // 拖尾期再按会续录同一句。不能把试麦和第一令拼在一起。
+        UI.voiceNote('试麦正在收尾，请稍后重新按住说话。');
+        return;
+      }
       starting = true;
       try {
         // 手机：cancel() 不保证立刻停。先等系统 TTS 真安静，再开麦克风；
@@ -384,6 +410,7 @@
           if (INTRO && INTRO.isOpen()) INTRO.note('麦克风已经打开了（第一次要等权限弹框）。再按住 🎤 说一次。');
           return;
         }
+        previewPress = preview || beforeBattle();
         VOICE.hold(true);
       } finally { starting = false; }
     };
