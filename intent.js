@@ -1462,6 +1462,9 @@
   // 转写追问本身不预占部队。玩家认可的是整句和当时的受令人员，不能趁回答时改派别人。
   const HEARD_TTL=15;
   let confirmedOrder=null;
+  // 只记上一轮追问已失效。丢弃候选、人员、授权与时钟，不为迟到的回答再开计时窗口。
+  // 否则“取消”会落到 STOP，“撤销”会撤掉另一道有效军令。下一句新令仍按原权限执行。
+  let heardClosed=false;
   function heardState(choice){
     if(!choice?.unitIds?.length||choice.unitIds.includes(api.sim.commander?.id))return null;
     const ids=[...new Set([choice.leaderId,...choice.unitIds])],roles=duties();
@@ -1501,9 +1504,21 @@
     syncPhase();
     // 每一笔新输入都使前一笔迟到的语义补全失效，包括查询和撤销。
     submitSeq++;
-    if(cmdPending?.heard){
-      const {src:original,heard}=cmdPending,reply=U.heardReply(src);
+    const reply=U.heardReply(src);
+    if(heardClosed&&!cmdPending&&reply)
+      return closeHeard(src,'追问已结束，各队原令不变。要停步请说“停下”或明确点名。');
+    heardClosed=false;
+    if(cmdPending&&!cmdPending.heard&&reply==='no'){
+      // 普通追问也不能把第二个“取消”解释成停掉上一支队。标准回答沿用各任务自己的回执。
+      heardClosed=true;
+      if(/^(?:取消|算了|不用了|放弃)$/.test(src))return submitOrder(src,opts);
       cmdClearPending();
+      return closeHeard(src,'已放弃待补全军令，各队原令不变。','CANCELLED');
+    }
+    if(cmdPending?.heard){
+      const {src:original,heard}=cmdPending;
+      cmdClearPending();
+      heardClosed=!!reply;
       if(reply==='no')return closeHeard(src,'已放弃候选军令，各队原令不变。','CANCELLED');
       if(reply==='unclear')return closeHeard(src,'未确认，原令不变。请重说完整军令。');
       if(reply==='yes'){
@@ -1511,6 +1526,7 @@
         if(sim.simTime>=heard.expires||heardState(current)!==heard.stamp)
           return closeHeard(src,'受令条件已变或确认超时，未调兵。请重说完整军令。');
         // 只收一笔输入。候选重走正式入口，权限、原有任务、队列和拒绝规则均不绕过。
+        heardClosed=false;
         confirmedOrder={src,original,text:current.text};
         try{return submitOrder(current.text,{source:'voice'});}
         finally{confirmedOrder=null;}
@@ -1521,7 +1537,7 @@
       const choice=U.heardChoice(src);
       if(choice)return offerHeard(src,choice);
     }
-    if(U.heardReply(src)==='yes')return closeHeard(src,'当前没有待确认的军令，未调兵。');
+    if(reply==='yes')return closeHeard(src,'当前没有待确认的军令，未调兵。');
     return submitOrder(src,opts);
   }
   function submitOrder(src,opts){
@@ -2399,7 +2415,7 @@
     if(!api||!api.sim)return;
     if(api.sim.result){
       if(battleClosed)return;
-      battleClosed=true;submitSeq++;
+      battleClosed=true;heardClosed=false;submitSeq++;
       if(cmdPending)cmdClearPending();
       for(const [id,link] of coverLinks)finishCover(id,link,'战斗结束','battle-ended');
       for(const q of queues)dropQueue(null,q,'战斗结束','ended');
@@ -2409,6 +2425,7 @@
       return;
     }
     if(cmdPending?.heard&&api.sim.simTime>=cmdPending.heard.expires){
+      heardClosed=true;
       cmdClearPending();
       tell('候选军令已过期，各队原令不变。');
     }
@@ -3335,7 +3352,9 @@
     const SCOPE_VERB={ATTACK:'放箭',MOVE:'去北桥',DEFEND:'驻守',RETREAT:'撤退',STANCE_ON:'戒备',
       STANCE_OFF:'转常行',CAPTURE:'占领营地',RALLY:'到北桥集合',RECON:'去侦察',FOLLOW:'跟着我',
       GUARD_ME:'护驾',STOP:'原地停止',FORCED_ON:'加速行军',FORCED_OFF:'转常速'};
-    const unitless=!cmd.unitIds.length||cmd.subjectAuto;              // 没点名（"全军"有 ALL，算点名）
+    // “停下”“去北营”的名单来自上文，并非玩家本句点名，仍须按原有短令规则过滤视野。
+    const borrowed=cmd.completedSubject?.kind==='subj'&&cmd.scopedSubject?.source==='ctx';
+    const unitless=!cmd.unitIds.length||cmd.subjectAuto||borrowed;    // 没点名（"全军"有 ALL，算点名）
     const namedAttack=cmd.action==='ATTACK'&&!cmd.tactics?.length&&!!cmd.explicitFoe;
     const scoped=cmd.action!=='REPORT'&&!!SCOPE_VERB[cmd.action]&&unitless&&!namedAttack;
     // 战斗口令（放箭/冲锋）与其它短令的区别，63 定：
@@ -4370,7 +4389,7 @@
   }
   function wire(handles){
     for(const q of queues)disarm(q);
-    cmdPending=null;lastSubjects=null;activeQueue=null;executingQueue=null;queues.clear();submitSeq++;
+    cmdPending=null;heardClosed=false;lastSubjects=null;activeQueue=null;executingQueue=null;queues.clear();submitSeq++;
     queueArchive.length=0;queueSeq=0;
     CTX.taskings=[];CTX.focus=null;CTX.link=null;coverLinks.clear();coverArchive.length=0;battleClosed=false;
     lastIntents=[];lastSegments=null;lastRefusals=[];

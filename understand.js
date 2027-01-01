@@ -3500,7 +3500,8 @@
       if(ell&&ell.text){
         raw=ell.text;ellInfo=ell;
         if(view?.focus?.exactCrew&&ell.from===view.focus.id&&view.focus.units.length&&
-           !['generic','ordinal','subj','cont-subj'].includes(ell.kind)){
+           // subj 只补省略的主语。cont-subj 是玩家主动换了人，不能继承旧名单。
+           !['generic','ordinal','cont-subj'].includes(ell.kind)){
           ell.crew=view.focus.units.slice();ell.pinned=!!view.focus.pinned;
         }
       }
@@ -4327,8 +4328,12 @@
   // 确认必须独立成句。不能因归一剥掉语气词、问号或否定而接受一条新命令。
   function heardReply(raw){
     if(/^(?:确认|确认执行|确认下令)[。.!！\s]*$/.test(raw))return 'yes';
-    if(/^(?:取消|取消确认|算了|放弃|不用了|不要了|不确认|撤销)[。.!！\s]*$/.test(raw))return 'no';
-    return /确认|^取消[？?]/.test(raw)?'unclear':null;
+    // 拒绝、疑问、重复回答只处理整句。不吞“取消掩护”“撤销上一条”和点名新令。
+    const reply=raw.replace(/[\s，,。.!！、]/g,'');
+    const dismiss=/^(?:取消(?:确认|候选军令|候选|掉|一下)?|撤销(?:确认)?|算了|放弃|不用了|不要了|不确认|不执行|不要执行|别执行|取消取消|撤销撤销)(?:吧|啊|了)?$/;
+    if(dismiss.test(reply))return 'no';
+    return /确认/.test(raw)||dismiss.test(reply.replace(/(?:吗|么|呢)?[?？]*$/,''))||
+      /^(?:别|不要|不用|不)(?:取消|撤销)[?？]*$/.test(reply)?'unclear':null;
   }
   function scopedArmSubject(raw,normalized=false){
     const t=normalized?raw:cmdNorm(raw).trim().replace(/^(?:让|命令|请|派|由)/,'');
